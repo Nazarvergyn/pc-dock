@@ -76,7 +76,7 @@ pub enum InputError {
     DeviceDisabled(DeviceKind),
     /// Номер пальца вне диапазона `0..max_contacts`.
     InvalidContact(u8),
-    /// Неизвестный код клавиши (допустимы USB HID usage 0x01..=0x65 и модификаторы 0xE0..=0xE7).
+    /// Неизвестный код клавиши (допустимы USB HID usage 0x01..=0xFF, из них 0xE0..=0xE7 — модификаторы).
     InvalidKey(u16),
     /// Для абсолютного положения курсора нужен размер экрана (его присылает телефон в `DisplayInfo`).
     NoScreenSize,
@@ -412,7 +412,7 @@ impl Input {
                     self.kb_modifiers &= !bit;
                 }
             }
-            0x01..=0x65 => {
+            0x01..=0xFF => {
                 let code = usage as u8;
                 if down {
                     if !self.kb_keys.contains(&code) && self.kb_keys.len() < 6 {
@@ -690,6 +690,15 @@ mod tests {
         assert_eq!(r[2], vec![0x02, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(r[3], vec![0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(input.key(0x200, true, &mut out), Err(InputError::InvalidKey(0x200)));
+    }
+
+    #[test]
+    fn keyboard_sends_codes_above_0x65() {
+        // Back (0xF1): Android понимает его на любой прошивке, Esc — только по Generic.kcm (на MIUI «Назад» там нет)
+        let (mut input, mut out) = connected();
+        input.key(0xF1, true, &mut out).unwrap();
+        assert_eq!(sent_reports(&out).last().unwrap()[..], [0, 0, 0xF1, 0, 0, 0, 0, 0]);
+        assert_eq!(input.key(0, true, &mut out), Err(InputError::InvalidKey(0)));
     }
 
     #[test]
