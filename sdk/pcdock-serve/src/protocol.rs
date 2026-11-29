@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ui::Selector;
+
 /// Команда клиента. `phone` — трубка-получатель.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op")]
@@ -60,6 +62,258 @@ pub enum ClientMsg {
     /// Прервать передачу.
     FileCancel {
         transfer: u32,
+    },
+    /// Сведения о телефоне (модель, Android, ABI, экран). Ответ: `DeviceResult`.
+    DeviceInfo {
+        phone: u32,
+    },
+    /// Батарея, температура, процессор, память.
+    DeviceStats {
+        phone: u32,
+    },
+    /// Приложения по именам пакетов: установлено ли, версия, включено ли.
+    AppInfo {
+        phone: u32,
+        packages: Vec<String>,
+    },
+    /// Остановить приложение.
+    ForceStop {
+        phone: u32,
+        package: String,
+    },
+    /// Стереть данные приложения.
+    ClearAppData {
+        phone: u32,
+        package: String,
+    },
+    /// Удалить приложение (`keep_data`: оставить данные).
+    UninstallApp {
+        phone: u32,
+        package: String,
+        #[serde(default)]
+        keep_data: bool,
+    },
+    /// Установить APK, уже лежащий на телефоне (положите его командой `FilePut`). `sha256` проверяется на телефоне.
+    InstallApk {
+        phone: u32,
+        path: String,
+        #[serde(default)]
+        allow_downgrade: bool,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Журнал системы: последние `lines` строк (по умолчанию 500), по приложению и уровню (`V D I W E F`).
+    Logcat {
+        phone: u32,
+        #[serde(default)]
+        lines: Option<u32>,
+        #[serde(default)]
+        package: Option<String>,
+        #[serde(default)]
+        level: Option<String>,
+    },
+    /// Запустить приложение (`activity`: `пакет/Активность` не нужна, достаточно имени активности).
+    LaunchApp {
+        phone: u32,
+        package: String,
+        #[serde(default)]
+        activity: Option<String>,
+    },
+    /// Пакеты на телефоне: со значком запуска, а с `all` все. Ответ `data.packages`.
+    ListApps {
+        phone: u32,
+        #[serde(default)]
+        all: bool,
+    },
+    /// Приложение на переднем плане: `data.package`, `data.activity` (и `blocked`, если пакет в блок-листе).
+    ForegroundApp {
+        phone: u32,
+    },
+    /// Всё дерево экрана: `data.elements` с границами и центром в долях экрана.
+    UiDump {
+        phone: u32,
+    },
+    /// Элементы экрана по селектору (поля: `text`, `text_contains`, `id`, `desc`, `desc_contains`, `class`, `package`, `checked`,
+    /// `enabled`, `focused`, `clickable`, `scrollable`, `selected`, `ignore_case`, `any`: варианты «или»).
+    UiFind {
+        phone: u32,
+        selector: Selector,
+    },
+    /// Готовый список элементов для показа: вид (`kind`), подпись, точка нажатия.
+    UiElements {
+        phone: u32,
+    },
+    /// Элемент под точкой (доли экрана).
+    UiAt {
+        phone: u32,
+        x: f64,
+        y: f64,
+    },
+    /// Поле ввода в фокусе.
+    UiFocused {
+        phone: u32,
+    },
+    /// Ждать появления (`gone`: исчезновения) элемента, `timeout` секунд (по умолчанию 10, до 120). `data.ok`, `data.elements`.
+    WaitFor {
+        phone: u32,
+        selector: Selector,
+        #[serde(default)]
+        timeout: Option<f64>,
+        #[serde(default)]
+        gone: bool,
+    },
+    /// Набрать текст в поле в фокусе (по ADB только печатный ASCII).
+    TypeText {
+        phone: u32,
+        text: String,
+    },
+    /// Блок-лист пакетов (маска `*` в начале или в конце): запуск таких приложений командой `LaunchApp` отклоняется.
+    SetBlocklist {
+        packages: Vec<String>,
+    },
+    /// Системное окно (разрешение, установщик, сбой). `action`: `allow` или `deny` нажимает кнопку. `data.present`, `data.buttons`.
+    SystemDialog {
+        phone: u32,
+        #[serde(default)]
+        action: Option<String>,
+    },
+    /// Причины последних завершений приложения. `data.text`.
+    ExitInfo {
+        phone: u32,
+        package: String,
+    },
+    /// Проверка приложений при установке по ADB.
+    SetPackageVerifier {
+        phone: u32,
+        on: bool,
+    },
+    /// Буфер обмена телефона (нужен компаньон).
+    GetClipboard {
+        phone: u32,
+    },
+    SetClipboard {
+        phone: u32,
+        text: String,
+    },
+    /// Внешний адрес телефона. `data.ip`.
+    PublicIp {
+        phone: u32,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Wi-Fi телефона вкл/выкл. `data.previous`: было ли включено.
+    SetWifi {
+        phone: u32,
+        on: bool,
+    },
+    /// Правила выбора пути на ходу. `prefer`: `usb`/`adb`/`serial` предпочесть, `auto` сбросить; с `serial` для одного
+    /// телефона. `fallback_secs`: через сколько секунд пробовать другой путь (0: не переключаться); `scan_secs`: период поиска.
+    SetConnectPolicy {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default)]
+        prefer: Option<String>,
+        #[serde(default)]
+        fallback_secs: Option<f64>,
+        #[serde(default)]
+        scan_secs: Option<f64>,
+        /// Применить, только если для телефона (`serial`) предпочтение ещё не задано.
+        #[serde(default)]
+        if_unset: bool,
+    },
+    /// Выдать компаньону права по ADB (статистика использования, уведомления). `data.granted`, `data.failed`.
+    CompanionPermissions {
+        phone: u32,
+    },
+    /// Установить APK компаньона (путь на телефоне), выдать права и запустить. Ответ как у `CompanionPermissions`.
+    CompanionInstall {
+        phone: u32,
+        path: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Команда прямо компаньону на телефоне: `call` — JSON `{"op": …}` (PROTOCOL.md §9), в ответ `data` компаньона.
+    /// Работает по USB-аксессуару, даже если у телефона есть ADB.
+    CompanionCall {
+        phone: u32,
+        call: serde_json::Value,
+    },
+    /// Перезапустить приложение-компаньон на телефоне.
+    CompanionRestart {
+        phone: u32,
+    },
+    /// Начать запись касаний человека в сценарий (по ADB). Ответ `RecordState`; дальше событие `RecordState` при каждом изменении.
+    RecordStart {
+        phone: u32,
+    },
+    /// Пауза записи (`on` по умолчанию `true`; `false`: продолжить).
+    RecordPause {
+        phone: u32,
+        #[serde(default)]
+        on: Option<bool>,
+    },
+    /// Закончить запись: ответ `RecordResult` с готовым Lua. `name`, `origin`: имя и описание сценария.
+    RecordStop {
+        phone: u32,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        origin: Option<String>,
+    },
+    /// Снимок записи телефона (`RecordState`).
+    RecordState {
+        phone: u32,
+    },
+    /// Снимки всех идущих записей (`RecordList`).
+    RecordList,
+    /// Заменить шаги: порядок как в списке, `id: 0` новый шаг, не названные удалены.
+    RecordSetSteps {
+        phone: u32,
+        steps: Vec<serde_json::Value>,
+    },
+    /// Свежий список элементов экрана для выбора проверки (`RecordScreen`).
+    RecordScreen {
+        phone: u32,
+    },
+    /// Добавить проверку «на экране видно» по элементу `idx` снимка `num`.
+    RecordAddCheck {
+        phone: u32,
+        num: u32,
+        idx: u32,
+    },
+    /// Убрать запись без сохранения.
+    RecordDiscard {
+        phone: u32,
+    },
+    /// Состояние демона: версия, протокол, телефоны. Ответ `Health`.
+    Health,
+    /// Выход в сеть (`online`), локальный адрес и интерфейс.
+    NetworkInfo {
+        phone: u32,
+    },
+    /// Режим полёта.
+    SetAirplaneMode {
+        phone: u32,
+        on: bool,
+    },
+    /// Мобильные данные.
+    SetMobileData {
+        phone: u32,
+        on: bool,
+    },
+    /// Не давать экрану гаснуть (при выключении вернуть прежнее значение из ответа `previous`).
+    StayAwake {
+        phone: u32,
+        on: bool,
+    },
+    /// Экран включён ли, заблокирован ли.
+    ScreenState {
+        phone: u32,
+    },
+    /// Системная кнопка по имени: `back home recents menu power wakeup sleep volume_up volume_down volume_mute enter delete tab`.
+    Button {
+        phone: u32,
+        name: String,
     },
     Unwatch {
         phone: u32,
@@ -179,8 +433,48 @@ pub enum ServerMsg {
         path: String,
         names: Vec<String>,
     },
+    /// Результат операции над телефоном (`DeviceInfo`, `AppInfo`, `InstallApk` …): `op` имя команды, `data` объект.
+    DeviceResult {
+        phone: u32,
+        op: String,
+        data: serde_json::Value,
+    },
     /// Пароль принят.
     Authed,
+    /// Снимок записи (ответ на `RecordStart`/`RecordState`/`RecordSetSteps`/`RecordAddCheck`/`RecordPause` и событие при изменении).
+    RecordState {
+        phone: u32,
+        state: serde_json::Value,
+    },
+    /// Ответ на `SetConnectPolicy` для одного телефона: `same` (уже так), `switching` (переключаем путь), `connecting` (подключаем).
+    ConnectPolicy {
+        chosen: Option<String>,
+    },
+    RecordList {
+        records: Vec<serde_json::Value>,
+    },
+    RecordScreen {
+        phone: u32,
+        num: u32,
+        elements: Vec<serde_json::Value>,
+    },
+    /// Итог записи: Lua-сценарий. `problem`: первый шаг, который не перевёлся (он в сценарий не вошёл).
+    RecordResult {
+        phone: u32,
+        name: String,
+        origin: String,
+        lua: String,
+        problem: Option<String>,
+        steps: u32,
+    },
+    /// Ответ на `Health`: версия сервера, протокол, подробности по телефонам.
+    Health {
+        server: String,
+        protocol: u32,
+        phones: Vec<serde_json::Value>,
+        /// Последние ошибки (до 100): `{at, phone, kind, detail}`; `at` в секундах Unix.
+        errors: Vec<serde_json::Value>,
+    },
     /// Список телефонов: номера и подробности (состояние, путь, серийник, имя, экран).
     Phones {
         phones: Vec<u32>,
@@ -334,6 +628,7 @@ mod tests {
     fn json_commands_roundtrip() {
         let msgs = vec![
             ClientMsg::List,
+            ClientMsg::Health,
             ClientMsg::Watch { phone: 7, fps: Some(5.0), on_change: true, audio: false },
             ClientMsg::TouchEx {
                 phone: 7,
