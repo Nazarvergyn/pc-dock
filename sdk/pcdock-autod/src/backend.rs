@@ -483,32 +483,38 @@ impl FarmTarget {
     }
 }
 
-/// Связь с `pcdockd`, которая переподключается сама: пока связи нет, телефонов не видно и команды отказывают.
+struct HeldWatch {
+    refs: usize,
+    serial: Option<String>,
+    remote: Option<u32>,
+}
+
+type FarmConnection = (Arc<FarmBackend>, u64);
+
+/// Связь с `pcdockd`, которая переподключается сама.
 pub struct ReconnectBackend {
-    inner: std::sync::RwLock<Option<Arc<FarmBackend>>>,
+    inner: std::sync::RwLock<Option<FarmConnection>>,
+    watches: Mutex<HashMap<u32, HeldWatch>>,
 }
 
 impl ReconnectBackend {
     /// Запускает поток подключения и переподключения.
     pub fn start(target: FarmTarget, token: Option<String>, fps: f32) -> Arc<Self> {
-        let me = Arc::new(Self { inner: std::sync::RwLock::new(None) });
+        let me = Arc::new(Self { inner: std::sync::RwLock::new(None), watches: Mutex::new(HashMap::new()) });
         let weak = Arc::downgrade(&me);
         thread::Builder::new()
             .name("autod-farm-link".into())
             .spawn(move || {
                 let mut warned = false;
+                let mut sequence_base = 0;
                 loop {
                     let Some(me) = weak.upgrade() else { return };
-                    let alive = me.inner.read().unwrap().as_ref().is_some_and(|b| b.is_alive());
-                    if !alive {
-                        if me.inner.read().unwrap().is_some() {
-                            log::warn!("связь с pcdockd потеряна, переподключаюсь");
-                            *me.inner.write().unwrap() = None;
-                        }
+                    if !me.is_connected() {
                         match target.connect(token.as_deref()).and_then(|c| FarmBackend::new(c, fps)) {
-                            Ok(b) => {
+                            Ok(backend) => {
+                                me.replace(backend, sequence_base);
+                                sequence_base += 1u64 << 32;
                                 log::info!("подключён к pcdockd ({target:?})");
-                                *me.inner.write().unwrap() = Some(b);
                                 warned = false;
                             }
                             Err(e) => {
@@ -517,6 +523,11 @@ impl ReconnectBackend {
                                     warned = true;
                                 }
                             }
+                        }
+                    } else if let Ok(backend) = me.get() {
+                        let mut watches = me.watches.lock().unwrap();
+                        if watches.values().any(|watch| watch.remote.is_none()) {
+                            Self::restore(&backend, &mut watches);
                         }
                     }
                     drop(me);
@@ -527,12 +538,53 @@ impl ReconnectBackend {
         me
     }
 
+    fn replace(&self, backend: Arc<FarmBackend>, sequence_base: u64) {
+        let mut watches = self.watches.lock().unwrap();
+        for watch in watches.values_mut() {
+            watch.remote = None;
+        }
+        Self::restore(&backend, &mut watches);
+        *self.inner.write().unwrap() = Some((backend, sequence_base));
+    }
+
+    fn restore(backend: &FarmBackend, watches: &mut HashMap<u32, HeldWatch>) {
+        let phones = backend.phones();
+        for (&id, watch) in watches {
+            if watch.remote.is_some() {
+                continue;
+            }
+            let phone = phones.iter().find(|phone| match &watch.serial {
+                Some(serial) => phone.serial.as_ref() == Some(serial),
+                None => phone.id == id,
+            });
+            if let Some(phone) = phone {
+                if backend.acquire(phone.id).is_ok() {
+                    watch.remote = Some(phone.id);
+                }
+            }
+        }
+    }
+
     pub fn is_connected(&self) -> bool {
-        self.inner.read().unwrap().as_ref().is_some_and(|b| b.is_alive())
+        self.get().is_ok()
+    }
+
+    fn connection(&self) -> Option<FarmConnection> {
+        self.inner.read().unwrap().as_ref().filter(|(b, _)| b.is_alive()).cloned()
     }
 
     fn get(&self) -> Result<Arc<FarmBackend>, String> {
-        self.inner.read().unwrap().clone().ok_or_else(|| "нет связи с pcdockd".to_string())
+        self.connection().map(|(b, _)| b).ok_or_else(|| "нет связи с pcdockd".to_string())
+    }
+
+    fn frame_source(&self, phone: u32) -> Option<(Arc<FarmBackend>, u32, u64)> {
+        let watches = self.watches.lock().unwrap();
+        let (backend, base) = self.connection()?;
+        let id = match watches.get(&phone) {
+            Some(watch) => watch.remote?,
+            None => phone,
+        };
+        Some((backend, id, base))
     }
 }
 
@@ -565,18 +617,54 @@ impl Backend for ReconnectBackend {
         self.get()?.enable(phone, kind, on)
     }
     fn acquire(&self, phone: u32) -> Result<(), String> {
-        self.get()?.acquire(phone)
+        let mut watches = self.watches.lock().unwrap();
+        if let Some(watch) = watches.get_mut(&phone) {
+            watch.refs += 1;
+            return Ok(());
+        }
+        let backend = self.get()?;
+        backend.acquire(phone)?;
+        let serial = backend.phone(phone).and_then(|info| info.serial);
+        watches.insert(phone, HeldWatch { refs: 1, serial, remote: Some(phone) });
+        Ok(())
     }
     fn release(&self, phone: u32) {
-        if let Ok(b) = self.get() {
-            b.release(phone)
+        let mut watches = self.watches.lock().unwrap();
+        let Some(watch) = watches.get_mut(&phone) else { return };
+        watch.refs -= 1;
+        if watch.refs == 0 {
+            let remote = watch.remote;
+            watches.remove(&phone);
+            if let (Ok(backend), Some(remote)) = (self.get(), remote) {
+                backend.release(remote);
+            }
         }
     }
     fn latest_frame(&self, phone: u32) -> Option<Frame> {
-        self.get().ok()?.latest_frame(phone)
+        let (backend, id, base) = self.frame_source(phone)?;
+        let mut frame = backend.latest_frame(id)?;
+        frame.seq += base;
+        Some(frame)
     }
     fn wait_frame(&self, phone: u32, after: Option<u64>, timeout: Duration) -> Option<Frame> {
-        self.get().ok()?.wait_frame(phone, after, timeout)
+        let started = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if let Some((backend, id, base)) = self.frame_source(phone) {
+                let remote_after = after.and_then(|seq| seq.checked_sub(base));
+                if let Some(mut frame) =
+                    backend.wait_frame(id, remote_after, remaining.min(Duration::from_millis(200)))
+                {
+                    frame.seq += base;
+                    return Some(frame);
+                }
+            } else if !remaining.is_zero() {
+                thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            if remaining.is_zero() {
+                return None;
+            }
+        }
     }
     fn file_put(&self, phone: u32, dest: &str, data: &[u8], media: bool) -> Result<(), String> {
         self.get()?.file_put(phone, dest, data, media)
@@ -592,5 +680,56 @@ impl Backend for ReconnectBackend {
     }
     fn device(&self, phone: u32, msg: Value) -> Result<Value, String> {
         self.get()?.device(phone, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcdock_net::{Handler, Hub};
+
+    struct TestFarm(u32);
+
+    impl Handler<()> for TestFarm {
+        fn client_data(&self) {}
+
+        fn hello(&self) -> Value {
+            json!({"ev": "Hello", "protocol": 1})
+        }
+
+        fn on_json(&self, hub: &Hub<()>, client: u64, id: Option<u64>, msg: Value) {
+            if msg["op"] == "List" {
+                hub.reply(client, id, json!({"ev": "Phones", "details": [{"phone": self.0, "serial": "PHONE", "state": "ready"}]}));
+            } else {
+                hub.reply(client, id, json!({"ev": "Watched", "phone": self.0}));
+            }
+        }
+    }
+
+    fn backend(id: u32) -> Arc<FarmBackend> {
+        let addr = Hub::new(TestFarm(id), None).run_tcp("127.0.0.1:0").unwrap();
+        FarmBackend::new(Client::connect_tcp(&addr.to_string(), None).unwrap(), 5.0).unwrap()
+    }
+
+    #[test]
+    fn reconnect_restores_watches_by_serial_and_keeps_frame_sequence_increasing() {
+        let link = ReconnectBackend { inner: std::sync::RwLock::new(None), watches: Mutex::default() };
+        let first = backend(1);
+        link.replace(first, 0);
+        link.acquire(1).unwrap();
+        link.acquire(1).unwrap();
+        let next = backend(42);
+        link.replace(next.clone(), 1u64 << 32);
+        assert_eq!(next.watches.lock().unwrap().get(&42), Some(&1));
+        next.frames
+            .frames
+            .lock()
+            .unwrap()
+            .insert(42, Frame { seq: 1, pts_us: 0, jpeg: Arc::new(vec![1]), hash: 0 });
+        assert_eq!(link.wait_frame(1, Some(200), Duration::ZERO).unwrap().seq, (1u64 << 32) + 1);
+        link.release(1);
+        assert!(next.watches.lock().unwrap().contains_key(&42));
+        link.release(1);
+        assert!(!next.watches.lock().unwrap().contains_key(&42));
     }
 }

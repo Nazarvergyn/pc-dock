@@ -249,7 +249,7 @@ fn frames_are_requested_from_the_farm_only_while_a_script_needs_them() {
     e.push_frame(2);
     assert!(e.runs.wait(&run, Duration::from_secs(10)));
     let info = c.request(json!({"op": "RunInfo", "run": run})).unwrap();
-    assert_eq!(info["report"]["status"], "passed", "{info}");
+    assert_eq!(info["report"]["status"], "ok", "{info}");
     // После прогона подписка снята: видео на телефоне выключено.
     assert!(e.wait_inputs("video: false"), "{}", e.inputs());
     assert!(
@@ -323,6 +323,43 @@ fn failure_screenshot_is_listed_and_downloadable_over_the_wire() {
     for bad in ["../report.json", "report.json", "events.jsonl", ".hidden", "a/b"] {
         assert!(c.request(json!({"op": "Artifact", "run": run, "name": bad})).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn completed_run_serves_a_large_artifact_as_ordered_chunks() {
+    let e = env("large-artifact");
+    let c = e.client();
+    let script = e.put(&c, "sample", "assert.eq(1, 1)");
+    let run = c.request(json!({"op": "Run", "script": script, "phones": [], "follow": false})).unwrap()
+        ["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(e.runs.wait(&run, Duration::from_secs(5)));
+    let size = pcdock_net::MAX_PACKET_SIZE + 137;
+    let name = "rec-1.avi";
+    let file = std::fs::File::create(e._dir.join("runs").join(&run).join(name)).unwrap();
+    file.set_len(size as u64).unwrap();
+    assert!(c
+        .request(json!({"op": "Artifact", "run": run, "name": name}))
+        .unwrap_err()
+        .to_string()
+        .contains("chunked"));
+    let binary = c.take_binary().unwrap();
+    let reply = c.request(json!({"op": "Artifact", "run": run, "name": name, "chunked": true})).unwrap();
+    assert_eq!(reply["size"], size);
+    assert_eq!(reply["chunked"], true);
+    let mut offset = 0;
+    while offset < size {
+        let (kind, bytes) = binary.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(kind, service::KIND_ARTIFACT);
+        let chunk = pcdock_client::ArtifactChunk::parse(&bytes).unwrap();
+        assert_eq!(chunk.name, name);
+        assert_eq!(chunk.offset, offset as u64);
+        assert!(chunk.data.iter().all(|&b| b == 0));
+        offset += chunk.data.len();
+    }
+    assert_eq!(offset, size);
 }
 
 #[test]
@@ -484,7 +521,7 @@ fn lua_scripts_move_files_through_the_whole_chain() {
         .to_string();
     assert!(runs.wait(&run, Duration::from_secs(30)));
     let info = c.request(json!({"op": "RunInfo", "run": run})).unwrap();
-    assert_eq!(info["report"]["status"], "passed", "{info}");
+    assert_eq!(info["report"]["status"], "ok", "{info}");
     assert_eq!(fs.0.lock().unwrap().get("/sdcard/Download/big.txt").map(Vec::len), Some(big.len()));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -510,7 +547,7 @@ fn params_are_validated_and_defaults_applied_at_run() {
     let ok = c.request(json!({"op": "Run", "script": id, "args": {"user": "ann"}, "follow": false})).unwrap();
     let run = ok["run"].as_str().unwrap().to_string();
     assert!(e.runs.wait(&run, Duration::from_secs(5)));
-    assert_eq!(c.request(json!({"op": "RunInfo", "run": run})).unwrap()["report"]["status"], "passed");
+    assert_eq!(c.request(json!({"op": "RunInfo", "run": run})).unwrap()["report"]["status"], "ok");
 }
 
 #[test]
@@ -548,7 +585,7 @@ fn chain_runs_steps_in_rounds_retries_and_reports() {
         }
     }
     assert_eq!(steps.len(), 4, "{steps:?}");
-    assert_eq!(steps[0], (1, 1, "passed".into()));
+    assert_eq!(steps[0], (1, 1, "ok".into()));
     assert_eq!(steps[1], (1, 2, "failed".into()));
     assert_eq!(steps[3].0, 2);
     let info = c.request(json!({"op": "ChainInfo", "chain": chain})).unwrap();

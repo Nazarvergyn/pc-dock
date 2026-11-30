@@ -2,6 +2,7 @@
 name = "pcdockd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "PC Dock daemon: owns phones on any transport, serves one app protocol."
 license.workspace = true
 repository.workspace = true

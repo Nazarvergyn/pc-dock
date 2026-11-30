@@ -1,6 +1,7 @@
 //! Готовая настройка фермы с USB и ADB: из `FarmConfig` получается ферма с обнаружением и фабрикой каналов.
 //! Демон и C ABI превращают свои входы (аргументы, JSON) в `FarmConfig` и больше ничего не решают.
 
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use pcdock_core::link::{Discovery, LinkFactory, PhoneLink, Sighting, Transport};
@@ -32,8 +33,10 @@ pub struct FarmConfig {
     pub vendor_ids: Vec<u16>,
     /// Адрес ADB-сервера; `None` — локальный.
     pub adb_server: Option<String>,
-    /// Первый локальный порт для проброса ADB; следующие телефоны берут порты выше.
+    /// Первый порт для выделенного диапазона ADB. 0 поручает выбор свободного порта серверу ADB.
     pub adb_local_port: u16,
+    /// Поправки ориентации касания USB/AOA по серийнику, в четвертях оборота.
+    pub usb_touch_rotation: std::collections::HashMap<String, u8>,
     /// APK серверного процесса для ADB-режима (`server-adb`). Без него ADB-телефоны не подключаются.
     pub server_apk: Option<std::path::PathBuf>,
     /// Скорость последовательных труб (у USB-CDC не влияет).
@@ -63,9 +66,10 @@ impl Default for FarmConfig {
             serial: false,
             vendor_ids: ANDROID_VIDS.to_vec(),
             adb_server: None,
-            adb_local_port: 47000,
+            adb_local_port: 0,
+            usb_touch_rotation: Default::default(),
             serial_baud: pcdock_serial::DEFAULT_BAUD,
-            server_apk: std::env::var_os("PCDOCK_SERVER_APK").map(Into::into),
+            server_apk: default_server_apk(),
             every: d.every,
             lost_after: d.lost_after,
             order: d.order,
@@ -73,6 +77,21 @@ impl Default for FarmConfig {
             fallback_after: d.fallback_after,
         }
     }
+}
+
+fn default_server_apk() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("PCDOCK_SERVER_APK").filter(|p| !p.is_empty()) {
+        return Some(path.into());
+    }
+    let home = std::env::var_os("PCDOCK_HOME")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|p| std::path::PathBuf::from(p).join(".pcdock"))
+        })?;
+    let path = home.join("server-adb.apk");
+    path.is_file().then_some(path)
 }
 
 #[cfg(feature = "json")]
@@ -216,21 +235,71 @@ impl Farm {
         };
         let factory = DefaultFactory {
             session: cfg.session(),
-            next_adb_port: cfg.adb_local_port,
+            adb_port_base: cfg.adb_local_port,
+            usb_touch_rotation: cfg.usb_touch_rotation,
             adb_server: cfg.adb_server.clone(),
             server_apk: cfg.server_apk.clone(),
             serial_baud: cfg.serial_baud,
         };
         let mut farm = Farm::new();
+        let providers = providers
+            .into_iter()
+            .map(|provider| BackgroundDiscovery::start(provider).map(|p| Box::new(p) as Box<dyn Discovery>))
+            .collect::<Result<Vec<_>, _>>()?;
         farm.enable_discovery(providers, Box::new(factory), discovery);
         Ok((farm, warnings))
+    }
+}
+
+struct BackgroundDiscovery {
+    request: mpsc::SyncSender<()>,
+    snapshot: Arc<Mutex<Option<Vec<Sighting>>>>,
+    last: Vec<Sighting>,
+}
+
+impl BackgroundDiscovery {
+    fn start(mut provider: Box<dyn Discovery>) -> Result<Self, String> {
+        let (request, requests) = mpsc::sync_channel(1);
+        let snapshot = Arc::new(Mutex::new(None));
+        let output = snapshot.clone();
+        std::thread::Builder::new()
+            .name("phone-discovery".into())
+            .spawn(move || loop {
+                let requested = match requests.recv_timeout(Duration::from_millis(100)) {
+                    Ok(()) => true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if provider.changed() || requested {
+                    let found = provider.scan();
+                    *output.lock().unwrap() = Some(found);
+                }
+            })
+            .map_err(|e| format!("не встал поток обнаружения: {e}"))?;
+        Ok(Self { request, snapshot, last: Vec::new() })
+    }
+}
+
+impl Discovery for BackgroundDiscovery {
+    fn changed(&mut self) -> bool {
+        self.snapshot.lock().unwrap().is_some()
+    }
+
+    fn scan(&mut self) -> Vec<Sighting> {
+        if let Some(found) = self.snapshot.lock().unwrap().take() {
+            self.last = found;
+        } else {
+            let _ = self.request.try_send(());
+        }
+        self.last.clone()
     }
 }
 
 /// Создаёт канал по факту обнаружения: USB-аксессуар или ADB.
 struct DefaultFactory {
     session: Config,
-    next_adb_port: u16,
+    adb_port_base: u16,
+    usb_touch_rotation: std::collections::HashMap<String, u8>,
     adb_server: Option<String>,
     server_apk: Option<std::path::PathBuf>,
     serial_baud: u32,
@@ -242,15 +311,15 @@ impl LinkFactory for DefaultFactory {
             Transport::Usb => {
                 let port: UsbPort = s.address.parse()?;
                 let target = PhoneSelector { port: Some(port), serial: s.serial.clone() };
-                let link = UsbLink::new(
-                    self.session.clone(),
-                    Settings { target: Some(target), ..Settings::default() },
-                )?;
+                let mut session = self.session.clone();
+                if let Some(offset) = s.serial.as_ref().and_then(|serial| self.usb_touch_rotation.get(serial))
+                {
+                    session.hid.touch_rotation_offset = *offset;
+                }
+                let link = UsbLink::new(session, Settings { target: Some(target), ..Settings::default() })?;
                 Ok(Box::new(link))
             }
             Transport::Adb => {
-                let local = self.next_adb_port;
-                self.next_adb_port = self.next_adb_port.checked_add(1).unwrap_or(47000);
                 let apk = self.server_apk.clone().ok_or(
                     "для ADB нужен APK сервера: ключ server_apk (pcdockd --server-apk) или переменная PCDOCK_SERVER_APK",
                 )?;
@@ -258,8 +327,10 @@ impl LinkFactory for DefaultFactory {
                     Some(addr) => pcdock_adb::Adb::new(addr.clone()),
                     None => pcdock_adb::Adb::local(),
                 };
-                let link = pcdock_adb::AdbLink::new(self.session.clone(), s.address.clone(), local)
-                    .with_server(adb, pcdock_adb::ServerSpec { apk, socket: "pcdock".into() });
+                let link =
+                    pcdock_adb::AdbLink::new(self.session.clone(), s.address.clone(), self.adb_port_base)
+                        .with_port_count(if self.adb_port_base == 0 { 1 } else { 64 })
+                        .with_server(adb, pcdock_adb::ServerSpec { apk, socket: "pcdock".into() });
                 Ok(Box::new(link))
             }
             Transport::Serial => Ok(Box::new(pcdock_serial::SerialLink::open(

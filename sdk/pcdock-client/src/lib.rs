@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use interprocess::local_socket::{traits::Stream as _, GenericNamespaced, Stream as LocalStream, ToNsName};
 use interprocess::TryClone;
-use pcdock_net::{envelope, KIND_JSON};
+use pcdock_net::{envelope, KIND_JSON, MAX_PACKET_SIZE};
 use serde_json::{json, Value};
 
 /// Версия протокола, с которой умеет работать клиент.
@@ -35,6 +35,27 @@ pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;
 /// Тип бинарного пакета: данные файла.
 pub const KIND_FILE: u8 = 3;
+/// Тип бинарного пакета: вложение прогона.
+pub const KIND_ARTIFACT: u8 = 4;
+
+/// Часть вложения из ответа `Artifact` с `chunked: true`.
+pub struct ArtifactChunk<'a> {
+    pub name: &'a str,
+    pub offset: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> ArtifactChunk<'a> {
+    pub fn parse(payload: &'a [u8]) -> Option<Self> {
+        let name_end = 1 + usize::from(*payload.first()?);
+        let offset_end = name_end + 8;
+        Some(Self {
+            name: std::str::from_utf8(payload.get(1..name_end)?).ok()?,
+            offset: u64::from_le_bytes(payload.get(name_end..offset_end)?.try_into().ok()?),
+            data: payload.get(offset_end..)?,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -160,8 +181,12 @@ impl Client {
                 .spawn(move || {
                     while let Ok((kind, body)) = read_packet(&mut reader) {
                         if kind != KIND_JSON {
-                            // Медленному потребителю бинарные пакеты не копятся: лишние отбрасываются.
-                            let _ = bin_tx.try_send((kind, body));
+                            if kind == KIND_ARTIFACT {
+                                let _ = bin_tx.send((kind, body));
+                            } else {
+                                // Медленный потребитель кадров пропускает устаревшие данные.
+                                let _ = bin_tx.try_send((kind, body));
+                            }
                             continue;
                         }
                         let Ok(v) = serde_json::from_slice::<Value>(&body) else { continue };
@@ -213,12 +238,7 @@ impl Client {
     }
 
     fn write(&self, msg: &Value) -> Result<(), Error> {
-        if self.is_closed() {
-            return Err(Error::Closed);
-        }
-        let bytes = envelope(KIND_JSON, msg.to_string().as_bytes());
-        let mut w = self.inner.write.lock().unwrap();
-        w.write_all(&bytes).and_then(|_| w.flush()).map_err(|e| Error::Io(e.to_string()))
+        self.send_binary(KIND_JSON, msg.to_string().as_bytes())
     }
 
     /// Отправляет бинарный пакет (например, данные файла).
@@ -226,13 +246,17 @@ impl Client {
         if self.is_closed() {
             return Err(Error::Closed);
         }
+        if payload.len() >= MAX_PACKET_SIZE {
+            return Err(Error::Protocol("пакет превышает 32 МиБ".into()));
+        }
         let mut w = self.inner.write.lock().unwrap();
         w.write_all(&envelope(kind, payload)).and_then(|_| w.flush()).map_err(|e| Error::Io(e.to_string()))
     }
 
-    /// Запрос с ответом: сам назначает `id`, ждёт ответ до 10 секунд. Ответ `Error` превращается в `Err(Remote)`.
+    /// Запрос с ответом. Назначает `id` и выбирает срок по операции.
     pub fn request(&self, msg: Value) -> Result<Value, Error> {
-        self.request_timeout(msg, Duration::from_secs(10))
+        let timeout = operation_timeout(&msg);
+        self.request_timeout(msg, timeout)
     }
 
     pub fn request_timeout(&self, mut msg: Value, timeout: Duration) -> Result<Value, Error> {
@@ -267,11 +291,23 @@ impl Client {
     }
 }
 
+fn operation_timeout(msg: &Value) -> Duration {
+    let seconds = match msg["op"].as_str() {
+        Some("InstallApk" | "CompanionInstall") => 360,
+        Some("AppInfo") => 300,
+        Some("Logcat" | "DeviceInfo" | "DeviceStats" | "RecordStart" | "FileGet" | "FilePut") => 60,
+        Some("WaitFor") => (msg["timeout"].as_f64().unwrap_or(10.0).clamp(0.0, 120.0).ceil() as u64) + 40,
+        Some("UiDump" | "UiFind" | "UiElements" | "UiAt" | "UiFocused" | "SystemDialog") => 40,
+        _ => 10,
+    };
+    Duration::from_secs(seconds)
+}
+
 fn read_packet(rd: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
     let mut len = [0u8; 4];
     rd.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
-    if len == 0 || len > 64 * 1024 * 1024 {
+    if len == 0 || len > MAX_PACKET_SIZE {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "плохая длина пакета"));
     }
     let mut buf = vec![0u8; len];
@@ -284,6 +320,15 @@ fn read_packet(rd: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_device_operations_get_a_larger_timeout_and_packets_share_the_server_limit() {
+        assert_eq!(operation_timeout(&json!({"op": "List"})), Duration::from_secs(10));
+        assert!(operation_timeout(&json!({"op": "InstallApk"})) > Duration::from_secs(300));
+        assert!(operation_timeout(&json!({"op": "WaitFor", "timeout": 90})) > Duration::from_secs(90));
+        let size = (MAX_PACKET_SIZE as u32 + 1).to_le_bytes();
+        assert_eq!(read_packet(&mut size.as_slice()).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
     use pcdock_core::link::{InputCmd, LinkError, PhoneLink};
     use pcdock_core::session::Event;
     use pcdock_farm::Farm;

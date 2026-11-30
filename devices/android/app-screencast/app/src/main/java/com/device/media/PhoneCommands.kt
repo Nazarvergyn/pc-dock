@@ -40,6 +40,13 @@ object PhoneCommands {
             "Button" -> button(ctx, j.getString("name"))
             "ScreenState" -> screenState(ctx)
             "NetworkInfo" -> network(ctx)
+            "ScreenTree" -> {
+                val after = j.optLong("after", -1)
+                val snapshot = ScreenTreeCache.read(after, j.optLong("wait_ms", 0))
+                check(snapshot.active) { "включите службу PC Dock в настройках специальных возможностей" }
+                JSONObject().put("revision", snapshot.revision)
+                    .put("xml", if (snapshot.revision != after) snapshot.xml else JSONObject.NULL)
+            }
             else -> throw IllegalArgumentException("компаньон не умеет $op")
         }
         CommandResultData(true, data.toString())

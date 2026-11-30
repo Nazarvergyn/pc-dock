@@ -2,8 +2,13 @@
 name = "pcdock-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Ядро PC Dock: протокол, ввод и сессия. Не знает об ОС и не выполняет ввод-вывод (sans-IO)."
 license.workspace = true
 repository.workspace = true
 publish = false
 [dependencies]
+jpeg-decoder = { version = "0.3", default-features = false, optional = true }
+
+[features]
+vision = ["dep:jpeg-decoder"]

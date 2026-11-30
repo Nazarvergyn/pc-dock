@@ -115,8 +115,21 @@ class ScreenCaptureService : Service(), HostLink.Listener {
 
     // Звук: захват через ту же проекцию + глушим локальный вывод, как будто мы колонка
     private var audioCapture: AudioCapture? = null
-    private var audioManager: AudioManager? = null
-    private var prevMusicVolume = -1
+    private val musicVolume by lazy {
+        val manager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val prefs = getSharedPreferences("audio_capture", Context.MODE_PRIVATE)
+        val key = "previous_music_volume"
+        MusicVolume(
+            { manager.getStreamVolume(AudioManager.STREAM_MUSIC) },
+            { manager.setStreamVolume(AudioManager.STREAM_MUSIC, it, 0) },
+            { prefs.getInt(key, -1).takeIf { it >= 0 } },
+            { value ->
+                val editor = prefs.edit()
+                if (value == null) editor.remove(key) else editor.putInt(key, value)
+                editor.commit()
+            },
+        )
+    }
     private var audioActive = false
     private var audioFramesSent = 0L
 
@@ -151,6 +164,11 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         override fun onDisplayChanged(displayId: Int) {
             if (displayId == Display.DEFAULT_DISPLAY) relayout("onDisplayChanged")
         }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        restoreMusicVolume()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -390,7 +408,6 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     private fun restartProjection(resultCode: Int, data: Intent) {
         Log.d(TAG, "restartProjection: пересоздаю захват на новом токене")
         try {
-            val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection?.stop()
         } catch (e: Exception) {
             Log.w(TAG, "Не удалось остановить старую проекцию: $e")
@@ -561,16 +578,12 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "no projection").encode())
             return
         }
-        val mgr = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        audioManager = mgr
         // Глушим локальный вывод, как будто мы внешняя колонка. Захват идёт до громкости,
         // поэтому данные продолжают идти, а из динамика тихо. Громкость вернём при остановке.
         try {
-            prevMusicVolume = mgr.getStreamVolume(AudioManager.STREAM_MUSIC)
-            mgr.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+            musicVolume.mute()
         } catch (e: Exception) {
             Log.w(TAG, "Не удалось приглушить музыку: $e")
-            prevMusicVolume = -1
         }
         val cap = AudioCapture(projection, object : AudioCapture.Listener {
             override fun onPcm(data: ByteArray, ptsUs: Long) {
@@ -584,36 +597,35 @@ class ScreenCaptureService : Service(), HostLink.Listener {
                 Log.w(TAG, "Звук: $message")
                 handler?.post {
                     link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, message).encode())
-                    stopAudio(restoreVolume = true)
+                    stopAudio()
                     stream.audio = false
                 }
             }
         })
         if (!cap.start()) {
-            stopAudio(restoreVolume = true)
+            stopAudio()
             stream.audio = false
             return
         }
         audioCapture = cap
         audioActive = true
         link?.sendControl(Messages.audioConfig(AudioCapture.SAMPLE_RATE, AudioCapture.CHANNELS).encode())
-        Log.d(TAG, "Звук включён: PCM ${AudioCapture.SAMPLE_RATE} Гц стерео, музыка приглушена (было $prevMusicVolume)")
+        Log.d(TAG, "Звук включён: PCM ${AudioCapture.SAMPLE_RATE} Гц стерео")
     }
 
-    private fun stopAudio(restoreVolume: Boolean = true) {
+    private fun stopAudio() {
         audioCapture?.stop()
         audioCapture = null
         audioActive = false
-        if (restoreVolume && prevMusicVolume >= 0) {
-            try {
-                (audioManager ?: getSystemService(Context.AUDIO_SERVICE) as AudioManager)
-                    .setStreamVolume(AudioManager.STREAM_MUSIC, prevMusicVolume, 0)
-                Log.d(TAG, "Звук выключен: громкость музыки возвращена ($prevMusicVolume)")
-            } catch (e: Exception) {
-                Log.w(TAG, "Не удалось вернуть громкость: $e")
-            }
+        restoreMusicVolume()
+    }
+
+    private fun restoreMusicVolume() {
+        try {
+            musicVolume.restore()
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось вернуть громкость музыки: $e")
         }
-        prevMusicVolume = -1
     }
 
     // ---------- кадры ----------

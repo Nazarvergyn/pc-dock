@@ -7,10 +7,12 @@
 //! `ScheduleList`, `SchedulePut`, `ScheduleDelete`. Всем клиентам приходят `RunStarted` и `RunEnded`;
 //! события прогона (`RunEvent`) приходят подписчикам.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::io::Read;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pcdock_net::{Handler, Hub};
+use pcdock_net::{Handler, Hub, Outbox, MAX_PACKET_SIZE};
 use serde_json::{json, Value};
 
 use crate::backend::{Backend, PhoneInfo};
@@ -25,6 +27,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Тип бинарного пакета: вложение прогона.
 pub const KIND_ARTIFACT: u8 = 4;
+const ARTIFACT_CHUNK_BYTES: usize = 128 * 1024;
+const MAX_ARTIFACT_TRANSFERS: usize = 8;
 
 pub struct Service {
     store: Arc<ScriptStore>,
@@ -32,6 +36,7 @@ pub struct Service {
     chains: Arc<Chains>,
     scheduler: Arc<Scheduler>,
     backend: Arc<dyn Backend>,
+    artifact_transfers: Arc<Mutex<HashSet<u64>>>,
 }
 
 fn phone_json(p: &PhoneInfo) -> Value {
@@ -62,7 +67,14 @@ pub fn build_with(
     let chains = Chains::new(runs.data_dir(), runs.clone())?;
     let scheduler = Scheduler::new(runs.data_dir(), runs.clone(), chains.clone())?;
     let hub = Hub::new(
-        Service { store, runs: runs.clone(), chains: chains.clone(), scheduler: scheduler.clone(), backend },
+        Service {
+            store,
+            runs: runs.clone(),
+            chains: chains.clone(),
+            scheduler: scheduler.clone(),
+            backend,
+            artifact_transfers: Arc::default(),
+        },
         token,
     );
     let h = hub.clone();
@@ -142,7 +154,16 @@ impl Handler<()> for Service {
                 let only = msg["tests"]
                     .as_array()
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-                let timeout = msg["timeout"].as_f64().filter(|t| *t > 0.0).map(Duration::from_secs_f64);
+                let timeout = if msg["timeout"].is_null() {
+                    None
+                } else {
+                    let Some(timeout) =
+                        msg["timeout"].as_f64().and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+                    else {
+                        return fail("неверный таймаут прогона".into());
+                    };
+                    Some(timeout)
+                };
                 let args = if msg["args"].is_null() { json!({}) } else { msg["args"].clone() };
                 let opts = crate::runs::RunOptions {
                     stay_awake: msg["stay_awake"].as_bool().unwrap_or(false),
@@ -169,7 +190,7 @@ impl Handler<()> for Service {
                         );
                         // По умолчанию запустивший сразу смотрит прогон с начала.
                         if msg["follow"].as_bool().unwrap_or(true) {
-                            self.subscribe(hub, client, &run.id, 0);
+                            run.log.subscribe_for(Some(client), 0, event_subscriber(hub, client));
                         }
                     }
                     Err(e) => fail(e),
@@ -188,7 +209,7 @@ impl Handler<()> for Service {
                     Ok(c) => {
                         reply(json!({"ev": "ChainStarted", "chain": c.id, "name": c.name}));
                         if msg["follow"].as_bool().unwrap_or(true) {
-                            self.subscribe_chain(hub, client, &c.id, 0);
+                            c.log.subscribe_for(Some(client), 0, event_subscriber(hub, client));
                         }
                     }
                     Err(e) => fail(e),
@@ -198,7 +219,7 @@ impl Handler<()> for Service {
             "Chains" => reply(json!({"ev": "Chains", "chains": self.chains.list()})),
             "ChainInfo" => {
                 let chain = str_of("chain").unwrap_or_default();
-                match (self.chains.get(&chain).map(|c| c.summary()), self.chains.report(&chain)) {
+                match (self.chains.summary(&chain), self.chains.report(&chain)) {
                     (summary, report) if summary.is_some() || report.is_some() => {
                         reply(json!({"ev": "Chain", "chain": chain, "summary": summary, "report": report}))
                     }
@@ -231,7 +252,7 @@ impl Handler<()> for Service {
             "Runs" => reply(json!({"ev": "Runs", "runs": self.runs.list()})),
             "RunInfo" => {
                 let run = str_of("run").unwrap_or_default();
-                match (self.runs.get(&run).map(|r| r.summary()), self.runs.report(&run)) {
+                match (self.runs.summary(&run), self.runs.report(&run)) {
                     (summary, report) if summary.is_some() || report.is_some() => reply(
                         json!({"ev": "Run", "run": run, "summary": summary, "report": report, "artifacts": self.runs.artifacts(&run)}),
                     ),
@@ -240,35 +261,31 @@ impl Handler<()> for Service {
             }
             "Subscribe" => {
                 let run = str_of("run").unwrap_or_default();
-                if self.chains.get(&run).is_some() {
-                    self.subscribe_chain(hub, client, &run, msg["from"].as_u64().unwrap_or(0));
-                    return reply(json!({"ev": "Ok"}));
+                let from = msg["from"].as_u64().unwrap_or(0);
+                let result = self
+                    .chains
+                    .subscribe(&run, client, from, event_subscriber(hub, client))
+                    .and_then(|found| {
+                        if found {
+                            Ok(true)
+                        } else {
+                            self.runs.subscribe(&run, client, from, event_subscriber(hub, client))
+                        }
+                    });
+                match result {
+                    Ok(true) => reply(json!({"ev": "Ok"})),
+                    Ok(false) => fail(format!("нет прогона {run}")),
+                    Err(e) => fail(e),
                 }
-                if self.runs.get(&run).is_none() {
-                    return fail(format!("нет прогона {run}"));
-                }
-                self.subscribe(hub, client, &run, msg["from"].as_u64().unwrap_or(0));
-                reply(json!({"ev": "Ok"}))
             }
             "Artifacts" => reply(
                 json!({"ev": "Artifacts", "run": str_of("run"), "names": self.runs.artifacts(&str_of("run").unwrap_or_default())}),
             ),
             "Artifact" => {
                 let (run, name) = (str_of("run").unwrap_or_default(), str_of("name").unwrap_or_default());
-                match self.runs.artifact(&run, &name) {
-                    Ok(data) => {
-                        reply(json!({"ev": "Artifact", "run": run, "name": name, "size": data.len()}));
-                        // Данные идут следом отдельным пакетом: `[длина имени u8][имя][содержимое]`.
-                        let mut payload = vec![name.len() as u8];
-                        payload.extend_from_slice(name.as_bytes());
-                        payload.extend_from_slice(&data);
-                        hub.with_clients(|m| {
-                            if let Some(c) = m.get(&client) {
-                                c.out.bulk(KIND_ARTIFACT, payload);
-                            }
-                        });
-                    }
-                    Err(e) => fail(e),
+                let chunked = msg["chunked"].as_bool().unwrap_or(false);
+                if let Err(e) = self.send_artifact(hub, client, id, run, name, chunked) {
+                    fail(e);
                 }
             }
             other => fail(format!("неизвестная команда {other:?}")),
@@ -276,27 +293,102 @@ impl Handler<()> for Service {
     }
 }
 
-impl Service {
-    fn subscribe_chain(&self, hub: &Hub<()>, client: u64, id: &str, from: u64) {
-        let Some(c) = self.chains.get(id) else { return };
-        let hub = hub.clone();
-        c.log.subscribe(
-            from,
-            Box::new(move |ev| {
-                hub.with_clients(|m| m.get(&client).is_some_and(|c| c.out.json(ev.to_string())))
-            }),
-        );
-    }
+struct ArtifactSlot(Arc<Mutex<HashSet<u64>>>, u64);
 
-    /// Подписывает клиента на события прогона с номера `from`: история, затем живой поток.
-    fn subscribe(&self, hub: &Hub<()>, client: u64, run: &str, from: u64) {
-        let Some(r) = self.runs.get(run) else { return };
-        let hub = hub.clone();
-        r.log.subscribe(
-            from,
-            Box::new(move |ev| {
-                hub.with_clients(|m| m.get(&client).is_some_and(|c| c.out.json(ev.to_string())))
-            }),
-        );
+impl Drop for ArtifactSlot {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
     }
+}
+
+impl Service {
+    fn send_artifact(
+        &self,
+        hub: &Hub<()>,
+        client: u64,
+        id: Option<u64>,
+        run: String,
+        name: String,
+        chunked: bool,
+    ) -> Result<(), String> {
+        let (file, size) = self.runs.open_artifact(&run, &name)?;
+        if !chunked && size > (MAX_PACKET_SIZE - name.len() - 2) as u64 {
+            return Err("вложение не вмещается в пакет: запросите Artifact с chunked: true".into());
+        }
+        let out = hub.with_clients(|clients| clients.get(&client).map(|c| c.out.clone()));
+        let Some(out) = out else { return Ok(()) };
+        let slot = {
+            let mut active = self.artifact_transfers.lock().unwrap();
+            if active.len() >= MAX_ARTIFACT_TRANSFERS || !active.insert(client) {
+                return Err("busy: достигнут предел скачивания вложений".into());
+            }
+            ArtifactSlot(self.artifact_transfers.clone(), client)
+        };
+        let hub = hub.clone();
+        std::thread::Builder::new()
+            .name(format!("artifact-{client}"))
+            .spawn(move || {
+                let _slot = slot;
+                let mut meta = json!({"ev": "Artifact", "run": run, "name": name, "size": size});
+                if chunked {
+                    meta["chunked"] = json!(true);
+                }
+                hub.reply(client, id, meta);
+                match stream_artifact(&out, file, size, &name, chunked) {
+                    Ok(()) if chunked => hub.reply(
+                        client,
+                        None,
+                        json!({"ev": "ArtifactDone", "run": run, "name": name, "size": size}),
+                    ),
+                    Ok(()) => {}
+                    Err(e) => hub.reply(
+                        client,
+                        None,
+                        json!({"ev": "ArtifactFailed", "run": run, "name": name, "detail": e}),
+                    ),
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| format!("не удалось начать скачивание: {e}"))
+    }
+}
+
+fn stream_artifact(
+    out: &Outbox,
+    mut file: impl Read,
+    size: u64,
+    name: &str,
+    chunked: bool,
+) -> Result<(), String> {
+    let mut prefix = vec![name.len() as u8];
+    prefix.extend_from_slice(name.as_bytes());
+    let mut offset = 0u64;
+    loop {
+        let length = if chunked { (size - offset).min(ARTIFACT_CHUNK_BYTES as u64) } else { size } as usize;
+        let mut payload = prefix.clone();
+        if chunked {
+            payload.extend_from_slice(&offset.to_le_bytes());
+        }
+        let header = payload.len();
+        payload.resize(header + length, 0);
+        file.read_exact(&mut payload[header..]).map_err(|e| e.to_string())?;
+        if !out.bulk(KIND_ARTIFACT, payload) {
+            return Err("соединение закрыто".into());
+        }
+        offset += length as u64;
+        if offset == size {
+            break;
+        }
+    }
+    if chunked && !out.wait_bulk_drained(Duration::from_secs(30)) {
+        return Err("клиент не прочитал вложение".into());
+    }
+    Ok(())
+}
+
+fn event_subscriber(hub: &Hub<()>, client: u64) -> crate::events::Subscriber {
+    let hub = hub.clone();
+    Box::new(move |event| {
+        hub.with_clients(|clients| clients.get(&client).is_some_and(|c| c.out.json(event.to_string())))
+    })
 }

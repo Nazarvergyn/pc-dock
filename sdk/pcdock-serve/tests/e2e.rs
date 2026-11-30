@@ -297,7 +297,7 @@ fn request_ids_are_echoed_in_replies() {
 #[test]
 fn ws_watch_and_typed_binary_frame() {
     let (farm, phone) = farm_with_phone(9);
-    let serve = Serve::new(farm);
+    let serve = Serve::with_token(farm, Some("test-token".into()));
     let addr = serve.run_ws("127.0.0.1:0").unwrap();
     let (mut ws, _) = tungstenite::connect(format!("ws://{addr}/")).map_err(|e| format!("{e:?}")).unwrap();
 
@@ -313,6 +313,10 @@ fn ws_watch_and_typed_binary_frame() {
         }
     }
     assert!(matches!(next_json(&mut ws), ServerMsg::Hello { .. }));
+    ws.send(tungstenite::Message::Text(r#"{"op":"List"}"#.into())).unwrap();
+    assert!(matches!(next_json(&mut ws), ServerMsg::Error { .. }));
+    ws.send(tungstenite::Message::Text(r#"{"op":"Auth","token":"test-token"}"#.into())).unwrap();
+    assert_eq!(next_json(&mut ws), ServerMsg::Authed);
     ws.send(tungstenite::Message::Text(r#"{"op":"List"}"#.into())).unwrap();
     assert!(matches!(next_json(&mut ws), ServerMsg::Phones { phones, .. } if phones == vec![9]));
     ws.send(tungstenite::Message::Text(r#"{"op":"Watch","phone":9}"#.into())).unwrap();
@@ -338,13 +342,13 @@ fn local_watch_and_frame() {
     };
 
     let (farm, phone) = farm_with_phone(5);
-    let serve = Serve::new(farm);
+    let serve = Serve::with_token(farm, Some("test-token".into()));
     let name = format!("pcdock-test-{}", std::process::id());
     serve.run_local(&name).unwrap();
     std::thread::sleep(Duration::from_millis(100));
 
-    let ns = Box::leak(name.into_boxed_str()) as &'static str;
-    let mut sock = LocalStream::connect(ns.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+    let mut sock = LocalStream::connect(name.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+    sock.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
     let recv = |sock: &mut LocalStream| -> (u8, Vec<u8>) {
         let mut len = [0u8; 4];
         sock.read_exact(&mut len).unwrap();
@@ -356,11 +360,21 @@ fn local_watch_and_frame() {
     assert_eq!(hello.0, PKG_JSON);
     assert!(String::from_utf8_lossy(&hello.1).contains("Hello"));
 
-    let body = br#"{"op":"Watch","phone":5}"#;
-    let mut env = ((1 + body.len()) as u32).to_le_bytes().to_vec();
-    env.push(PKG_JSON);
-    env.extend_from_slice(body);
-    sock.write_all(&env).unwrap();
+    let send = |sock: &mut LocalStream, body: &[u8]| {
+        let mut env = ((1 + body.len()) as u32).to_le_bytes().to_vec();
+        env.push(PKG_JSON);
+        env.extend_from_slice(body);
+        sock.write_all(&env).unwrap();
+    };
+    let watch = br#"{"op":"Watch","phone":5}"#;
+    send(&mut sock, watch);
+    assert!(matches!(
+        serde_json::from_slice::<ServerMsg>(&recv(&mut sock).1).unwrap(),
+        ServerMsg::Error { .. }
+    ));
+    send(&mut sock, br#"{"op":"Auth","token":"test-token"}"#);
+    assert_eq!(serde_json::from_slice::<ServerMsg>(&recv(&mut sock).1).unwrap(), ServerMsg::Authed);
+    send(&mut sock, watch);
     let (kind, reply) = recv(&mut sock);
     assert_eq!(kind, PKG_JSON);
     assert_eq!(

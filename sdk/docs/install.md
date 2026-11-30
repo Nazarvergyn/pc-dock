@@ -13,7 +13,7 @@
 
 ## 1. Скрипт (curl | sh)
 
-**Linux (x86_64) и macOS (Apple Silicon):**
+**Linux (x86_64 и ARM64) и macOS (Intel и Apple Silicon):**
 
 ```bash
 curl -fsSL https://pc-dock.prozorov.me/install.sh | sh
@@ -31,7 +31,8 @@ irm https://pc-dock.prozorov.me/install.ps1 | iex
 2. скачивает архив для вашей системы и `SHA256SUMS`;
 3. **проверяет контрольную сумму**; при несовпадении ничего не устанавливает;
 4. кладёт бинарники в `~/.pcdock/bin` (Windows: `%USERPROFILE%\.pcdock\bin`), документацию в `~/.pcdock/docs`;
-5. на Windows добавляет каталог в PATH пользователя; на Linux и macOS печатает строку для PATH.
+5. проверяет и устанавливает APK сервера ADB как `server-adb.apk` в каталог установки;
+6. на Windows добавляет каталог в PATH пользователя; на Linux и macOS печатает строку для PATH.
 
 На Linux и macOS добавьте строку, которую напечатал скрипт, в `~/.profile` (или `~/.zshrc`):
 
@@ -91,15 +92,14 @@ cd ../devices/android/app-screencast
 
 ## Что ещё скачать: файлы для телефона
 
-Скрипт и `cargo install` ставят программы для ПК. Для ADB-режима нужен APK сервера, для AOA-режима приложение; оба лежат в
-[релизе](https://github.com/toxic-sunflower/pc-dock/releases):
+Установщики кладут APK сервера ADB рядом с программами для ПК. При установке через `cargo install` скачайте его отдельно. Для AOA-режима скачайте приложение и установите его на телефон. Оба APK доступны в [релизе](https://github.com/toxic-sunflower/pc-dock/releases).
 
 | Файл | Для чего |
 |---|---|
 | `pcdock-server-<версия>.apk` | ADB-режим: путь к нему передаётся в `pcdockd --server-apk`, ферма сама кладёт сервер на телефон |
 | `pcdock-app-<версия>.apk` | AOA-режим: устанавливается на телефон (`adb install -r pcdock-app-<версия>.apk`) |
 
-Пока в репозитории нет ключа подписи, APK в релизе **не подписаны**. Для них используйте сборку из исходников (`assembleDebug` подписывает отладочным ключом).
+Если APK приложения в релизе собран без подписи, используйте `assembleDebug` из исходников. Эта команда подписывает приложение отладочным ключом.
 
 ## Подготовка ПК и телефона
 

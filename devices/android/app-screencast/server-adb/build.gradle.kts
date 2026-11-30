@@ -14,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = (findProperty("pcdockVersion") as String?) ?: "0.1.0-alpha.3"
+        versionName = (findProperty("pcdockVersion") as String?) ?: "0.1.0-alpha.4"
     }
 
     buildTypes {
@@ -52,4 +52,5 @@ android {
 dependencies {
     implementation(project(":lib-protocol"))
     implementation(project(":lib-dock"))
+    testImplementation(kotlin("test"))
 }

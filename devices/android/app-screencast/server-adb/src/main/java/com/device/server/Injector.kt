@@ -52,10 +52,12 @@ class Injector(private val screen: ScreenInfo) {
 
     private var mouseX = -1f
     private var mouseY = -1f
+    private var mouseScreen: DisplayState? = null
     private var mouseButtons = 0
     private var mouseDownTime = 0L
 
     private var keyboardPressed = emptySet<Int>()
+    private var keyboardModifiers = 0
 
     /** Возвращает текст для STATUS, если репорт не поддержан. */
     fun handle(hidId: Int, payload: ByteArray): String? = try {
@@ -89,7 +91,7 @@ class Injector(private val screen: ScreenInfo) {
                 if (contacts.size == 1) touchDownTime = now
                 val action = if (contacts.size == 1) MotionEvent.ACTION_DOWN
                 else MotionEvent.ACTION_POINTER_DOWN or ((contacts.size - 1) shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                send(action, now)
+                send(action, now, s)
             } else {
                 contacts[known].apply {
                     this.x = x
@@ -98,7 +100,7 @@ class Injector(private val screen: ScreenInfo) {
                     w = fw * s.width
                     h = fh * s.height
                 }
-                send(MotionEvent.ACTION_MOVE, SystemClock.uptimeMillis())
+                send(MotionEvent.ACTION_MOVE, SystemClock.uptimeMillis(), s)
             }
         } else if (known >= 0) {
             contacts[known].apply {
@@ -107,13 +109,14 @@ class Injector(private val screen: ScreenInfo) {
             }
             val action = if (contacts.size == 1) MotionEvent.ACTION_UP
             else MotionEvent.ACTION_POINTER_UP or (known shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-            send(action, SystemClock.uptimeMillis())
+            send(action, SystemClock.uptimeMillis(), s)
             contacts.removeAt(known)
         }
         return null
     }
 
-    private fun send(action: Int, now: Long) {
+    private fun send(action: Int, now: Long, geometry: DisplayState) {
+        val side = maxOf(geometry.width, geometry.height).toFloat()
         val n = contacts.size
         val props = Array(n) { MotionEvent.PointerProperties() }
         val coords = Array(n) { MotionEvent.PointerCoords() }
@@ -123,7 +126,7 @@ class Injector(private val screen: ScreenInfo) {
             coords[i].x = c.x
             coords[i].y = c.y
             coords[i].pressure = c.pressure
-            coords[i].size = (maxOf(c.w, c.h) / maxOf(screen.current().width, screen.current().height).toFloat())
+            coords[i].size = (maxOf(c.w, c.h) / side)
                 .coerceIn(0f, 1f)
             coords[i].touchMajor = maxOf(c.w, c.h)
             coords[i].touchMinor = minOf(c.w, c.h)
@@ -144,10 +147,11 @@ class Injector(private val screen: ScreenInfo) {
     private fun mouse(r: ByteArray): String? {
         val m = HidReports.mouse(r) ?: return "короткий mouse-репорт"
         val s = screen.current()
-        if (mouseX < 0) {
+        if (mouseX < 0 || geometryChanged(mouseScreen, s)) {
             mouseX = s.width / 2f
             mouseY = s.height / 2f
         }
+        mouseScreen = s
         mouseX = (mouseX + m.dx).coerceIn(0f, (s.width - 1).toFloat())
         mouseY = (mouseY + m.dy).coerceIn(0f, (s.height - 1).toFloat())
         val now = SystemClock.uptimeMillis()
@@ -206,23 +210,30 @@ class Injector(private val screen: ScreenInfo) {
     private fun keyboard(r: ByteArray): String? {
         val k = HidReports.keyboard(r) ?: return "короткий keyboard-репорт"
         val now = SystemClock.uptimeMillis()
-        val pressed = k.keys.toSet() + modifierUsages(k.modifiers)
+        val modifiers = modifierUsages(k.modifiers)
+        val previousModifiers = modifierUsages(keyboardModifiers)
+        val pressed = k.keys.toSet()
+        val meta = keyboardMetaState(k.modifiers)
+        val previousMeta = keyboardMetaState(keyboardModifiers)
         var unsupported: String? = null
+        for (u in keyboardPressed - pressed) key(KeyEvent.ACTION_UP, u, now, previousMeta)
+        for (u in previousModifiers - modifiers) key(KeyEvent.ACTION_UP, u, now, meta)
+        for (u in modifiers - previousModifiers) key(KeyEvent.ACTION_DOWN, u, now, meta)
         for (u in pressed - keyboardPressed) {
-            if (!key(KeyEvent.ACTION_DOWN, u, now)) unsupported = "клавиша $u"
+            if (!key(KeyEvent.ACTION_DOWN, u, now, meta)) unsupported = "клавиша $u"
         }
-        for (u in keyboardPressed - pressed) key(KeyEvent.ACTION_UP, u, now)
         keyboardPressed = pressed
+        keyboardModifiers = k.modifiers
         return unsupported
     }
 
     /** Биты модификаторов HID → usage-коды клавиш (0xE0..0xE7). */
     private fun modifierUsages(mods: Int) = (0..7).filter { mods and (1 shl it) != 0 }.map { 0xE0 + it }.toSet()
 
-    private fun key(action: Int, usage: Int, now: Long): Boolean {
+    private fun key(action: Int, usage: Int, now: Long, meta: Int): Boolean {
         val code = Keymap.androidKey(usage)
         if (code == 0) return false
-        val e = KeyEvent(now, now, action, code, 0, 0, 0, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        val e = KeyEvent(now, now, action, code, 0, meta, 0, 0, 0, InputDevice.SOURCE_KEYBOARD)
         inject.invoke(manager, e, 0)
         return true
     }
@@ -244,10 +255,11 @@ class Injector(private val screen: ScreenInfo) {
         try {
             if (contacts.isNotEmpty()) {
                 val now = SystemClock.uptimeMillis()
+                val geometry = screen.current()
                 while (contacts.isNotEmpty()) {
                     val action = if (contacts.size == 1) MotionEvent.ACTION_UP
                     else MotionEvent.ACTION_POINTER_UP or ((contacts.size - 1) shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                    send(action, now)
+                    send(action, now, geometry)
                     contacts.removeAt(contacts.size - 1)
                 }
             }
@@ -255,10 +267,36 @@ class Injector(private val screen: ScreenInfo) {
                 mouseEvent(MotionEvent.ACTION_UP, SystemClock.uptimeMillis(), 0, 0f, 0f)
                 mouseButtons = 0
             }
-            for (u in keyboardPressed) key(KeyEvent.ACTION_UP, u, SystemClock.uptimeMillis())
+            val now = SystemClock.uptimeMillis()
+            for (u in keyboardPressed) key(KeyEvent.ACTION_UP, u, now, keyboardMetaState(keyboardModifiers))
+            for (u in modifierUsages(keyboardModifiers)) key(KeyEvent.ACTION_UP, u, now, 0)
             keyboardPressed = emptySet()
+            keyboardModifiers = 0
+            mouseScreen = null
         } catch (e: Throwable) {
             Log.w(tag, "releaseAll: $e")
         }
     }
+}
+
+internal fun geometryChanged(old: DisplayState?, new: DisplayState): Boolean =
+    old == null || old.width != new.width || old.height != new.height || old.rotation != new.rotation
+
+private val keyboardModifierFlags = intArrayOf(
+        KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON,
+        KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON,
+        KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON,
+        KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON,
+        KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_RIGHT_ON,
+        KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON,
+        KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON,
+        KeyEvent.META_META_ON or KeyEvent.META_META_RIGHT_ON,
+)
+
+internal fun keyboardMetaState(modifiers: Int): Int {
+    var state = 0
+    for (bit in keyboardModifierFlags.indices) {
+        if (modifiers and (1 shl bit) != 0) state = state or keyboardModifierFlags[bit]
+    }
+    return state
 }

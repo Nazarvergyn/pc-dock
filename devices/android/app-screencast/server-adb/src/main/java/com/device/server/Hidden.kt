@@ -12,20 +12,28 @@ import android.hardware.display.DisplayManager
 object Hidden {
     const val PACKAGE = "com.android.shell"
 
-    /** Системный контекст с именем пакета shell. */
-    fun context(): Context {
+    private val shellContext: Context by lazy {
         val atClass = Class.forName("android.app.ActivityThread")
         val ctor = atClass.getDeclaredConstructor().apply { isAccessible = true }
         val thread = ctor.newInstance()
         atClass.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }.set(null, thread)
         atClass.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(thread, true)
         val system = atClass.getDeclaredMethod("getSystemContext").invoke(thread) as Context
-        return ShellContext(system)
+        ShellContext(system)
     }
 
+    /** Системный контекст с именем пакета shell. */
+    fun context(): Context = shellContext
+
     fun displayManager(ctx: Context): DisplayManager {
-        val ctor = DisplayManager::class.java.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }
-        return ctor.newInstance(ctx)
+        val reflective = runCatching {
+            val ctor = DisplayManager::class.java.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }
+            ctor.newInstance(ctx)
+        }
+        return reflective.getOrElse { cause ->
+            ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                ?: throw IllegalStateException("DisplayManager недоступен", cause)
+        }
     }
 
     private class ShellContext(base: Context) : ContextWrapper(base) {

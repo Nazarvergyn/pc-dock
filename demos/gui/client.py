@@ -10,6 +10,7 @@ import threading
 
 PROTOCOL = 1
 KIND_JSON, KIND_VIDEO, KIND_AUDIO, KIND_FILE = 0, 1, 2, 3
+MAX_PACKET = 32 * 1024 * 1024
 
 
 class RemoteError(Exception):
@@ -58,12 +59,21 @@ class Daemon:
             self.request("Auth", token=token)
 
     def _read(self):
-        head = self._io.read(4)
-        if len(head) < 4:
-            raise ConnectionError("соединение закрыто")
+        head = self._read_exact(4)
         (n,) = struct.unpack("<I", head)
-        body = self._io.read(n)
+        if not 0 < n <= MAX_PACKET:
+            raise ValueError(f"недопустимая длина пакета: {n}")
+        body = self._read_exact(n)
         return body[0], body[1:]
+
+    def _read_exact(self, size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = self._io.read(size - len(data))
+            if not chunk:
+                raise ConnectionError("соединение закрыто")
+            data.extend(chunk)
+        return bytes(data)
 
     def _reader(self):
         try:
@@ -96,8 +106,15 @@ class Daemon:
         self._write(kind, payload)
 
     def _write(self, kind, payload):
+        if len(payload) >= MAX_PACKET:
+            raise ValueError("пакет превышает 32 МиБ")
         with self._wlock:
-            self._io.write(struct.pack("<IB", 1 + len(payload), kind) + payload)
+            data = memoryview(struct.pack("<IB", 1 + len(payload), kind) + payload)
+            while data:
+                written = self._io.write(data)
+                if not written:
+                    raise ConnectionError("соединение закрыто")
+                data = data[written:]
 
     def request(self, op, timeout=10, **fields):
         """Команда с ответом: назначает id и ждёт ответ с тем же id."""

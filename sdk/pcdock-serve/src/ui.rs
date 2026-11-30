@@ -1,6 +1,7 @@
 //! Разбор экрана телефона: дерево `uiautomator dump`, поиск элементов по селектору, классификация.
 //! Разбор живёт в pc-dock, чтобы клиентам (в том числе сценариям Lua) не нужно было разбирать XML самим.
 
+use quick_xml::{events::Event, Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -23,37 +24,13 @@ pub struct UiNode {
     pub selected: bool,
 }
 
-/// Дерево экрана: элементы в порядке обхода и размер экрана (по корню).
+/// Дерево экрана: элементы в порядке обхода и размеры основного дисплея.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct UiTree {
     pub nodes: Vec<UiNode>,
     pub width: i32,
     pub height: i32,
-}
-
-fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#10;", "\n")
-        .replace("&#13;", "\r")
-        .replace("&#9;", "\t")
-        .replace("&amp;", "&")
-}
-
-/// Атрибуты одного тега: `имя="значение"`.
-fn attrs(tag: &str) -> Vec<(&str, String)> {
-    let mut out = Vec::new();
-    let mut rest = tag;
-    while let Some(eq) = rest.find("=\"") {
-        let name = rest[..eq].rsplit(|c: char| c.is_whitespace()).next().unwrap_or("");
-        let after = &rest[eq + 2..];
-        let Some(end) = after.find('"') else { break };
-        out.push((name, unescape(&after[..end])));
-        rest = &after[end + 1..];
-    }
-    out
+    pub rotation: u8,
 }
 
 /// `[l,t][r,b]`.
@@ -69,43 +46,56 @@ fn parse_bounds(s: &str) -> Option<[i32; 4]> {
 
 /// Разбирает вывод `uiautomator dump`. Мусор до первого `<hierarchy` (сообщения вроде `UI hierarchy dumped to:`) пропускается.
 pub fn parse_dump(xml: &str) -> Result<UiTree, String> {
-    let start = xml.find("<hierarchy").ok_or("в ответе нет дерева экрана (<hierarchy>)")?;
+    parse_dump_with_screen(xml, None)
+}
+
+pub fn parse_dump_with_screen(xml: &str, screen: Option<(i32, i32)>) -> Result<UiTree, String> {
+    let mut reader = Reader::from_str(xml);
     let mut tree = UiTree::default();
-    let mut rest = &xml[start..];
-    while let Some(i) = rest.find("<node ") {
-        let after = &rest[i..];
-        let end = after.find('>').ok_or("оборванный тег node")?;
-        let tag = &after[..end];
-        let mut n = UiNode::default();
-        for (k, v) in attrs(tag) {
-            match k {
-                "text" => n.text = v,
-                "content-desc" => n.desc = v,
-                "resource-id" => n.id = v,
-                "class" => n.class = v,
-                "package" => n.package = v,
-                "bounds" => n.bounds = parse_bounds(&v).unwrap_or_default(),
-                "clickable" => n.clickable = v == "true",
-                "enabled" => n.enabled = v == "true",
-                "checked" => n.checked = v == "true",
-                "checkable" => n.checkable = v == "true",
-                "focused" => n.focused = v == "true",
-                "scrollable" => n.scrollable = v == "true",
-                "selected" => n.selected = v == "true",
-                _ => {}
+    let mut in_tree = false;
+    loop {
+        match reader.read_event().map_err(|e| format!("XML дерева экрана: {e}"))? {
+            Event::Start(event) if !in_tree && event.name().as_ref() == b"hierarchy" => {
+                in_tree = true;
+                let attr = event.try_get_attribute("rotation").map_err(|e| e.to_string())?;
+                tree.rotation = attr
+                    .and_then(|v| v.normalized_value(XmlVersion::Implicit1_0).ok()?.parse::<u8>().ok())
+                    .filter(|&rotation| rotation <= 3)
+                    .unwrap_or(0);
             }
+            Event::Empty(event) if !in_tree && event.name().as_ref() == b"hierarchy" => break,
+            Event::Start(event) | Event::Empty(event) if in_tree && event.name().as_ref() == b"node" => {
+                let mut node = UiNode::default();
+                for attr in event.attributes() {
+                    let attr = attr.map_err(|e| format!("атрибут узла XML: {e}"))?;
+                    let value = attr.normalized_value(XmlVersion::Implicit1_0).map_err(|e| e.to_string())?;
+                    match attr.key.as_ref() {
+                        b"text" => node.text = value.into_owned(),
+                        b"content-desc" => node.desc = value.into_owned(),
+                        b"resource-id" => node.id = value.into_owned(),
+                        b"class" => node.class = value.into_owned(),
+                        b"package" => node.package = value.into_owned(),
+                        b"bounds" => node.bounds = parse_bounds(&value).unwrap_or_default(),
+                        b"clickable" => node.clickable = value == "true",
+                        b"enabled" => node.enabled = value == "true",
+                        b"checked" => node.checked = value == "true",
+                        b"checkable" => node.checkable = value == "true",
+                        b"focused" => node.focused = value == "true",
+                        b"scrollable" => node.scrollable = value == "true",
+                        b"selected" => node.selected = value == "true",
+                        _ => {}
+                    }
+                }
+                tree.nodes.push(node);
+            }
+            Event::End(event) if in_tree && event.name().as_ref() == b"hierarchy" => break,
+            Event::Eof if !in_tree => return Err("в ответе нет дерева экрана (<hierarchy>)".into()),
+            Event::Eof => return Err("незакрытое дерево экрана".into()),
+            _ => {}
         }
-        if tree.nodes.is_empty() {
-            // корень: на весь экран
-            tree.width = n.bounds[2];
-            tree.height = n.bounds[3];
-        }
-        tree.nodes.push(n);
-        rest = &after[end..];
     }
-    if tree.nodes.is_empty() {
-        return Err("на экране нет элементов (экран выключен или защищён от съёмки)".into());
-    }
+    let first = tree.nodes.first().ok_or("на экране нет элементов (экран выключен или защищён от съёмки)")?;
+    (tree.width, tree.height) = screen.unwrap_or((first.bounds[2], first.bounds[3]));
     Ok(tree)
 }
 
@@ -279,10 +269,17 @@ impl UiTree {
 
 /// Ссылка (URL) в тексте: первая `https://…` до пробела. Для сценариев «взять ссылку с экрана».
 pub fn first_url(text: &str) -> Option<String> {
-    let i = text.find("https://").or_else(|| text.find("http://"))?;
+    let i = text.find("https://").into_iter().chain(text.find("http://")).min()?;
     let rest = &text[i..];
     let end = rest.find(|c: char| c.is_whitespace() || c == '"' || c == '<').unwrap_or(rest.len());
-    Some(rest[..end].trim_end_matches(['.', ',', ')']).to_string())
+    let mut url = rest[..end].trim_end_matches(['.', ',']);
+    let open = url.bytes().filter(|&b| b == b'(').count();
+    let mut closed = url.bytes().filter(|&b| b == b')').count();
+    while closed > open && url.ends_with(')') {
+        url = &url[..url.len() - 1];
+        closed -= 1;
+    }
+    Some(url.to_string())
 }
 
 #[cfg(test)]
@@ -305,6 +302,18 @@ mod tests {
         assert_eq!(t.nodes[1].text, "Войти & продолжить");
         assert_eq!(t.nodes[1].bounds, [100, 1000, 900, 1200]);
         assert!(parse_dump("ERROR: null root node returned by UiTestAutomationBridge.").is_err());
+    }
+
+    #[test]
+    fn xml_attributes_are_unescaped_and_comments_are_not_nodes() {
+        let dump = r#"<!-- <hierarchy><node text="fake root"/></hierarchy> -->
+            <hierarchy rotation="3"><!-- <node text="fake"/> -->
+            <node text='a > b &#x41;&#66;' bounds="[100,200][300,400]"/></hierarchy>"#;
+        let tree = parse_dump_with_screen(dump, Some((1000, 2000))).unwrap();
+        assert_eq!(tree.nodes.len(), 1);
+        assert_eq!(tree.nodes[0].text, "a > b AB");
+        assert_eq!((tree.width, tree.height, tree.rotation), (1000, 2000, 3));
+        assert_eq!(tree.nodes[0].to_json(&tree)["x"], 0.2);
     }
 
     #[test]
@@ -365,5 +374,10 @@ mod tests {
             Some("https://example.com/p/abc/")
         );
         assert_eq!(first_url("нет ссылки"), None);
+    }
+
+    #[test]
+    fn url_keeps_balanced_parentheses() {
+        assert_eq!(first_url("(https://example.org/A_(B)).").as_deref(), Some("https://example.org/A_(B)"));
     }
 }

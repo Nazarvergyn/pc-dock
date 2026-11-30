@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 /// VID производителей, телефоны которых мы пробуем (Google, Samsung, HTC, Huawei, Xiaomi, ...).
 /// Производители телефонов (USB VID). Сюда не входят производители чипов, адаптеров и периферии (Intel,
-/// Qualcomm, MediaTek, Sony, ASUS, Lenovo…): их устройства чаще не телефоны, и каждое пришлось бы открывать
+/// Qualcomm, MediaTek, Lenovo…): их устройства чаще не телефоны, и каждое пришлось бы открывать
 /// ради серийника. Своего производителя добавляют в настройках (`vendor_ids`, `pcdockd --vid`).
-pub const ANDROID_VIDS: [u16; 15] = [
+pub const ANDROID_VIDS: [u16; 18] = [
     0x18D1, // Google
     0x04E8, // Samsung
     0x0BB4, // HTC
@@ -40,7 +40,10 @@ pub const ANDROID_VIDS: [u16; 15] = [
     0x2E04, // HMD (Nokia)
     0x0FCE, // Sony Ericsson (телефоны Sony)
     0x1004, // LG
-    0x19D2, // ZTE
+    0x19D2, // ZTE, Nubia / RedMagic
+    0x0B05, // ASUS
+    0x2A45, // Meizu
+    0x2993, // TECNO Mobile
 ];
 /// PID телефона в режиме аксессуара.
 pub const ACCESSORY_PIDS: std::ops::RangeInclusive<u16> = 0x2D00..=0x2D05;
@@ -58,6 +61,9 @@ pub enum Error {
     NoBulkEndpoints,
     /// Адаптер не подключён к телефону (вызовите `connect`).
     NotConnected,
+    /// Bulk-пакет мог уйти частично. Продолжать по этому каналу нельзя.
+    IncompleteBulkWrite(rusb::Error),
+    HostSerial(String),
 }
 
 impl fmt::Display for Error {
@@ -69,6 +75,8 @@ impl fmt::Display for Error {
             Self::AoaTooOld(v) => write!(f, "версия AOA {v} не поддерживает HID (нужна 2)"),
             Self::NoBulkEndpoints => write!(f, "не найдены bulk-эндпоинты аксессуара"),
             Self::NotConnected => write!(f, "нет подключения к телефону"),
+            Self::IncompleteBulkWrite(e) => write!(f, "USB-пакет отправлен не полностью: {e}"),
+            Self::HostSerial(e) => write!(f, "серийник хоста AOA: {e}"),
         }
     }
 }
@@ -110,7 +118,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             vendor_ids: ANDROID_VIDS.to_vec(),
-            connect_timeout: Duration::from_secs(40),
+            connect_timeout: Duration::from_secs(10),
             handshake_grace: Duration::from_secs(5),
             read_timeout: Duration::from_millis(15),
             write_timeout: Duration::from_millis(1000),
@@ -146,6 +154,20 @@ pub fn classify(vendor_ids: &[u16], vid: u16, pid: u16) -> Option<Mode> {
 
 fn is_gone(e: &rusb::Error) -> bool {
     matches!(e, rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Pipe | rusb::Error::NotFound)
+}
+
+fn write_bulk_packet(
+    mut bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> Result<usize, rusb::Error>,
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        match write(bytes) {
+            Ok(0) => return Err(Error::IncompleteBulkWrite(rusb::Error::Io)),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) => return Err(Error::IncompleteBulkWrite(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Физический адрес устройства: номер шины и цепочка портов от корневого хаба
@@ -266,11 +288,37 @@ fn scan(ctx: &Context, vendor_ids: &[u16]) -> Result<Vec<(Device<Context>, Phone
     for device in ctx.devices()?.iter() {
         let Ok(desc) = device.device_descriptor() else { continue };
         let (vid, pid) = (desc.vendor_id(), desc.product_id());
-        let Some(mode) = classify(vendor_ids, vid, pid) else { continue };
+        let accessory = vid == 0x18D1 && ACCESSORY_PIDS.contains(&pid);
+        let mode = if accessory {
+            Mode::Accessory
+        } else {
+            let Ok(config) = device.active_config_descriptor().or_else(|_| device.config_descriptor(0))
+            else {
+                continue;
+            };
+            let interfaces = config
+                .interfaces()
+                .flat_map(|interface| interface.descriptors())
+                .map(|desc| (desc.class_code(), desc.sub_class_code(), desc.protocol_code()));
+            if !has_android_interface(android_media_device(vendor_ids, vid, pid), interfaces) {
+                continue;
+            }
+            Mode::Normal
+        };
         let port = UsbPort::of(&device);
         out.push((device, PhoneInfo { vid, pid, mode, port, serial: None }));
     }
     Ok(out)
+}
+
+fn android_media_device(vendor_ids: &[u16], vid: u16, pid: u16) -> bool {
+    // Штатная конфигурация MTP у некоторых TECNO и Infinix использует VID платформы MediaTek.
+    vendor_ids.contains(&vid) || (vid, pid) == (0x0E8D, 0x2008)
+}
+
+fn has_android_interface(known_vendor: bool, mut interfaces: impl Iterator<Item = (u8, u8, u8)>) -> bool {
+    interfaces
+        .any(|interface| interface == (0xff, 0x42, 0x01) || (known_vendor && interface == (0x06, 0x01, 0x01)))
 }
 
 /// Серийник уже открытого устройства; `None`, если его нет или телефон не ответил.
@@ -506,7 +554,10 @@ pub struct Dock {
 }
 
 impl Dock {
-    pub fn new(config: Config, settings: Settings) -> Result<Self, Error> {
+    pub fn new(mut config: Config, settings: Settings) -> Result<Self, Error> {
+        if config.aoa.serial.is_empty() {
+            config.aoa.serial = host_serial()?.clone();
+        }
         Ok(Self {
             ctx: Context::new()?,
             settings,
@@ -517,7 +568,7 @@ impl Dock {
             last_reset: None,
             resets: 0,
             warnings: Vec::new(),
-            shut_down: false,
+            shut_down: true,
             identity: None,
         })
     }
@@ -585,6 +636,11 @@ impl Dock {
                             Ok(()) => return Ok(()),
                             // Это был ещё не исчезнувший узел старого соединения: откатываемся и ждём дальше.
                             Err(Error::Usb(e)) if is_gone(&e) => self.abandon_phone(),
+                            Err(Error::IncompleteBulkWrite(e)) => {
+                                self.reset_partial_write();
+                                self.abandon_phone();
+                                return Err(Error::IncompleteBulkWrite(e));
+                            }
                             Err(e) => {
                                 self.abandon_phone();
                                 return Err(e);
@@ -656,6 +712,11 @@ impl Dock {
         if let Err(e) = self.step(&mut events) {
             match e {
                 Error::Usb(ref u) if is_gone(u) => self.lost(&mut events),
+                Error::IncompleteBulkWrite(_) => {
+                    self.reset_partial_write();
+                    self.lost(&mut events);
+                    return Err(e);
+                }
                 other => return Err(other),
             }
         }
@@ -686,6 +747,9 @@ impl Dock {
                 _ => {}
             }
             events.push(event);
+        }
+        if self.session.state() == pcdock_core::session::State::Idle {
+            self.lost(events);
         }
         Ok(())
     }
@@ -720,6 +784,13 @@ impl Dock {
         while self.session.poll_transmit().is_some() {}
     }
 
+    fn reset_partial_write(&mut self) {
+        if let Some(phone) = &self.phone {
+            let _ = phone.handle.reset();
+            self.last_reset = Some(Instant::now());
+        }
+    }
+
     fn lost(&mut self, events: &mut Vec<Event>) {
         self.phone = None;
         self.last_handshake = None;
@@ -736,18 +807,9 @@ impl Dock {
             let Some(p) = &self.phone else { return Ok(()) };
             match t {
                 Transmit::Stream(bytes) => {
-                    let mut sent = 0;
-                    while sent < bytes.len() {
-                        match p.handle.write_bulk(p.ep_out, &bytes[sent..], self.settings.write_timeout) {
-                            Ok(n) => sent += n,
-                            Err(rusb::Error::Timeout) => {
-                                self.warnings
-                                    .push("запись в USB не завершилась за таймаут, данные отброшены".into());
-                                break;
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
+                    write_bulk_packet(&bytes, |part| {
+                        p.handle.write_bulk(p.ep_out, part, self.settings.write_timeout)
+                    })?;
                 }
                 Transmit::Control(req) => {
                     let result = match req.direction {
@@ -818,6 +880,23 @@ impl Dock {
     }
 }
 
+fn host_serial() -> Result<&'static String, Error> {
+    use std::fmt::Write;
+    static SERIAL: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    SERIAL
+        .get_or_init(|| {
+            let mut bytes = [0; 12];
+            getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+            let mut serial = String::from("pcdock-");
+            for byte in bytes {
+                let _ = write!(serial, "{byte:02x}");
+            }
+            Ok(serial)
+        })
+        .as_ref()
+        .map_err(|e| Error::HostSerial(e.clone()))
+}
+
 impl Drop for Dock {
     fn drop(&mut self) {
         self.shutdown();
@@ -827,6 +906,16 @@ impl Drop for Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_transsion_media_devices_without_accepting_all_mediatek_products() {
+        let media = [(0x06, 0x01, 0x01)];
+        let known = |vid, pid| android_media_device(&ANDROID_VIDS, vid, pid);
+        assert!(has_android_interface(known(0x0E8D, 0x2008), media.into_iter()));
+        assert!(!has_android_interface(known(0x0E8D, 0x0003), media.into_iter()));
+        assert!(!has_android_interface(known(0x2993, 0x0001), [(0x03, 0, 0)].into_iter()));
+        assert!(has_android_interface(known(0x19D2, 0xffcf), media.into_iter()));
+    }
 
     #[test]
     fn classifies_phone_modes() {
@@ -1077,4 +1166,28 @@ mod tests {
         assert_eq!(legacy.reset_selector(), Some(PhoneSelector::port(port("1-2"))));
         legacy.shut_down = true;
     }
+}
+#[test]
+fn bulk_timeout_after_a_short_write_invalidates_the_packet() {
+    let mut calls = 0;
+    let error = write_bulk_packet(b"abcd", |pending| {
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(pending, b"abcd");
+            Ok(2)
+        } else {
+            assert_eq!(pending, b"cd");
+            Err(rusb::Error::Timeout)
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(error, Error::IncompleteBulkWrite(rusb::Error::Timeout)));
+}
+
+#[test]
+fn usb_candidates_require_adb_or_known_vendor_imaging() {
+    assert!(has_android_interface(false, [(0xff, 0x42, 0x01)].into_iter()));
+    assert!(has_android_interface(true, [(0x06, 0x01, 0x01)].into_iter()));
+    assert!(!has_android_interface(false, [(0x06, 0x01, 0x01)].into_iter()));
+    assert!(!has_android_interface(true, [(0x08, 0x06, 0x50), (0xff, 0x42, 0x03)].into_iter()));
 }

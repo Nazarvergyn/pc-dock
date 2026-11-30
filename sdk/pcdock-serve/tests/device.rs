@@ -102,6 +102,10 @@ impl Fake {
 }
 
 fn serve(serial: Option<&str>, device: Option<Arc<Fake>>) -> std::net::SocketAddr {
+    device_server(serial, device.map(|d| d as Arc<dyn DeviceBackend>)).run_tcp("127.0.0.1:0").unwrap()
+}
+
+fn device_server(serial: Option<&str>, device: Option<Arc<dyn DeviceBackend>>) -> Serve {
     let mut farm = Farm::new();
     let sighting = Sighting {
         transport: Transport::Adb,
@@ -115,8 +119,7 @@ fn serve(serial: Option<&str>, device: Option<Arc<Fake>>) -> std::net::SocketAdd
         DiscoveryConfig { every: Duration::ZERO, ..Default::default() },
     );
     farm.discover_now();
-    let device = device.map(|d| d as Arc<dyn DeviceBackend>);
-    Serve::with_device(farm, None, None, device).run_tcp("127.0.0.1:0").unwrap()
+    Serve::with_device(farm, None, None, device)
 }
 
 struct Conn(TcpStream);
@@ -244,6 +247,9 @@ fn blocklist_stops_launch_but_not_other_apps() {
         let r = c.ask(json!({"op": "LaunchApp", "phone": p, "package": pkg}));
         assert_eq!(r["ev"], "Error", "{pkg}: {r}");
         assert!(r["detail"].as_str().unwrap().contains("блок-лист"));
+        let r =
+            c.ask(json!({"op": "CompanionCall", "phone": p, "call": {"op": "LaunchApp", "package": pkg}}));
+        assert!(r["detail"].as_str().unwrap().contains("блок-лист"), "{r}");
     }
     let r = c.ask(json!({"op": "LaunchApp", "phone": p, "package": "com.good.app"}));
     assert_eq!(r["op"], "LaunchApp");
@@ -301,6 +307,9 @@ fn health_reports_server_phones_and_recent_errors() {
 fn role_tokens_limit_commands() {
     let serve = Serve::with_device(Farm::new(), Some("boss".into()), None, None);
     serve.add_role_token("eyes", "view").unwrap();
+    serve.add_role_token("no-storage", "nofiles").unwrap();
+    assert!(serve.add_role_token("", "view").is_err());
+    assert!(serve.add_role_token("boss", "view").is_err());
     assert!(serve.add_role_token("x", "root").is_err());
     let addr = serve.run_tcp("127.0.0.1:0").unwrap();
     let mut c = Conn::open(addr);
@@ -310,6 +319,22 @@ fn role_tokens_limit_commands() {
     assert!(r["detail"].as_str().unwrap().contains("роль view"), "{r}");
     let r = c.ask(json!({"op": "FileList", "phone": 1, "path": "/sdcard"}));
     assert_eq!(r["ev"], "Error");
+    let r = c.ask(json!({"op": "SetStream", "phone": 1, "video": false}));
+    assert!(r["detail"].as_str().unwrap().contains("роль view"), "{r}");
+
+    let mut c = Conn::open(addr);
+    assert_eq!(c.ask(json!({"op": "Auth", "token": "no-storage"}))["ev"], "Authed");
+    for op in [
+        "InstallApk",
+        "CompanionInstall",
+        "UninstallApp",
+        "ClearAppData",
+        "SetPackageVerifier",
+        "SetBlocklist",
+    ] {
+        let r = c.ask(json!({"op": op}));
+        assert!(r["detail"].as_str().unwrap().contains("роль nofiles"), "{op}: {r}");
+    }
 }
 
 #[test]
@@ -327,9 +352,68 @@ fn connect_policy_is_applied_and_validated() {
 }
 
 #[test]
-fn every_device_command_reaches_the_backend() {
+fn sensitive_device_operations_require_explicit_opt_in() {
     let fake = Arc::new(Fake::default());
     let mut c = Conn::open(serve(Some("SER1"), Some(fake.clone())));
+    let p = phone_id(&mut c);
+    for m in [
+        json!({"op": "SetPackageVerifier", "phone": p, "on": false}),
+        json!({"op": "SystemDialog", "phone": p, "action": "allow"}),
+    ] {
+        let r = c.ask(m);
+        assert_eq!(r["ev"], "Error");
+        assert!(r["detail"].as_str().unwrap().contains("--allow-dangerous-device-ops"));
+    }
+    assert!(fake.calls.lock().unwrap().is_empty());
+    assert_eq!(c.ask(json!({"op": "SetPackageVerifier", "phone": p, "on": true}))["ev"], "DeviceResult");
+    assert_eq!(c.ask(json!({"op": "SystemDialog", "phone": p}))["ev"], "DeviceResult");
+}
+
+#[test]
+fn device_queue_rejects_work_when_all_workers_and_slots_are_busy() {
+    use std::sync::{mpsc, Condvar};
+
+    struct BlockingDevice {
+        entered: mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl DeviceBackend for BlockingDevice {
+        fn run(&self, _: &str, _: &DeviceOp, _: &[String]) -> Result<Value, String> {
+            self.entered.send(()).unwrap();
+            let (lock, wake) = self.release.as_ref();
+            let _guard = wake.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(4), |go| !*go);
+            Ok(json!({}))
+        }
+    }
+
+    let (entered, calls) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let fake = Arc::new(BlockingDevice { entered, release: release.clone() });
+    let addr = device_server(Some("SER1"), Some(fake)).run_tcp("127.0.0.1:0").unwrap();
+    let mut c = Conn::open(addr);
+    let p = phone_id(&mut c);
+    let op = json!({"op": "DeviceInfo", "phone": p});
+    for _ in 0..8 {
+        c.op(op.clone());
+        calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    for _ in 0..32 {
+        c.op(op.clone());
+    }
+    let response = c.ask(op);
+    assert!(response["detail"].as_str().unwrap().contains("busy:"), "{response}");
+    assert!(calls.try_recv().is_err());
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+}
+
+#[test]
+fn every_device_command_reaches_the_backend() {
+    let fake = Arc::new(Fake::default());
+    let server = device_server(Some("SER1"), Some(fake.clone()));
+    server.allow_dangerous_device_ops();
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let cmds = [
         ("SystemDialog", json!({})),

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 /// Предельный размер сценария.
 pub const MAX_SOURCE: usize = 1024 * 1024;
+const MAX_SCRIPTS: usize = 512;
 
 /// Запись индекса сценария.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,18 +66,25 @@ impl ScriptStore {
         };
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("index.json повреждён: {e}"))?;
         let arr = v["scripts"].as_array().ok_or("index.json: нет списка scripts")?;
-        Ok(arr
-            .iter()
-            .filter_map(|s| {
-                Some(ScriptMeta {
-                    id: s["id"].as_str()?.to_string(),
-                    name: s["name"].as_str()?.to_string(),
+        let mut seen = std::collections::HashSet::new();
+        arr.iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let bad = || format!("index.json: повреждена запись сценария {}", i + 1);
+                let id = s["id"].as_str().filter(|id| valid_id(id)).ok_or_else(bad)?;
+                let name = s["name"].as_str().ok_or_else(bad)?;
+                if !seen.insert(id) {
+                    return Err(format!("index.json: повторный идентификатор сценария {id}"));
+                }
+                Ok(ScriptMeta {
+                    id: id.to_string(),
+                    name: name.to_string(),
                     created_ms: s["created"].as_u64().unwrap_or(0),
                     updated_ms: s["updated"].as_u64().unwrap_or(0),
-                    size: s["size"].as_u64().unwrap_or(0) as usize,
+                    size: s["size"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
                 })
             })
-            .collect())
+            .collect()
     }
 
     /// Пишет индекс атомарно: во временный файл, затем переименование.
@@ -131,13 +139,15 @@ impl ScriptStore {
                 m.clone()
             }
             None => {
-                let mut n = now;
+                if list.len() >= MAX_SCRIPTS {
+                    return Err(format!("достигнут предел числа сценариев: {MAX_SCRIPTS}"));
+                }
                 let new_id = loop {
-                    let candidate = format!("s{n:x}");
+                    let candidate =
+                        crate::history::random_id('s').map_err(|e| format!("id сценария: {e}"))?;
                     if !list.iter().any(|m| m.id == candidate) && !self.file(&candidate).exists() {
                         break candidate;
                     }
-                    n += 1;
                 };
                 let m = ScriptMeta {
                     id: new_id,
@@ -250,5 +260,27 @@ mod tests {
         assert_ne!(a.id, b.id);
         assert_eq!(st.list().unwrap().len(), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_corrupt_index_entries_and_allows_edits_at_the_script_limit() {
+        let dir = tmp("index-limit");
+        let store = ScriptStore::open(&dir).unwrap();
+        fs::write(store.index_path(), r#"{"scripts":[{"id":"first","name":"First"},{}]}"#).unwrap();
+        assert!(store.list().unwrap_err().contains("запись сценария 2"));
+
+        let entries: Vec<_> = (0..MAX_SCRIPTS)
+            .map(|i| ScriptMeta {
+                id: format!("s{i}"),
+                name: String::from("script"),
+                created_ms: 0,
+                updated_ms: 0,
+                size: 0,
+            })
+            .collect();
+        store.write_index(&entries).unwrap();
+        assert!(store.put(None, "New", "return").unwrap_err().contains("предел"));
+        assert_eq!(store.put(Some("s0"), "Updated", "return").unwrap().name, "Updated");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

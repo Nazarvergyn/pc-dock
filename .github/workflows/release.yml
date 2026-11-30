@@ -9,24 +9,40 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   binaries:
+    needs: verify
+    timeout-minutes: 35
     name: Binaries (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, name: linux-x86_64, ext: "" }
+          - { os: ubuntu-22.04, name: linux-x86_64, ext: "" }
+          - { os: ubuntu-22.04-arm, name: linux-arm64, ext: "" }
           - { os: windows-latest, name: windows-x86_64, ext: ".exe" }
-          - { os: macos-latest, name: macos-arm64, ext: "" }
+          - { os: macos-15, name: macos-arm64, ext: "" }
+          - { os: macos-15-intel, name: macos-x86_64, ext: "" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: sdk
       - name: libusb (Linux)
@@ -37,12 +53,12 @@ jobs:
         run: brew install libusb pkg-config
       - name: Build
         working-directory: sdk
-        run: cargo build --release -p pcdockd -p pcdock-autod -p pcdock-check -p pcdock-usb
+        run: cargo build --locked --release -p pcdockd -p pcdock-autod -p pcdock-check -p pcdock-usb
       - name: Package
         shell: bash
         run: |
           set -e
-          dir="pcdock-${{ github.ref_name }}-${{ matrix.name }}"
+          dir="pcdock-$GITHUB_REF_NAME-${{ matrix.name }}"
           mkdir "$dir"
           for b in pcdockd pcdock-autod pcdock-check pcdock-probe; do
             cp "sdk/target/release/$b${{ matrix.ext }}" "$dir/"
@@ -50,9 +66,9 @@ jobs:
           cp -r sdk/docs "$dir/docs"
           cp LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "$dir/"
           if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$dir.zip" "$dir"; else tar czf "$dir.tar.gz" "$dir"; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: bin-${{ matrix.name }}
+          name: release-bin-${{ matrix.name }}
           path: |
             pcdock-*.zip
             pcdock-*.tar.gz
@@ -60,10 +76,12 @@ jobs:
 
   android:
     name: Android APK
-    runs-on: ubuntu-latest
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
@@ -83,31 +101,33 @@ jobs:
           PCDOCK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           PCDOCK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           PCDOCK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew -PpcdockVersion=${GITHUB_REF_NAME#v} :app:assembleRelease :server-adb:assembleRelease
+        run: ./gradlew -PpcdockVersion="${GITHUB_REF_NAME#v}" -PpcdockVersionCode="$GITHUB_RUN_NUMBER" :app:assembleRelease :server-adb:assembleRelease
       - name: Collect
         run: |
           mkdir out
-          cp devices/android/app-screencast/app/build/outputs/apk/release/*.apk "out/pcdock-app-${{ github.ref_name }}.apk"
-          cp devices/android/app-screencast/server-adb/build/outputs/apk/release/*.apk "out/pcdock-server-${{ github.ref_name }}.apk"
-      - uses: actions/upload-artifact@v4
+          cp devices/android/app-screencast/app/build/outputs/apk/release/*.apk "out/pcdock-app-$GITHUB_REF_NAME.apk"
+          cp devices/android/app-screencast/server-adb/build/outputs/apk/release/*.apk "out/pcdock-server-$GITHUB_REF_NAME.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: apk
+          name: release-apk
           path: out/*.apk
 
   publish:
-    needs: [binaries, android]
+    needs: [verify, binaries, android]
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
+          pattern: release-*
           merge-multiple: true
       - name: Checksums
         working-directory: dist
         run: sha256sum * > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           prerelease: ${{ contains(github.ref_name, '-') }}

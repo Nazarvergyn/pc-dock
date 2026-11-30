@@ -7,17 +7,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::backend::Backend;
 use crate::events::{RunLog, Sink};
-use crate::lua::{run_script, RunConfig};
+use crate::history::{create_entry, now_ms, History};
+use crate::lua::{run_script, Report, RunConfig};
 use crate::store::ScriptStore;
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+const MAX_ACTIVE_RUNS: usize = 16;
+const MAX_EXIT_INFO_PACKAGES: usize = 16;
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn summarize_run(id: &str, v: &Value) -> Value {
+    json!({"run": id, "script": v["script"]["id"], "name": v["script"]["name"], "phones": v["phones"],
+           "started": v["started"], "finished": v["finished"], "status": v["status"]})
 }
 
 /// Обвязка прогона.
@@ -28,7 +35,7 @@ pub struct RunOptions {
     /// В конце сохранить `logcat` каждого телефона (и `ExitInfo` для пакетов из `exit_info`) в папку прогона.
     pub device_logs: bool,
     pub exit_info: Vec<String>,
-    /// Записывать экран каждого телефона с таким числом кадров в секунду (mp4, если на ПК есть `ffmpeg`, иначе JPEG-кадры).
+    /// Записывать экран каждого телефона с таким числом кадров в секунду (AVI/MJPEG).
     pub record_fps: Option<f64>,
     /// Wi-Fi только на время прогона: включить перед запуском и вернуть прежнее состояние после.
     pub wifi_during_run: WifiRun,
@@ -88,6 +95,9 @@ pub struct Runs {
     /// Телефон → прогон, который им владеет.
     busy: Mutex<HashMap<u32, String>>,
     notify: Mutex<Option<Notify>>,
+    lua_memory_limit: usize,
+    run_timeout: Duration,
+    history: History,
 }
 
 /// Допустимое имя вложения: без путей.
@@ -100,8 +110,34 @@ pub fn valid_artifact(name: &str) -> bool {
 
 impl Runs {
     pub fn new(data: &Path, store: Arc<ScriptStore>, backend: Arc<dyn Backend>) -> Result<Arc<Self>, String> {
+        Self::new_with_memory_limit(data, store, backend, crate::lua::DEFAULT_LUA_MEMORY_LIMIT)
+    }
+
+    pub fn new_with_memory_limit(
+        data: &Path,
+        store: Arc<ScriptStore>,
+        backend: Arc<dyn Backend>,
+        lua_memory_limit: usize,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_limits(data, store, backend, lua_memory_limit, DEFAULT_RUN_TIMEOUT)
+    }
+
+    pub fn new_with_limits(
+        data: &Path,
+        store: Arc<ScriptStore>,
+        backend: Arc<dyn Backend>,
+        lua_memory_limit: usize,
+        run_timeout: Duration,
+    ) -> Result<Arc<Self>, String> {
+        if lua_memory_limit == 0 {
+            return Err("лимит памяти Lua должен быть больше нуля".into());
+        }
+        if run_timeout.is_zero() || run_timeout > MAX_RUN_TIMEOUT {
+            return Err("таймаут прогона должен быть больше нуля и не больше суток".into());
+        }
         let dir = data.join("runs");
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let history = History::open(dir.clone(), 'r', "report.json", summarize_run)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Arc::new(Self {
             data: data.to_path_buf(),
             store,
@@ -109,6 +145,9 @@ impl Runs {
             runs: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
             notify: Mutex::new(None),
+            lua_memory_limit,
+            run_timeout,
+            history,
         }))
     }
 
@@ -132,26 +171,42 @@ impl Runs {
         self.runs.lock().unwrap().get(id).cloned()
     }
 
-    /// Прогоны текущего запуска демона и сохранённые на диске, новые первыми.
+    /// Идущие прогоны и сохранённые на диске, новые первыми.
     pub fn list(&self) -> Vec<Value> {
-        let mut out: Vec<Value> = self.runs.lock().unwrap().values().map(|r| r.summary()).collect();
-        let known: Vec<String> = out.iter().filter_map(|v| v["run"].as_str().map(String::from)).collect();
-        if let Ok(rd) = fs::read_dir(self.data.join("runs")) {
-            for e in rd.flatten() {
-                let id = e.file_name().to_string_lossy().to_string();
-                if known.contains(&id) {
-                    continue;
-                }
-                if let Ok(text) = fs::read_to_string(e.path().join("report.json")) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        out.push(json!({"run": id, "script": v["script"]["id"], "name": v["script"]["name"], "phones": v["phones"],
-                                        "started": v["started"], "finished": v["finished"], "status": v["status"]}));
-                    }
-                }
-            }
-        }
+        let active = self.runs.lock().unwrap();
+        let mut out: Vec<Value> = active.values().map(|r| r.summary()).collect();
+        out.extend(
+            self.history.list().into_iter().filter(|v| !active.contains_key(v["run"].as_str().unwrap_or(""))),
+        );
         out.sort_by_key(|v| std::cmp::Reverse(v["started"].as_u64().unwrap_or(0)));
         out
+    }
+
+    pub fn summary(&self, id: &str) -> Option<Value> {
+        self.get(id).map(|r| r.summary()).or_else(|| self.history.get(id))
+    }
+
+    pub(crate) fn saved_status(&self, id: &str) -> Option<Value> {
+        self.history.get(id).map(|s| s["status"].clone())
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        id: &str,
+        client: u64,
+        from: u64,
+        sub: crate::events::Subscriber,
+    ) -> Result<bool, String> {
+        if let Some(run) = self.get(id) {
+            run.log.subscribe_for(Some(client), from, sub);
+            return Ok(true);
+        }
+        if !valid_artifact(id) || self.history.get(id).is_none() {
+            return Ok(false);
+        }
+        crate::events::replay_saved(&self.data.join("runs").join(id), from, sub)
+            .map(|()| true)
+            .map_err(|e| e.to_string())
     }
 
     /// Итоговый отчёт прогона с диска.
@@ -176,11 +231,18 @@ impl Runs {
         v
     }
 
-    pub fn artifact(&self, id: &str, name: &str) -> Result<Vec<u8>, String> {
+    pub(crate) fn open_artifact(&self, id: &str, name: &str) -> Result<(fs::File, u64), String> {
         if !valid_artifact(id) || !valid_artifact(name) || name == "events.jsonl" || name == "report.json" {
             return Err("плохое имя вложения".into());
         }
-        fs::read(self.data.join("runs").join(id).join(name)).map_err(|e| format!("вложение {name}: {e}"))
+        let path = self.data.join("runs").join(id).join(name);
+        let error = |e| format!("вложение {name}: {e}");
+        if !fs::symlink_metadata(&path).map_err(error)?.is_file() {
+            return Err(format!("вложение {name}: нужен обычный файл"));
+        }
+        let file = fs::File::open(&path).map_err(error)?;
+        let size = file.metadata().map_err(error)?.len();
+        Ok((file, size))
     }
 
     /// Запускает сценарий. `phones` — выделяемые телефоны (по умолчанию все готовые).
@@ -205,6 +267,12 @@ impl Runs {
         timeout: Option<Duration>,
         opts: RunOptions,
     ) -> Result<Arc<Run>, String> {
+        if args.to_string().len() > 128 * 1024 {
+            return Err("параметры прогона превышают 128 КиБ".into());
+        }
+        if opts.exit_info.len() > MAX_EXIT_INFO_PACKAGES {
+            return Err(format!("exit_info: не больше {MAX_EXIT_INFO_PACKAGES} пакетов"));
+        }
         let (meta, source) = self.store.get(script_id)?;
         let args = crate::params::apply(&crate::params::parse_schema(&source)?, &args)?;
         let known = self.backend.phones();
@@ -234,22 +302,24 @@ impl Runs {
             }
             None => known.iter().filter(|p| p.state == "ready").map(|p| p.id).collect(),
         };
-        let id = format!("r{:x}", now_ms());
-        let dir = self.data.join("runs").join(&id);
-        // Телефоны занимаются атомарно: либо все, либо ни одного.
-        {
-            let mut busy = self.busy.lock().unwrap();
-            if let Some((p, r)) = wanted.iter().find_map(|p| busy.get(p).map(|r| (*p, r.clone()))) {
-                return Err(format!("телефон {p} занят прогоном {r}"));
-            }
-            for p in &wanted {
-                busy.insert(*p, id.clone());
-            }
+        let timeout = timeout.unwrap_or(self.run_timeout);
+        if timeout.is_zero() || timeout > MAX_RUN_TIMEOUT {
+            return Err("таймаут прогона должен быть больше нуля и не больше суток".into());
         }
-        if let Err(e) = fs::create_dir_all(&dir) {
-            self.release_phones(&id);
-            return Err(format!("{}: {e}", dir.display()));
+        let mut active = self.runs.lock().unwrap();
+        if active.len() >= MAX_ACTIVE_RUNS {
+            return Err("busy: достигнут предел одновременных прогонов".into());
         }
+        let mut busy = self.busy.lock().unwrap();
+        if let Some((p, r)) = wanted.iter().find_map(|p| busy.get(p).map(|r| (*p, r.clone()))) {
+            return Err(format!("телефон {p} занят прогоном {r}"));
+        }
+        let root = self.data.join("runs");
+        let (id, dir) = create_entry(&root, 'r').map_err(|e| format!("{}: {e}", root.display()))?;
+        for p in &wanted {
+            busy.insert(*p, id.clone());
+        }
+        drop(busy);
         let run = Arc::new(Run {
             id: id.clone(),
             script_id: meta.id.clone(),
@@ -261,98 +331,122 @@ impl Runs {
             stop: Arc::new(AtomicBool::new(false)),
             finished: Mutex::new(None),
         });
-        self.runs.lock().unwrap().insert(id.clone(), run.clone());
+        active.insert(id.clone(), run.clone());
+        drop(active);
+        let guard = RunGuard { owner: self.clone(), id: id.clone() };
         self.notify(
             json!({"ev": "RunStarted", "run": id, "script": meta.id, "name": meta.name, "phones": wanted}),
         );
 
         let (me, r) = (self.clone(), run.clone());
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("run-{id}"))
             .spawn(move || {
-                let recorders: Vec<_> = match opts.record_fps {
-                    Some(fps) => r.phones.iter().map(|p| crate::record::start(me.backend.clone(), *p, fps, &r.dir)).collect(),
-                    None => Vec::new(),
-                };
-                let recorders = Mutex::new(recorders);
-                let (fin_backend, fin_dir, fin_phones, fin_opts) =
-                    (me.backend.clone(), r.dir.clone(), r.phones.clone(), opts.clone());
-                let finalizer: crate::lua::Finalizer = Arc::new(move |sink| {
-                    for rec in recorders.lock().unwrap().drain(..) {
-                        match rec.finish() {
-                            Ok(Some(path)) => sink.emit("log", json!({"level": "info", "text": format!("запись: {}", path.display())})),
-                            Ok(None) => {}
-                            Err(e) => sink.emit("log", json!({"level": "warn", "text": format!("запись: {e}")})),
-                        }
-                    }
-                    if fin_opts.device_logs {
-                        for p in &fin_phones {
-                            crate::record::save_device_logs(fin_backend.as_ref(), *p, &fin_opts.exit_info, &fin_dir, sink);
-                        }
-                    }
+                let guard = guard;
+                let started = Instant::now();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    me.execute_run(&r, &source, &args, only, timeout, &opts, started)
+                }));
+                let report = result.unwrap_or_else(|_| {
+                    let report = Report { status: "error".into(), tests: Vec::new(), top_level: None, error: Some("поток прогона аварийно завершился".into()), duration_ms: started.elapsed().as_millis() as u64 };
+                    log::error!("поток прогона {} аварийно завершился", r.id);
+                    r.log.emit("log", json!({"level": "error", "text": "поток прогона аварийно завершился"}));
+                    r.log.emit("run_end", report.to_json());
+                    report
                 });
-                let cfg = RunConfig {
-                    phones: r.phones.clone(),
-                    args: args.clone(),
-                    only,
-                    timeout,
-                    artifacts: Some(r.dir.clone()),
-                    finalizer: Some(finalizer),
-                    check_url: opts.check_url.clone(),
-                };
-                let sink: Arc<dyn Sink> = r.log.clone();
-                // Обвязка: экран не гаснет, пока идёт прогон (если телефон это умеет); прежняя настройка возвращается.
-                let mut restore: Vec<u32> = Vec::new();
-                if opts.stay_awake {
-                    for p in &r.phones {
-                        match me.backend.device(*p, json!({"op": "StayAwake", "on": true})) {
-                            Ok(v) if v["previous"].as_str() == Some("0") => restore.push(*p),
-                            Ok(_) => {}
-                            Err(e) => sink.emit("log", json!({"level": "warn", "text": format!("телефон {p}: stay_awake: {e}")})),
-                        }
-                    }
-                }
-                // Wi-Fi только на время прогона: включаем и запоминаем, где он был выключен.
-                let mut wifi_restore: Vec<u32> = Vec::new();
-                for p in &r.phones {
-                    let serial = me.backend.phone(*p).and_then(|i| i.serial);
-                    let wanted = match &opts.wifi_during_run {
-                        WifiRun::Off => false,
-                        WifiRun::All => true,
-                        WifiRun::Serials(list) => serial.as_ref().is_some_and(|s| list.contains(s)),
-                    };
-                    if !wanted {
-                        continue;
-                    }
-                    match me.backend.device(*p, json!({"op": "SetWifi", "on": true})) {
-                        Ok(v) if v["previous"].as_bool() == Some(false) => wifi_restore.push(*p),
-                        Ok(_) => {}
-                        Err(e) => sink.emit("log", json!({"level": "warn", "text": format!("телефон {p}: wifi_during_run: {e}")})),
-                    }
-                }
-                let report = run_script(&source, &r.script_name, &cfg, me.backend.clone(), sink.clone(), r.stop.clone());
-                for p in wifi_restore {
-                    let _ = me.backend.device(p, json!({"op": "SetWifi", "on": false}));
-                }
-                for p in restore {
-                    let _ = me.backend.device(p, json!({"op": "StayAwake", "on": false}));
-                }
                 let finished = now_ms();
                 let doc = json!({
                     "run": r.id, "script": {"id": r.script_id, "name": r.script_name}, "phones": r.phones, "args": args,
                     "started": r.started_ms, "finished": finished, "status": report.status, "report": report.to_json(),
                 });
-                let _ = fs::write(r.dir.join("report.json"), serde_json::to_string_pretty(&doc).unwrap());
+                me.history.finish(&r.id, &doc);
+                drop(guard);
                 *r.finished.lock().unwrap() = Some((finished, report.status.clone()));
-                me.release_phones(&r.id);
                 me.notify(json!({"ev": "RunEnded", "run": r.id, "status": report.status}));
-            })
-            .map_err(|e| format!("не встал поток прогона: {e}"))?;
+            });
+        if let Err(e) = spawned {
+            let _ = fs::remove_dir_all(&dir);
+            self.notify(json!({"ev": "RunEnded", "run": id, "status": "error"}));
+            return Err(format!("не встал поток прогона: {e}"));
+        }
         Ok(run)
     }
 
-    fn release_phones(&self, run: &str) {
-        self.busy.lock().unwrap().retain(|_, r| r != run);
+    #[allow(clippy::too_many_arguments)]
+    fn execute_run(
+        &self,
+        r: &Run,
+        source: &str,
+        args: &Value,
+        only: Option<Vec<String>>,
+        timeout: Duration,
+        opts: &RunOptions,
+        started: Instant,
+    ) -> Report {
+        let recorders: Vec<_> = match opts.record_fps {
+            Some(fps) => {
+                r.phones.iter().map(|p| crate::record::start(self.backend.clone(), *p, fps, &r.dir)).collect()
+            }
+            None => Vec::new(),
+        };
+        let recorders = Mutex::new(recorders);
+        let (fin_backend, fin_dir, fin_phones, fin_opts) =
+            (self.backend.clone(), r.dir.clone(), r.phones.clone(), opts.clone());
+        let finalizer: crate::lua::Finalizer = Arc::new(move |sink| {
+            for rec in recorders.lock().unwrap().drain(..) {
+                match rec.finish() {
+                    Ok(Some(path)) => sink
+                        .emit("log", json!({"level": "info", "text": format!("запись: {}", path.display())})),
+                    Ok(None) => {}
+                    Err(e) => sink.emit("log", json!({"level": "warn", "text": format!("запись: {e}")})),
+                }
+            }
+            if fin_opts.device_logs {
+                for p in &fin_phones {
+                    crate::record::save_device_logs(
+                        fin_backend.as_ref(),
+                        *p,
+                        &fin_opts.exit_info,
+                        &fin_dir,
+                        sink,
+                    );
+                }
+            }
+        });
+        let mut cfg = RunConfig {
+            phones: r.phones.clone(),
+            args: args.clone(),
+            only,
+            timeout: None,
+            lua_memory_limit: self.lua_memory_limit,
+            artifacts: Some(r.dir.clone()),
+            finalizer: Some(finalizer),
+            check_url: opts.check_url.clone(),
+        };
+        let sink: Arc<dyn Sink> = r.log.clone();
+        let mut settings =
+            TemporarySettings { backend: self.backend.as_ref(), sink: r.log.as_ref(), restore: Vec::new() };
+        if opts.stay_awake {
+            for &phone in &r.phones {
+                settings.set(phone, "StayAwake", "stay_awake");
+            }
+        }
+        for &phone in &r.phones {
+            let wanted = match &opts.wifi_during_run {
+                WifiRun::Off => false,
+                WifiRun::All => true,
+                WifiRun::Serials(serials) => self
+                    .backend
+                    .phone(phone)
+                    .and_then(|p| p.serial)
+                    .is_some_and(|serial| serials.contains(&serial)),
+            };
+            if wanted {
+                settings.set(phone, "SetWifi", "wifi");
+            }
+        }
+        cfg.timeout = Some(timeout.saturating_sub(started.elapsed()));
+        run_script(source, &r.script_name, &cfg, self.backend.clone(), sink, r.stop.clone())
     }
 
     /// Просит остановить прогон. `false`, если такого нет или он закончился.
@@ -377,11 +471,67 @@ impl Runs {
     pub fn wait(&self, id: &str, timeout: Duration) -> bool {
         let end = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < end {
-            if self.get(id).is_some_and(|r| r.is_finished()) {
+            if self.get(id).map_or_else(|| self.history.get(id).is_some(), |r| r.is_finished()) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+}
+
+struct TemporarySettings<'a> {
+    backend: &'a dyn Backend,
+    sink: &'a dyn Sink,
+    restore: Vec<(u32, Value)>,
+}
+
+impl TemporarySettings<'_> {
+    fn set(&mut self, phone: u32, op: &str, setting: &str) {
+        match self.backend.device(phone, json!({"op": op, "on": true})) {
+            Ok(result) => {
+                let request = if let Some(previous) = result.get("previous_setting") {
+                    Some(json!({"op": "RestoreRunSetting", "setting": setting, "previous": previous,
+                                "enabled": result["previous_enabled"]}))
+                } else if result["previous"] == "0" || result["previous"] == false {
+                    // Совместимость с фермой v1 без RestoreRunSetting.
+                    Some(json!({"op": op, "on": false}))
+                } else {
+                    None
+                };
+                if let Some(request) = request {
+                    self.restore.push((phone, request));
+                }
+            }
+            Err(e) => self
+                .sink
+                .emit("log", json!({"level": "warn", "text": format!("телефон {phone}: {setting}: {e}")})),
+        }
+    }
+}
+
+impl Drop for TemporarySettings<'_> {
+    fn drop(&mut self) {
+        for (phone, request) in self.restore.drain(..).rev() {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.backend.device(phone, request)
+            }));
+            if let Ok(Err(e)) = result {
+                log::warn!("не удалось восстановить настройку телефона {phone}: {e}");
+            }
+        }
+    }
+}
+
+struct RunGuard {
+    owner: Arc<Runs>,
+    id: String,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut active = self.owner.runs.lock().unwrap_or_else(|e| e.into_inner());
+        self.owner.busy.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, id| id != &self.id);
+        active.remove(&self.id);
     }
 }

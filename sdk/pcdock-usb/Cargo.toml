@@ -2,11 +2,13 @@
 name = "pcdock-usb"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "USB-адаптер PC Dock: выполняет запросы ядра через libusb."
 license.workspace = true
 repository.workspace = true
 publish = false
 [dependencies]
+getrandom = "0.2"
 pcdock-core = { path = "../pcdock-core" }
 rusb = "0.9"
 

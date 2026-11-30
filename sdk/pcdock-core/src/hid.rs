@@ -68,7 +68,7 @@ impl Default for AoaStrings {
             description: "Screen Stream".into(),
             version: "1.0".into(),
             uri: "https://pc-dock.local".into(),
-            serial: "0001".into(),
+            serial: String::new(),
         }
     }
 }

@@ -2,6 +2,7 @@
 name = "pcdock-serial"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Serial transport: a microcontroller pipe carrying protocol v2 between the PC and a phone."
 license.workspace = true
 repository.workspace = true

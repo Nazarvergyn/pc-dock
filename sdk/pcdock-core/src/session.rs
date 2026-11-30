@@ -14,6 +14,9 @@ use crate::input::{DeviceKind, HidConfig, Input, InputError, MouseButton, TouchP
 use crate::packet::*;
 use std::collections::VecDeque;
 
+const MAX_PENDING_TRANSMITS: usize = 2048;
+pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
+
 /// Настройки SDK. Всё, что здесь есть, пользователь библиотеки может менять.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -68,6 +71,8 @@ pub enum DisconnectReason {
     PeerError(ErrorMsg),
     /// Закрыто вызовом [`Session::close`] (например, пропал USB).
     Closed,
+    /// Транспорт не успел забрать накопленные сообщения.
+    Overloaded,
 }
 
 /// События для фронтенда.
@@ -184,17 +189,26 @@ impl Session {
     }
 
     fn send_packet(&mut self, p: Packet) {
-        self.tx.push_back(Transmit::Stream(p.encode()));
+        if self.tx.len() < MAX_PENDING_TRANSMITS {
+            self.tx.push_back(Transmit::Stream(p.encode()));
+        } else {
+            self.finish(DisconnectReason::Overloaded);
+        }
     }
 
     fn queue_controls(&mut self, requests: Vec<ControlRequest>) {
-        self.tx.extend(requests.into_iter().map(Transmit::Control));
+        if self.tx.len() + requests.len() <= MAX_PENDING_TRANSMITS {
+            self.tx.extend(requests.into_iter().map(Transmit::Control));
+        } else {
+            self.finish(DisconnectReason::Overloaded);
+        }
     }
 
     /// Телефон перешёл в режим аксессуара и транспорт открыт: начинаем сессию.
     /// Отправляет `HELLO` и регистрирует включённые устройства ввода.
     pub fn start(&mut self, now_ms: u64) {
         self.reader.clear();
+        self.tx.clear();
         self.display = None;
         self.version = 0;
         self.negotiated_caps = 0;
@@ -220,6 +234,7 @@ impl Session {
 
     fn finish(&mut self, reason: DisconnectReason) {
         self.state = State::Idle;
+        self.tx.clear();
         self.input.stop();
         self.events.push_back(Event::Disconnected(reason));
     }
@@ -300,8 +315,8 @@ impl Session {
             Err(code) => {
                 let message =
                     format!("версия {} не поддерживается (нужна {})", remote.version_max, PROTOCOL_VERSION);
-                self.send_packet(ErrorMsg { code, message }.to_packet());
                 self.finish(DisconnectReason::VersionMismatch);
+                self.send_packet(ErrorMsg { code, message }.to_packet());
             }
             Ok((version, capabilities)) => {
                 self.version = version;
@@ -412,7 +427,7 @@ impl Session {
 
     /// Отправляет команду компаньону на телефоне; ответ придёт событием `Event::CommandResult` с тем же `req`.
     pub fn command(&mut self, req: u32, body: &str) {
-        if self.state == State::Active {
+        if self.state == State::Active && body.len() <= MAX_COMMAND_BYTES {
             self.send_packet(command_packet(req, body));
         }
     }

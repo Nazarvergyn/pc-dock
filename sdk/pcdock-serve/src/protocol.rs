@@ -206,6 +206,13 @@ pub enum ClientMsg {
         phone: u32,
         on: bool,
     },
+    /// Восстановить настройку, временно изменённую автоматизацией.
+    RestoreRunSetting {
+        phone: u32,
+        setting: String,
+        previous: Option<u8>,
+        enabled: Option<bool>,
+    },
     /// Правила выбора пути на ходу. `prefer`: `usb`/`adb`/`serial` предпочесть, `auto` сбросить; с `serial` для одного
     /// телефона. `fallback_secs`: через сколько секунд пробовать другой путь (0: не переключаться); `scan_secs`: период поиска.
     SetConnectPolicy {

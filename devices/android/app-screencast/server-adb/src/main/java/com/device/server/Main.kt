@@ -53,6 +53,7 @@ object Main {
             screen,
             onFrame = { jpeg, pts -> link?.offerVideo(Messages.videoFrame(jpeg, pts).encode()) },
             onGeometry = { events.add { sendDisplayInfo() } },
+            onUnavailable = { why -> link?.sendControl(Messages.status(0, why).encode()) },
         )
         private var videoOn = false
         private var audioOn = false

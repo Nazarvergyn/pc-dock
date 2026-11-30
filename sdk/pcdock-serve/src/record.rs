@@ -3,7 +3,7 @@
 //! Касания читаются из `getevent` (см. `AdbDevice::input_lines`), шаги можно править, удалять и дополнять проверками
 //! «на экране видно X». Всё это команды протокола, интерфейс не нужен: клиентом может быть и скрипт.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -26,6 +26,32 @@ pub fn parse_ranges(out: &str) -> Option<Ranges> {
     Some(Ranges { max_x: max("ABS_MT_POSITION_X")?, max_y: max("ABS_MT_POSITION_Y")? })
 }
 
+/// Сенсор из `getevent -pl`. Для записи требуются слоты Linux MT Protocol B.
+pub fn touchscreen(out: &str) -> Result<(Ranges, Option<&str>), String> {
+    let mut selected = None;
+    for block in out.split("add device ").filter(|part| part.contains("ABS_MT_POSITION_X")) {
+        let Some(ranges) = parse_ranges(block) else { continue };
+        let path = block
+            .lines()
+            .next()
+            .and_then(|line| line.split_once(": "))
+            .map(|(_, path)| path.trim())
+            .filter(|path| path.starts_with("/dev/input/event"));
+        if selected.is_none() || block.contains("INPUT_PROP_DIRECT") {
+            selected = Some((ranges, path, block));
+        }
+        if block.contains("INPUT_PROP_DIRECT") {
+            break;
+        }
+    }
+    let (ranges, path, block) =
+        selected.ok_or("в getevent нет ABS_MT_POSITION_X/Y (нет сенсорного экрана?)")?;
+    if !block.contains("ABS_MT_SLOT") || !block.contains("ABS_MT_TRACKING_ID") {
+        return Err("запись требует сенсор с MT Protocol B (ABS_MT_SLOT и ABS_MT_TRACKING_ID)".into());
+    }
+    Ok((ranges, path))
+}
+
 /// Законченное касание: начало, конец, время в секундах по часам телефона.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gesture {
@@ -42,11 +68,15 @@ pub struct Gesture {
 pub enum Input {
     /// Палец лёг (первая точка нового касания): по ней успевают прочитать экран.
     Down {
+        slot: u32,
         t: f64,
         x: f64,
         y: f64,
     },
-    Gesture(Gesture),
+    Gesture {
+        slot: u32,
+        gesture: Gesture,
+    },
     /// Системная кнопка: `back`, `home`, `recents`.
     Key {
         t: f64,
@@ -54,18 +84,29 @@ pub enum Input {
     },
 }
 
-/// Разбор потока `getevent -lt` по строке; один палец (запись жестов в несколько пальцев не ведётся).
+#[derive(Default)]
+struct Finger {
+    started: Option<f64>,
+    origin: Option<(f64, f64)>,
+    last: (Option<f64>, Option<f64>),
+    ended: Option<f64>,
+}
+
+/// Разбирает `getevent -lt` с отдельным состоянием для каждого слота Protocol B.
 pub struct Tracker {
     ranges: Ranges,
-    down: Option<(f64, f64, f64)>,
-    last: (f64, f64),
-    announced: bool,
-    cur: (Option<f64>, Option<f64>),
+    device: Option<String>,
+    slot: u32,
+    fingers: BTreeMap<u32, Finger>,
 }
 
 impl Tracker {
     pub fn new(ranges: Ranges) -> Self {
-        Self { ranges, down: None, last: (0.0, 0.0), announced: false, cur: (None, None) }
+        Self::for_device(ranges, None)
+    }
+
+    pub fn for_device(ranges: Ranges, device: Option<String>) -> Self {
+        Self { ranges, device, slot: 0, fingers: BTreeMap::new() }
     }
 
     /// Строка вида `[  123.456789] /dev/input/event3: EV_ABS ABS_MT_POSITION_X 000001f4`.
@@ -73,22 +114,38 @@ impl Tracker {
         let mut out = Vec::new();
         let Some(close) = line.find(']') else { return out };
         let Ok(t) = line[..close].trim_start_matches('[').trim().parse::<f64>() else { return out };
-        let mut w = line[close + 1..].split_whitespace().skip(1);
-        let (Some(ev), Some(code), Some(val)) = (w.next(), w.next(), w.next()) else { return out };
+        let mut w = line[close + 1..].split_whitespace();
+        let (Some(dev), Some(ev), Some(code), Some(val)) = (w.next(), w.next(), w.next(), w.next()) else {
+            return out;
+        };
+        if ev != "EV_KEY" && self.device.as_ref().is_some_and(|name| dev.trim_end_matches(':') != name) {
+            return out;
+        }
         let hex = || u32::from_str_radix(val, 16).ok();
         match (ev, code) {
-            ("EV_ABS", "ABS_MT_POSITION_X") => self.cur.0 = hex().map(f64::from),
-            ("EV_ABS", "ABS_MT_POSITION_Y") => self.cur.1 = hex().map(f64::from),
+            ("EV_ABS", "ABS_MT_SLOT") => {
+                if let Some(slot) = hex() {
+                    self.slot = slot.min(63);
+                }
+            }
+            ("EV_ABS", "ABS_MT_POSITION_X") => {
+                self.fingers.entry(self.slot).or_default().last.0 = hex().map(f64::from)
+            }
+            ("EV_ABS", "ABS_MT_POSITION_Y") => {
+                self.fingers.entry(self.slot).or_default().last.1 = hex().map(f64::from)
+            }
             ("EV_ABS", "ABS_MT_TRACKING_ID") => {
-                if val.eq_ignore_ascii_case("ffffffff") {
-                    if let Some((t0, x0, y0)) = self.down.take() {
-                        let (x1, y1) = self.last;
-                        out.push(Input::Gesture(Gesture { t0, t1: t, x0, y0, x1, y1 }));
+                if let Some(id) = hex() {
+                    let finger = self.fingers.entry(self.slot).or_default();
+                    if id == u32::MAX {
+                        if finger.started.is_some() {
+                            finger.ended = Some(t);
+                        }
+                    } else {
+                        finger.started = Some(t);
+                        finger.origin = None;
+                        finger.ended = None;
                     }
-                    self.announced = false;
-                } else if self.down.is_none() {
-                    self.cur = (None, None);
-                    self.down = Some((t, -1.0, -1.0));
                 }
             }
             ("EV_KEY", "KEY_BACK" | "KEY_HOMEPAGE" | "KEY_HOME" | "KEY_APPSELECT" | "KEY_MENU")
@@ -97,22 +154,31 @@ impl Tracker {
                 let name = match code {
                     "KEY_BACK" => "back",
                     "KEY_HOMEPAGE" | "KEY_HOME" => "home",
+                    "KEY_MENU" => "menu",
                     _ => "recents",
                 };
                 out.push(Input::Key { t, name });
             }
             ("EV_SYN", "SYN_REPORT") => {
-                if let (Some(d), (Some(x), Some(y))) = (self.down.as_mut(), self.cur) {
-                    let (fx, fy) =
-                        ((x / self.ranges.max_x).clamp(0.0, 1.0), (y / self.ranges.max_y).clamp(0.0, 1.0));
-                    if d.1 < 0.0 {
-                        d.1 = fx;
-                        d.2 = fy;
-                    }
-                    self.last = (fx, fy);
-                    if !self.announced {
-                        self.announced = true;
-                        out.push(Input::Down { t: d.0, x: d.1, y: d.2 });
+                for (&slot, finger) in &mut self.fingers {
+                    if let (Some(t0), (Some(x), Some(y))) = (finger.started, finger.last) {
+                        let x = (x / self.ranges.max_x).clamp(0.0, 1.0);
+                        let y = (y / self.ranges.max_y).clamp(0.0, 1.0);
+                        if finger.origin.is_none() {
+                            finger.origin = Some((x, y));
+                            out.push(Input::Down { slot, t: t0, x, y });
+                        }
+                        if let Some(t1) = finger.ended.take() {
+                            let (x0, y0) = finger.origin.take().unwrap();
+                            finger.started = None;
+                            out.push(Input::Gesture {
+                                slot,
+                                gesture: Gesture { t0, t1, x0, y0, x1: x, y1: y },
+                            });
+                        }
+                    } else if finger.ended.is_some() {
+                        finger.started = None;
+                        finger.ended = None;
                     }
                 }
             }
@@ -207,13 +273,13 @@ pub fn step_lua(kind: &str, v: &Value) -> Result<String, String> {
     }
 }
 
-/// Цель поиска для элемента экрана (как принимает Lua `find_one`): текст, подпись или id.
+/// Цель поиска элемента: сначала resource-id, затем подпись и видимый текст.
 pub fn element_target(e: &Value) -> Option<String> {
     let s = |k: &str| e.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-    s("text")
-        .map(str::to_string)
+    s("id")
+        .map(|i| format!("id:{}", i.rsplit(":id/").next().unwrap_or(i)))
         .or_else(|| s("desc").map(|d| format!("desc:{d}")))
-        .or_else(|| s("id").map(|i| format!("id:{}", i.rsplit(":id/").next().unwrap_or(i))))
+        .or_else(|| s("text").map(str::to_string))
 }
 
 fn now_s() -> u64 {
@@ -359,10 +425,20 @@ impl Recording {
                 continue;
             }
             let gap = s.t - prev;
+            let target = (s.kind == "tap").then(|| s.v["target"].as_str()).flatten();
             if s.kind != "wait" && s.src == "gesture" && gap >= 0.6 {
-                lua.push_str(&format!("  sleep({})\n", n4((gap.min(5.0) * 10.0).round() / 10.0)));
+                if let Some(target) = target {
+                    lua.push_str(&format!(
+                        "  assert.truthy(p:tap_on({}, {{timeout = {}}}))\n",
+                        lua_str(target),
+                        n4(gap.max(5.0))
+                    ));
+                    prev = prev.max(s.t);
+                    continue;
+                }
+                lua.push_str(&format!("  sleep({})\n", n4(gap)));
             }
-            prev = s.t;
+            prev = prev.max(s.t);
             lua.push_str(&format!("  {}\n", s.lua));
         }
         lua.push_str("end)\n");
@@ -429,12 +505,62 @@ mod tests {
             matches!(all[0], Input::Down { x, y, .. } if (x - 0.512).abs() < 1e-9 && (y - 0.512).abs() < 1e-9),
             "{all:?}"
         );
-        let Input::Gesture(g) = &all[1] else { panic!("{all:?}") };
+        let Input::Gesture { gesture: g, .. } = &all[1] else { panic!("{all:?}") };
         assert!((g.t1 - g.t0 - 0.1).abs() < 1e-9);
         let (kind, v) = gesture_step(g);
         assert_eq!(kind, "tap");
         assert_eq!(step_lua(kind, &v).unwrap(), "p:tap(0.512, 0.512)");
         assert_eq!(all[2], Input::Key { t: 102.0, name: "back" });
+    }
+
+    #[test]
+    fn different_touch_slots_keep_their_own_coordinates() {
+        let mut tracker = tracker();
+        let steps = [
+            ("ABS_MT_SLOT", "00000000"),
+            ("ABS_MT_TRACKING_ID", "000000aa"),
+            ("ABS_MT_POSITION_X", "00000064"),
+            ("ABS_MT_POSITION_Y", "000000c8"),
+            ("ABS_MT_SLOT", "00000001"),
+            ("ABS_MT_TRACKING_ID", "000000bb"),
+            ("ABS_MT_POSITION_X", "00000384"),
+            ("ABS_MT_POSITION_Y", "00000708"),
+            ("SYN_REPORT", "00000000"),
+            ("ABS_MT_TRACKING_ID", "ffffffff"),
+            ("SYN_REPORT", "00000000"),
+            ("ABS_MT_SLOT", "00000000"),
+            ("ABS_MT_TRACKING_ID", "ffffffff"),
+            ("SYN_REPORT", "00000000"),
+        ];
+        let mut gestures = Vec::new();
+        for (index, (code, value)) in steps.into_iter().enumerate() {
+            let event = if code == "SYN_REPORT" { "EV_SYN" } else { "EV_ABS" };
+            for input in tracker.feed(&format!("[{index}.0] /dev/input/event3: {event} {code} {value}")) {
+                if let Input::Gesture { slot, gesture } = input {
+                    gestures.push((slot, gesture.x0, gesture.y0));
+                }
+            }
+        }
+        assert_eq!(gestures, vec![(1, 0.9, 0.9), (0, 0.1, 0.1)]);
+        assert!(touchscreen(
+            "add device 1: /dev/input/event0\nABS_MT_POSITION_X : max 1000,\nABS_MT_POSITION_Y : max 2000,"
+        )
+        .unwrap_err()
+        .contains("Protocol B"));
+    }
+
+    #[test]
+    fn recorded_target_uses_id_and_waits_for_the_element() {
+        let target =
+            element_target(&json!({"id": "com.a:id/ok", "text": "обновляемый текст", "desc": "Подпись"}))
+                .unwrap();
+        assert_eq!(target, "id:ok");
+        let mut record = Recording::new();
+        record.add(18.0, "tap", json!({"target": target}), "gesture", None, None);
+        let (lua, problem) = record.script("demo", "");
+        assert!(problem.is_none());
+        assert!(lua.contains("p:tap_on(\"id:ok\", {timeout = 18})"));
+        assert!(!lua.contains("sleep(5)"));
     }
 
     #[test]
@@ -486,7 +612,7 @@ mod tests {
         assert!(problem.is_none());
         assert!(lua.starts_with("-- из теста\ntest(\"Вход\", function()"), "{lua}");
         assert!(
-            lua.contains("  p:tap_on(\"Войти\")\n")
+            lua.contains("  assert.truthy(p:tap_on(\"Войти\", {timeout = 5}))\n")
                 && lua.contains("  assert.truthy(p:find_one(\"Кабинет\"))\n"),
             "{lua}"
         );

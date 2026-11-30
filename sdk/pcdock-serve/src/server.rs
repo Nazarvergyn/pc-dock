@@ -10,18 +10,19 @@
 //!   «последний кадр», звук идёт очередью с потерями; клиент, не читающий события, отключается и не может
 //!   задержать остальных.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pcdock_core::input::{DeviceKind, MouseButton, TouchPhase};
 use pcdock_core::link::{InputCmd, PhoneId, PhoneState};
+use pcdock_core::vision::{Fingerprint, Preview, Region};
 use pcdock_farm::{Farm, FarmEvent};
-use pcdock_net::{Handler, Hub};
+use pcdock_net::{Handler, Hub, MAX_PACKET_SIZE};
 use serde_json::{json, Value};
 
 use super::device::{check_package, companion_body, is_blocked, DeviceBackend, DeviceOp};
@@ -39,14 +40,55 @@ struct Watch {
     on_change: bool,
     audio: bool,
     last_sent: Option<Instant>,
-    last_hash: Option<u64>,
+    region: Region,
+    last_fingerprint: Option<Fingerprint>,
 }
 
 /// Передача файла клиента.
 struct Transfer {
     /// Куда клиент шлёт данные (для записи на телефон).
-    tx: Option<SyncSender<Vec<u8>>>,
+    tx: Option<SyncSender<(Vec<u8>, UploadPermit)>>,
     cancel: Arc<AtomicBool>,
+}
+
+const MAX_CLIENT_TRANSFERS: usize = 4;
+const MAX_TRANSFERS: usize = 24;
+
+#[derive(Default)]
+struct UploadBudget {
+    bytes: Mutex<usize>,
+    space: Condvar,
+}
+
+struct UploadPermit(Arc<UploadBudget>, usize);
+
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        *self.0.bytes.lock().unwrap() -= self.1;
+        self.0.space.notify_one();
+    }
+}
+
+impl UploadBudget {
+    fn acquire(self: &Arc<Self>, size: usize, timeout: Duration) -> Option<UploadPermit> {
+        let (mut bytes, _) = self
+            .space
+            .wait_timeout_while(self.bytes.lock().unwrap(), timeout, |used| *used + size > MAX_PACKET_SIZE)
+            .unwrap();
+        if *bytes + size > MAX_PACKET_SIZE {
+            return None;
+        }
+        *bytes += size;
+        Some(UploadPermit(self.clone(), size))
+    }
+}
+
+struct FileSlot(Arc<Mutex<usize>>);
+
+impl Drop for FileSlot {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() -= 1;
+    }
 }
 
 /// Данные клиента фермы: его подписки и передачи файлов.
@@ -54,10 +96,48 @@ struct Transfer {
 pub struct ClientState {
     watches: HashMap<PhoneId, Watch>,
     transfers: HashMap<u32, Transfer>,
+    upload: Arc<UploadBudget>,
 }
 
 /// Что сейчас запрошено у телефона: видео, звук и частота (0 — без ограничения).
 type Demand = (bool, bool, u8);
+type DeviceJob = Box<dyn FnOnce() + Send>;
+
+const DEVICE_WORKERS: usize = 8;
+const DEVICE_QUEUE_SIZE: usize = 32;
+const MAX_RECORD_WORKERS: usize = 16;
+
+struct RecordWorker(Arc<Mutex<HashSet<PhoneId>>>, PhoneId);
+
+impl RecordWorker {
+    fn reserve(workers: &Arc<Mutex<HashSet<PhoneId>>>, phone: PhoneId) -> Option<Self> {
+        let mut active = workers.lock().unwrap();
+        (active.len() < MAX_RECORD_WORKERS && active.insert(phone)).then(|| Self(workers.clone(), phone))
+    }
+}
+
+impl Drop for RecordWorker {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+fn device_workers() -> SyncSender<DeviceJob> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<DeviceJob>(DEVICE_QUEUE_SIZE);
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..DEVICE_WORKERS {
+        let rx = rx.clone();
+        thread::Builder::new()
+            .name(format!("device-{i}"))
+            .spawn(move || loop {
+                let job = rx.lock().unwrap().recv();
+                let Ok(job) = job else { break };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            })
+            .expect("не встал поток операций над телефоном");
+    }
+    tx
+}
 
 /// Общее состояние сервера: ферма и то, что от неё запрошено.
 struct Shared {
@@ -65,15 +145,19 @@ struct Shared {
     demand: Mutex<HashMap<PhoneId, Demand>>,
     files: Option<FileOptions>,
     device: Option<Arc<dyn DeviceBackend>>,
+    device_jobs: Option<SyncSender<DeviceJob>>,
+    allow_dangerous_device_ops: AtomicBool,
     blocklist: Mutex<Vec<String>>,
     /// Последние ошибки (не больше `MAX_ERRORS`): для `Health`.
     errors: Mutex<std::collections::VecDeque<Value>>,
     /// Идущие записи сценариев по телефонам.
     records: Mutex<HashMap<PhoneId, ActiveRecord>>,
+    record_workers: Arc<Mutex<HashSet<PhoneId>>>,
     /// Команды компаньону, ждущие ответа: номер запроса → кому отдать `(ok, тело)`.
     pending: Mutex<HashMap<u32, SyncSender<(bool, String)>>>,
     next_req: AtomicU32,
     next_transfer: AtomicU32,
+    active_transfers: Arc<Mutex<usize>>,
 }
 
 /// Сервер поверх фермы. Потокобезопасен через `Arc`: слушатели и клиенты живут в своих потоках,
@@ -84,13 +168,11 @@ pub struct Serve {
     hub: Hub<ClientState>,
 }
 
-/// Хэш кадра для условия `on_change` (FNV-1a).
-fn frame_hash(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in data {
-        h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
-    }
-    h
+fn watch_region(value: Option<&Value>) -> Result<Region, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else { return Ok(Region::default()) };
+    let number = |key| value[key].as_f64().unwrap_or(f64::NAN) as f32;
+    Region::new(number("x"), number("y"), number("width"), number("height"))
+        .ok_or_else(|| "region: x, y, width, height должны задавать область в долях экрана".into())
 }
 
 fn to_value(msg: &ServerMsg) -> Value {
@@ -120,17 +202,22 @@ impl Serve {
         files: Option<FileOptions>,
         device: Option<Arc<dyn DeviceBackend>>,
     ) -> Self {
+        let device_jobs = device.as_ref().map(|_| device_workers());
         let shared = Arc::new(Shared {
             daemon: Arc::new(Mutex::new(daemon)),
             demand: Mutex::new(HashMap::new()),
             files,
             device,
+            device_jobs,
+            allow_dangerous_device_ops: AtomicBool::new(false),
             blocklist: Mutex::new(Vec::new()),
             errors: Mutex::new(Default::default()),
             records: Mutex::new(HashMap::new()),
+            record_workers: Arc::default(),
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU32::new(1),
             next_transfer: AtomicU32::new(1),
+            active_transfers: Arc::default(),
         });
         let hub = Hub::new(Handle { shared: shared.clone() }, token);
         let serve = Self { shared, hub };
@@ -143,8 +230,7 @@ impl Serve {
         if !["view", "input", "nofiles"].contains(&role) {
             return Err(format!("роль {role}: нужна view, input или nofiles"));
         }
-        self.hub.add_role_token(token, role);
-        Ok(())
+        self.hub.add_role_token(token, role)
     }
 
     /// Доступ к ферме (добавить трубку, положить команду напрямую).
@@ -158,6 +244,14 @@ impl Serve {
 
     pub fn run_ws(&self, addr: &str) -> std::io::Result<std::net::SocketAddr> {
         self.hub.run_ws(addr)
+    }
+
+    pub fn allow_ws_origin(&self, origin: &str) -> Result<(), String> {
+        self.hub.allow_ws_origin(origin)
+    }
+
+    pub fn allow_dangerous_device_ops(&self) {
+        self.shared.allow_dangerous_device_ops.store(true, Ordering::Relaxed);
     }
 
     pub fn run_local(&self, name: &str) -> std::io::Result<()> {
@@ -214,7 +308,6 @@ const VIEW_OPS: &[&str] = &[
     "Unwatch",
     "Snapshot",
     "RequestFrame",
-    "SetStream",
     "DeviceInfo",
     "DeviceStats",
     "AppInfo",
@@ -245,14 +338,16 @@ const INPUT_OPS: &[&str] = &[
     "TypeText",
 ];
 const FILE_OPS: &[&str] = &["FilePut", "FileGet", "FileList", "FileDelete", "FileCancel"];
+const ADMIN_OPS: &[&str] =
+    &["InstallApk", "CompanionInstall", "UninstallApp", "ClearAppData", "SetPackageVerifier", "SetBlocklist"];
 
-/// Роли токенов: `full` всё; `view` только просмотр и чтение; `input` просмотр и ввод; `nofiles` всё, кроме файлов.
+/// Роли токенов: `full` включает административные команды; `nofiles` исключает их и файловые операции.
 pub fn role_allows(role: &str, op: &str) -> bool {
     match role {
         "full" => true,
         "view" => VIEW_OPS.contains(&op),
         "input" => VIEW_OPS.contains(&op) || INPUT_OPS.contains(&op),
-        "nofiles" => !FILE_OPS.contains(&op),
+        "nofiles" => !FILE_OPS.contains(&op) && !ADMIN_OPS.contains(&op),
         _ => false,
     }
 }
@@ -279,7 +374,7 @@ impl Shared {
         let Ok(state) = self.with_record(phone, |a| a.rec.snapshot(phone)) else { return };
         let msg = to_value(&ServerMsg::RecordState { phone, state });
         hub.reply(client, id, msg.clone());
-        hub.broadcast(|_| true, &msg);
+        hub.broadcast(|c| role_allows(&c.role, "RecordState"), &msg);
     }
 
     /// Читает касания, пока запись идёт, и превращает их в шаги.
@@ -290,38 +385,54 @@ impl Shared {
         backend: Arc<dyn DeviceBackend>,
         serial: String,
         phone: PhoneId,
-        ranges: Ranges,
+        mut tracker: Tracker,
         stop: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
     ) {
         let started = Instant::now();
-        let mut tracker = Tracker::new(ranges);
-        let mut pending: Option<std::sync::mpsc::Receiver<Option<Value>>> = None;
+        let mut pending: HashMap<u32, Receiver<Option<Value>>> = HashMap::new();
+        let mut first_event: Option<(f64, f64)> = None;
         let result = backend.clone().input_lines(&serial, &stop, &mut |line| {
             for input in tracker.feed(line) {
                 if paused.load(Ordering::SeqCst) {
-                    pending = None;
+                    pending.clear();
+                    let _ = self.with_record(phone, |a| a.rec.busy = 0);
                     continue;
                 }
                 match input {
-                    Input::Down { x, y, .. } => {
-                        // Экран читается сразу, пока приложение не успело отреагировать на касание.
+                    Input::Down { slot, t, x, y } => {
+                        first_event.get_or_insert((t, started.elapsed().as_secs_f64()));
+                        // Пробуем снять дерево до реакции приложения, в пределах общего пула.
                         let (tx, rx) = std::sync::mpsc::channel();
-                        pending = Some(rx);
-                        let _ = self.with_record(phone, |a| a.rec.busy += 1);
-                        let (b, s) = (backend.clone(), serial.clone());
-                        thread::spawn(move || {
-                            let e = b
-                                .run(&s, &DeviceOp::UiAtLabeled { x, y }, &[])
-                                .ok()
-                                .map(|v| v["element"].clone());
-                            let _ = tx.send(e.filter(|e| !e.is_null()));
+                        let (b, serial) = (backend.clone(), serial.clone());
+                        let screen = self
+                            .daemon
+                            .lock()
+                            .unwrap()
+                            .phones_info()
+                            .into_iter()
+                            .find(|p| p.id == phone)
+                            .and_then(|p| p.display)
+                            .map(|d| (i32::from(d.screen_w), i32::from(d.screen_h)));
+                        let queued = self.device_jobs.as_ref().is_some_and(|jobs| {
+                            jobs.try_send(Box::new(move || {
+                                let element = b
+                                    .run_with_screen(&serial, &DeviceOp::UiAtLabeled { x, y }, &[], screen)
+                                    .ok()
+                                    .and_then(|v| v.get("element").filter(|e| !e.is_null()).cloned());
+                                let _ = tx.send(element);
+                            }))
+                            .is_ok()
                         });
+                        if queued {
+                            pending.insert(slot, rx);
+                            let _ = self.with_record(phone, |a| a.rec.busy += 1);
+                        }
                     }
-                    Input::Gesture(g) => {
+                    Input::Gesture { slot, gesture: g } => {
                         let (kind, mut v) = gesture_step(&g);
                         let el = pending
-                            .take()
+                            .remove(&slot)
                             .and_then(|rx| rx.recv_timeout(Duration::from_secs(8)).ok().flatten());
                         let mut warn = None;
                         if kind == "tap" {
@@ -331,7 +442,9 @@ impl Shared {
                             }
                         }
                         let pkg = el.as_ref().and_then(|e| e["package"].as_str().map(String::from));
-                        let t = (started.elapsed().as_secs_f64() - (g.t1 - g.t0)).max(0.0);
+                        let (first, elapsed) =
+                            *first_event.get_or_insert((g.t0, started.elapsed().as_secs_f64()));
+                        let t = (elapsed + g.t0 - first).max(0.0);
                         let r = self.with_record(phone, |a| {
                             a.rec.busy = a.rec.busy.saturating_sub(1);
                             if pkg.is_some() {
@@ -344,8 +457,10 @@ impl Shared {
                         }
                         self.record_event(hub, phone);
                     }
-                    Input::Key { name, .. } => {
-                        let t = started.elapsed().as_secs_f64();
+                    Input::Key { name, t } => {
+                        let (first, elapsed) =
+                            *first_event.get_or_insert((t, started.elapsed().as_secs_f64()));
+                        let t = (elapsed + t - first).max(0.0);
                         if self
                             .with_record(phone, |a| {
                                 a.rec.add(t, "button", json!({"name": name}), "gesture", None, None);
@@ -373,7 +488,10 @@ impl Shared {
     /// Событие со снимком записи всем клиентам.
     fn record_event(&self, hub: &Hub<ClientState>, phone: PhoneId) {
         if let Ok(state) = self.with_record(phone, |a| a.rec.snapshot(phone)) {
-            hub.broadcast(|_| true, &to_value(&ServerMsg::RecordState { phone, state }));
+            hub.broadcast(
+                |c| role_allows(&c.role, "RecordState"),
+                &to_value(&ServerMsg::RecordState { phone, state }),
+            );
         }
     }
 
@@ -396,6 +514,44 @@ impl Shared {
                 Err("компаньон на телефоне не ответил (приложение не запущено или старая версия)".into())
             }
         }
+    }
+
+    fn companion_tree(
+        &self,
+        phone: PhoneId,
+        screen: Option<(i32, i32)>,
+        op: &DeviceOp,
+    ) -> Result<Value, String> {
+        let read = |after: Option<u64>, wait: Duration| -> Result<(u64, Option<crate::ui::UiTree>), String> {
+            let body = json!({"op": "ScreenTree", "after": after, "wait_ms": wait.as_millis().min(1500)});
+            let reply = self.companion_call(phone, body)?;
+            let revision = reply["revision"].as_u64().ok_or("нет номера версии дерева экрана")?;
+            let tree = reply["xml"].as_str().map(|xml| crate::ui::parse_dump_with_screen(xml, screen));
+            Ok((revision, tree.and_then(Result::ok)))
+        };
+        let (mut revision, tree) = read(None, Duration::ZERO)?;
+        if let DeviceOp::WaitFor { selector, timeout, gone } = op {
+            let end = Instant::now() + Duration::from_secs_f64(timeout.clamp(0.0, 120.0));
+            let locate = |tree: &crate::ui::UiTree| {
+                tree.find(selector).iter().map(|n| n.to_json(tree)).collect::<Vec<_>>()
+            };
+            let mut found = tree.as_ref().map(locate).unwrap_or_default();
+            loop {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if found.is_empty() == *gone {
+                    return Ok(json!({"ok": true, "elements": found}));
+                }
+                if remaining.is_zero() {
+                    return Ok(json!({"ok": false, "elements": found}));
+                }
+                let (next, tree) = read(Some(revision), remaining)?;
+                if next != revision {
+                    found = tree.as_ref().map(locate).unwrap_or_default();
+                }
+                revision = next;
+            }
+        }
+        super::device::tree_result(&tree.ok_or("служба PC Dock не видит элементов экрана")?, op)
     }
 
     /// Сведения о телефоне с причиной, почему он не готов (`error: {code, detail}`): подсказка по состоянию
@@ -501,17 +657,23 @@ impl Handler<ClientState> for Handle {
         })
     }
 
-    fn on_binary(&self, _hub: &Hub<ClientState>, client: u64, kind: u8, payload: Vec<u8>) {
-        if kind != PKG_FILE || payload.len() < 4 {
+    fn on_binary(&self, hub: &Hub<ClientState>, client: u64, kind: u8, payload: Vec<u8>) {
+        if kind != PKG_FILE || payload.len() <= 4 {
             return;
         }
         let id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        let tx = _hub.with_clients(|m| {
-            m.get(&client).and_then(|c| c.data.transfers.get(&id)).and_then(|t| t.tx.clone())
+        let transfer = hub.with_clients(|m| {
+            let c = m.get(&client)?;
+            let transfer = c.data.transfers.get(&id)?;
+            Some((transfer.tx.clone()?, transfer.cancel.clone(), c.data.upload.clone()))
         });
-        // Отправка вне замка: если запись на телефон медленная, чтение клиента ждёт, но остальные клиенты работают.
-        if let Some(tx) = tx {
-            let _ = tx.send(payload[4..].to_vec());
+        if let Some((tx, cancel, budget)) = transfer {
+            if let Some(permit) = budget.acquire(payload.len(), Duration::from_secs(5)) {
+                let _ = tx.send((payload, permit));
+            } else {
+                cancel.store(true, Ordering::Release);
+                hub.error(client, None, "busy: буфер входящих файлов заполнен");
+            }
         }
     }
 
@@ -531,6 +693,7 @@ impl Handler<ClientState> for Handle {
         if !role_allows(&role, op) {
             return hub.error(client, id, format!("роль {role} не разрешает команду {op}"));
         }
+        let region = if op == "Watch" { watch_region(msg.get("region")) } else { Ok(Region::default()) };
         let msg: ClientMsg = match serde_json::from_value(msg) {
             Ok(m) => m,
             Err(e) => return hub.error(client, id, format!("плохая команда: {e}")),
@@ -570,7 +733,7 @@ impl Handler<ClientState> for Handle {
                 let (lua, problem) = a.rec.script(&name, &origin);
                 let steps = a.rec.steps.len() as u32;
                 hub.broadcast(
-                    |_| true,
+                    |c| role_allows(&c.role, "RecordState"),
                     &to_value(&ServerMsg::RecordState {
                         phone,
                         state: json!({"phone": phone, "status": "stopped", "steps": []}),
@@ -662,7 +825,7 @@ impl Handler<ClientState> for Handle {
                 Some(a) => {
                     a.stop.store(true, Ordering::SeqCst);
                     hub.broadcast(
-                        |_| true,
+                        |c| role_allows(&c.role, "RecordState"),
                         &to_value(&ServerMsg::RecordState {
                             phone,
                             state: json!({"phone": phone, "status": "stopped", "steps": []}),
@@ -684,6 +847,10 @@ impl Handler<ClientState> for Handle {
                 })
             }
             ClientMsg::Watch { phone, fps, on_change, audio } => {
+                let region = match region {
+                    Ok(region) => region,
+                    Err(e) => return fail(e),
+                };
                 if !self.shared.daemon.lock().unwrap().phones().contains(&phone) {
                     return fail(format!("нет трубки {phone}"));
                 }
@@ -694,7 +861,14 @@ impl Handler<ClientState> for Handle {
                     if let Some(c) = clients.get_mut(&client) {
                         c.data.watches.insert(
                             phone,
-                            Watch { max_fps: fps, on_change, audio, last_sent: None, last_hash: None },
+                            Watch {
+                                max_fps: fps,
+                                on_change,
+                                audio,
+                                region,
+                                last_sent: None,
+                                last_fingerprint: None,
+                            },
                         );
                     }
                 });
@@ -859,6 +1033,13 @@ impl Handler<ClientState> for Handle {
             ClientMsg::SetWifi { phone, on } => {
                 self.device_call(hub, client, id, phone, Ok(DeviceOp::SetWifi { on }))
             }
+            ClientMsg::RestoreRunSetting { phone, setting, previous, enabled } => self.device_call(
+                hub,
+                client,
+                id,
+                phone,
+                Ok(DeviceOp::RestoreRunSetting { setting, previous, enabled }),
+            ),
             ClientMsg::CompanionPermissions { phone } => {
                 self.device_call(hub, client, id, phone, Ok(DeviceOp::CompanionPermissions))
             }
@@ -966,13 +1147,28 @@ impl Handle {
             Ok(op) => op,
             Err(e) => return fail(format!("плохая команда: {e}")),
         };
-        if let DeviceOp::LaunchApp { package, .. } = &op {
+        let protected = matches!(op, DeviceOp::SetPackageVerifier { on: false })
+            || matches!(&op, DeviceOp::SystemDialog { action } if action.as_deref() == Some("allow"));
+        if protected {
+            if hub.role_of(client).as_ref() != "full" {
+                return fail(format!("команда {} требует роль full", op.name()));
+            }
+            if !self.shared.allow_dangerous_device_ops.load(Ordering::Relaxed) {
+                return fail(format!("команда {} требует --allow-dangerous-device-ops", op.name()));
+            }
+        }
+        let package = match &op {
+            DeviceOp::LaunchApp { package, .. } => Some(package.as_str()),
+            DeviceOp::CompanionCall { body } if body["op"] == "LaunchApp" => body["package"].as_str(),
+            _ => None,
+        };
+        if let Some(package) = package {
             if is_blocked(&self.shared.blocklist.lock().unwrap(), package) {
-                return fail(format!("{package} в блок-листе"));
+                return fail(format!("{package} в блок-листе запуска"));
             }
         }
         let shared = self.shared.clone();
-        let Some(backend) = self.shared.device.clone() else {
+        let (Some(backend), Some(jobs)) = (self.shared.device.clone(), &self.shared.device_jobs) else {
             return fail("команды над телефоном выключены (pcdockd --no-device-ops)".into());
         };
         let info = match self
@@ -989,12 +1185,13 @@ impl Handle {
             Err(e) => return fail(e),
         };
         // Буфер обмена по ADB недоступен; без серийника (AOA) ADB тоже нет: идём через компаньона на телефоне.
+        let aoa_tree = info.transport == Some(pcdock_core::link::Transport::Usb) && op.reads_tree();
         let via_companion = matches!(
             op,
             DeviceOp::GetClipboard | DeviceOp::SetClipboard { .. } | DeviceOp::CompanionCall { .. }
         ) || info.serial.is_none();
         let companion = if via_companion { companion_body(&op) } else { None };
-        if via_companion && companion.is_none() && info.serial.is_none() {
+        if via_companion && companion.is_none() && info.serial.is_none() && !aoa_tree {
             return fail("у телефона неизвестен серийник: нужен ADB (компаньон эту команду не умеет)".into());
         }
         if companion.is_some() && info.transport == Some(pcdock_core::link::Transport::Adb) {
@@ -1010,36 +1207,52 @@ impl Handle {
             ));
         }
         let serial = info.serial.clone().unwrap_or_default();
+        let screen = info.display.as_ref().map(|d| (i32::from(d.screen_w), i32::from(d.screen_h)));
         let roots = match &self.shared.files {
             Some(f) => f.roots.clone(),
             None => DEFAULT_ROOTS.iter().map(|s| s.to_string()).collect(),
         };
-        let hub = hub.clone();
-        thread::Builder::new()
-            .name(format!("device-{}", op.name()))
-            .spawn(move || {
-                let result = match companion {
+        let job_hub = hub.clone();
+        let job = Box::new(move || {
+            if job_hub.role_of(client).as_ref() == "none" {
+                return;
+            }
+            let result = if aoa_tree {
+                shared.companion_tree(phone, screen, &op).or_else(|err| {
+                    if serial.is_empty() {
+                        Err(err)
+                    } else {
+                        backend.run_with_screen(&serial, &op, &roots, screen).map_err(|_| err)
+                    }
+                })
+            } else {
+                match companion {
                     Some(body) => shared.companion_call(phone, body),
-                    None => backend.run(&serial, &op, &roots),
-                };
-                match result {
-                    Ok(mut data) => {
-                        if matches!(op, DeviceOp::ForegroundApp) {
-                            let blocked = data["package"]
-                                .as_str()
-                                .is_some_and(|p| is_blocked(&shared.blocklist.lock().unwrap(), p));
-                            data["blocked"] = json!(blocked);
-                        }
-                        let msg = ServerMsg::DeviceResult { phone, op: op.name().to_string(), data };
-                        hub.reply(client, id, to_value(&msg));
-                    }
-                    Err(e) => {
-                        shared.note_error(phone, op.name(), &e);
-                        hub.error(client, id, e)
-                    }
+                    None => backend.run_with_screen(&serial, &op, &roots, screen),
                 }
-            })
-            .expect("не встал поток операции над телефоном");
+            };
+            match result {
+                Ok(mut data) => {
+                    if matches!(op, DeviceOp::ForegroundApp) {
+                        let blocked = data["package"]
+                            .as_str()
+                            .is_some_and(|p| is_blocked(&shared.blocklist.lock().unwrap(), p));
+                        data["blocked"] = json!(blocked);
+                    }
+                    let msg = ServerMsg::DeviceResult { phone, op: op.name().to_string(), data };
+                    job_hub.reply(client, id, to_value(&msg));
+                }
+                Err(e) => {
+                    shared.note_error(phone, op.name(), &e);
+                    job_hub.error(client, id, e);
+                }
+            }
+        });
+        match jobs.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => fail("busy: очередь операций над телефонами заполнена".into()),
+            Err(TrySendError::Disconnected(_)) => fail("очередь операций над телефонами недоступна".into()),
+        }
     }
 
     /// Серийник телефона (запись и чтение экрана идут по ADB).
@@ -1070,39 +1283,42 @@ impl Handle {
         let Some(backend) = self.shared.device.clone() else {
             return fail("failed: команды над телефоном выключены (pcdockd --no-device-ops)".into());
         };
-        let (shared, hub) = (self.shared.clone(), hub.clone());
-        thread::Builder::new()
-            .name(format!("record-{phone}"))
-            .spawn(move || {
-                let ranges = backend.run(&serial, &DeviceOp::InputRanges, &[]).and_then(|v| {
-                    Ok(Ranges {
-                        max_x: v["max_x"].as_f64().ok_or("нет max_x")?,
-                        max_y: v["max_y"].as_f64().ok_or("нет max_y")?,
-                    })
-                });
-                let ranges = match ranges {
-                    Ok(r) => r,
-                    Err(e) => return hub.error(client, id, format!("failed: {e}")),
+        let worker = match RecordWorker::reserve(&self.shared.record_workers, phone) {
+            Some(worker) => worker,
+            None => return fail("busy: запись телефона уже запускается или достигнут предел записей".into()),
+        };
+        let (shared, worker_hub) = (self.shared.clone(), hub.clone());
+        let result = thread::Builder::new().name(format!("record-{phone}")).spawn(move || {
+            let _worker = worker;
+            let hub = worker_hub;
+            let tracker = backend.run(&serial, &DeviceOp::InputRanges, &[]).and_then(|v| {
+                let ranges = Ranges {
+                    max_x: v["max_x"].as_f64().ok_or("нет max_x")?,
+                    max_y: v["max_y"].as_f64().ok_or("нет max_y")?,
                 };
-                let (stop, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-                {
-                    let mut m = shared.records.lock().unwrap();
-                    if m.contains_key(&phone) {
-                        return hub.error(
-                            client,
-                            id,
-                            format!("bad_request: запись телефона {phone} уже идёт"),
-                        );
-                    }
-                    m.insert(
-                        phone,
-                        ActiveRecord { rec: Recording::new(), stop: stop.clone(), paused: paused.clone() },
-                    );
+                Ok(Tracker::for_device(ranges, v["device"].as_str().map(String::from)))
+            });
+            let tracker = match tracker {
+                Ok(r) => r,
+                Err(e) => return hub.error(client, id, format!("failed: {e}")),
+            };
+            let (stop, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            {
+                let mut m = shared.records.lock().unwrap();
+                if m.contains_key(&phone) {
+                    return hub.error(client, id, format!("bad_request: запись телефона {phone} уже идёт"));
                 }
-                shared.record_reply(&hub, client, id, phone);
-                shared.capture(&hub, backend, serial, phone, ranges, stop, paused);
-            })
-            .expect("не встал поток записи");
+                m.insert(
+                    phone,
+                    ActiveRecord { rec: Recording::new(), stop: stop.clone(), paused: paused.clone() },
+                );
+            }
+            shared.record_reply(&hub, client, id, phone);
+            shared.capture(&hub, backend, serial, phone, tracker, stop, paused);
+        });
+        if let Err(e) = result {
+            fail(format!("не удалось запустить запись: {e}"));
+        }
     }
 
     /// Передача файлов включена, путь разрешён, у телефона известен серийник.
@@ -1138,6 +1354,10 @@ impl Handle {
         if size > MAX_FILE {
             return fail(format!("файл больше {MAX_FILE} байт"));
         }
+        let slot = match self.file_slot(hub, client) {
+            Ok(slot) => slot,
+            Err(e) => return fail(e),
+        };
         let (files, serial) = match self.file_target(phone, &dest) {
             Ok(v) => v,
             Err(e) => return fail(e),
@@ -1147,7 +1367,7 @@ impl Handle {
             Err(e) => return fail(e),
         };
         let transfer = self.shared.next_transfer.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
         let cancel = Arc::new(AtomicBool::new(false));
         hub.with_clients(|m| {
             if let Some(c) = m.get_mut(&client) {
@@ -1159,6 +1379,7 @@ impl Handle {
         thread::Builder::new()
             .name(format!("file-put-{transfer}"))
             .spawn(move || {
+                let _slot = slot;
                 let result = pump_put(&hub, client, transfer, size, media, writer, rx, &cancel);
                 hub.with_clients(|m| {
                     if let Some(c) = m.get_mut(&client) {
@@ -1176,6 +1397,10 @@ impl Handle {
 
     fn file_get(&self, hub: &Hub<ClientState>, client: u64, id: Option<u64>, phone: PhoneId, src: String) {
         let fail = |detail: String| hub.error(client, id, detail);
+        let slot = match self.file_slot(hub, client) {
+            Ok(slot) => slot,
+            Err(e) => return fail(e),
+        };
         let (files, serial) = match self.file_target(phone, &src) {
             Ok(v) => v,
             Err(e) => return fail(e),
@@ -1184,6 +1409,9 @@ impl Handle {
             Ok(v) => v,
             Err(e) => return fail(e),
         };
+        if size > MAX_FILE {
+            return fail(format!("файл больше {MAX_FILE} байт"));
+        }
         let transfer = self.shared.next_transfer.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
         hub.with_clients(|m| {
@@ -1196,6 +1424,7 @@ impl Handle {
         thread::Builder::new()
             .name(format!("file-get-{transfer}"))
             .spawn(move || {
+                let _slot = slot;
                 let result = pump_get(&hub, client, transfer, size, reader, &cancel);
                 hub.with_clients(|m| {
                     if let Some(c) = m.get_mut(&client) {
@@ -1210,6 +1439,20 @@ impl Handle {
             })
             .expect("не встал поток чтения файла");
     }
+
+    fn file_slot(&self, hub: &Hub<ClientState>, client: u64) -> Result<FileSlot, String> {
+        if !hub
+            .with_clients(|m| m.get(&client).is_some_and(|c| c.data.transfers.len() < MAX_CLIENT_TRANSFERS))
+        {
+            return Err("busy: достигнут предел передач для клиента".into());
+        }
+        let mut active = self.shared.active_transfers.lock().unwrap();
+        if *active == MAX_TRANSFERS {
+            return Err("busy: достигнут предел передач для демона".into());
+        }
+        *active += 1;
+        Ok(FileSlot(self.shared.active_transfers.clone()))
+    }
 }
 
 /// Принимает данные от клиента и пишет их на телефон до заявленного размера.
@@ -1221,27 +1464,31 @@ fn pump_put(
     size: u64,
     media: bool,
     mut writer: Box<dyn super::files::FileWriter>,
-    rx: Receiver<Vec<u8>>,
+    rx: Receiver<(Vec<u8>, UploadPermit)>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let mut received = 0u64;
     let mut next_report = 1024 * 1024;
+    let mut last = Instant::now();
     while received < size {
         if cancel.load(Ordering::SeqCst) {
             return Err("передача отменена".into());
         }
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(chunk) => {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok((packet, _permit)) => {
+                last = Instant::now();
+                let chunk = &packet[4..];
                 received += chunk.len() as u64;
                 if received > size {
                     return Err("получено больше заявленного размера".into());
                 }
-                writer.write(&chunk)?;
+                writer.write(chunk)?;
                 if received >= next_report {
                     next_report = received + 1024 * 1024;
                     hub.reply(client, None, to_value(&ServerMsg::FileProgress { transfer, bytes: received }));
                 }
             }
+            Err(RecvTimeoutError::Timeout) if last.elapsed() < Duration::from_secs(30) => continue,
             Err(RecvTimeoutError::Timeout) => return Err("клиент перестал присылать данные".into()),
             Err(RecvTimeoutError::Disconnected) => return Err("соединение с клиентом закрыто".into()),
         }
@@ -1296,7 +1543,12 @@ fn route(hub: &Hub<ClientState>, ev: FarmEvent) {
             let payload =
                 encode_video(phone, frame.seq, frame.codec, frame.key_frame, frame.pts_us, &frame.data);
             let now = Instant::now();
-            let mut hash = None;
+            let wants_fingerprint = hub.with_clients(|map| {
+                map.values().any(|c| c.authed && c.data.watches.get(&phone).is_some_and(|w| w.on_change))
+            });
+            let preview = wants_fingerprint.then(|| Preview::decode(&frame.data)).flatten();
+            let raw_fingerprint =
+                (wants_fingerprint && preview.is_none()).then(|| Fingerprint::bytes(&frame.data));
             hub.with_clients(|map| {
                 for c in map.values_mut().filter(|c| c.authed) {
                     let Some(w) = c.data.watches.get_mut(&phone) else { continue };
@@ -1307,11 +1559,15 @@ fn route(hub: &Hub<ClientState>, ev: FarmEvent) {
                         }
                     }
                     if w.on_change {
-                        let h = *hash.get_or_insert_with(|| frame_hash(&frame.data));
-                        if w.last_hash == Some(h) {
+                        let fingerprint = match (&preview, &raw_fingerprint) {
+                            (Some(preview), _) => preview.fingerprint(w.region),
+                            (_, Some(Fingerprint::Bytes(hash))) => Fingerprint::Bytes(*hash),
+                            _ => continue, // Подписка появилась уже после подсчёта текущего кадра.
+                        };
+                        if w.last_fingerprint.as_ref().is_some_and(|old| !fingerprint.changed(old)) {
                             continue;
                         }
-                        w.last_hash = Some(h);
+                        w.last_fingerprint = Some(fingerprint);
                     }
                     w.last_sent = Some(now);
                     c.out.latest(PKG_VIDEO, payload.clone());
@@ -1330,6 +1586,10 @@ fn route(hub: &Hub<ClientState>, ev: FarmEvent) {
         }
         // Обнаружение и состояния касаются всех клиентов: подписки на телефон ещё может не быть.
         ev @ (FarmEvent::Appeared { .. } | FarmEvent::State { .. } | FarmEvent::Lost { .. }) => {
+            let (_, msg) = map_daemon_event(ev);
+            hub.broadcast(|_| true, &to_value(&msg));
+        }
+        ev @ FarmEvent::Warning { phone: 0, .. } => {
             let (_, msg) = map_daemon_event(ev);
             hub.broadcast(|_| true, &to_value(&msg));
         }
@@ -1484,6 +1744,7 @@ fn map_input(msg: ClientMsg) -> Result<(PhoneId, InputCmd), String> {
         | ClientMsg::SetClipboard { .. }
         | ClientMsg::PublicIp { .. }
         | ClientMsg::SetWifi { .. }
+        | ClientMsg::RestoreRunSetting { .. }
         | ClientMsg::CompanionPermissions { .. }
         | ClientMsg::CompanionRestart { .. }
         | ClientMsg::CompanionCall { .. }
@@ -1503,4 +1764,31 @@ fn map_input(msg: ClientMsg) -> Result<(PhoneId, InputCmd), String> {
         | ClientMsg::SetConnectPolicy { .. }
         | ClientMsg::SetTransport { .. } => return Err(bad("не команда ввода")),
     })
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn pending_recordings_are_limited_and_cannot_double_start() {
+        let active = Arc::default();
+        let mut reservations: Vec<_> = (0..MAX_RECORD_WORKERS)
+            .map(|phone| RecordWorker::reserve(&active, phone as PhoneId).unwrap())
+            .collect();
+        assert!(RecordWorker::reserve(&active, 0).is_none());
+        assert!(RecordWorker::reserve(&active, MAX_RECORD_WORKERS as PhoneId).is_none());
+        drop(reservations.pop());
+        assert!(RecordWorker::reserve(&active, 0).is_none());
+        assert!(RecordWorker::reserve(&active, MAX_RECORD_WORKERS as PhoneId).is_some());
+    }
+
+    #[test]
+    fn upload_budget_is_shared_by_transfers_and_returned_when_a_chunk_is_dropped() {
+        let budget = Arc::new(UploadBudget::default());
+        let first = budget.acquire(MAX_PACKET_SIZE - 1, Duration::ZERO).unwrap();
+        assert!(budget.acquire(2, Duration::ZERO).is_none());
+        drop(first);
+        assert!(budget.acquire(MAX_PACKET_SIZE, Duration::ZERO).is_some());
+    }
 }

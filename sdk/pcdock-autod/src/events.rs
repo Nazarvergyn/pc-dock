@@ -1,8 +1,9 @@
 //! События прогона: запись в `events.jsonl`, хранение в памяти и живая рассылка подписчикам с повтором истории.
 
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Write;
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,17 +18,25 @@ pub trait Sink: Send + Sync {
 /// Подписчик события; `false` — подписчик ушёл и его нужно убрать.
 pub type Subscriber = Box<dyn Fn(&Value) -> bool + Send>;
 
+const RECENT_EVENTS: usize = 256;
+const MAX_EVENT_BYTES: usize = 16 * 1024;
+const EVENT_LOG_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SUBSCRIBERS: usize = 128;
+
 #[derive(Default)]
 struct Inner {
-    events: Vec<Value>,
-    subs: Vec<Subscriber>,
+    events: VecDeque<Value>,
+    next: u64,
+    subs: Vec<(Option<u64>, u64, Subscriber)>,
+    file: Option<File>,
+    written: usize,
 }
 
 /// Журнал событий одного прогона. События получают сквозные номера `seq` с нуля.
 pub struct RunLog {
     run: String,
     inner: Mutex<Inner>,
-    file: Mutex<Option<File>>,
+    path: Option<PathBuf>,
 }
 
 fn now_ms() -> u64 {
@@ -37,8 +46,15 @@ fn now_ms() -> u64 {
 impl RunLog {
     /// `dir` — папка прогона для `events.jsonl` (если `None`, события только в памяти).
     pub fn new(run: &str, dir: Option<&Path>) -> Self {
-        let file = dir.and_then(|d| File::create(d.join("events.jsonl")).ok());
-        Self { run: run.to_string(), inner: Mutex::new(Inner::default()), file: Mutex::new(file) }
+        let path = dir.map(|d| d.join("events.jsonl"));
+        let file = path.as_ref().and_then(|p| match File::create(p) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                log::error!("не удалось открыть журнал {}: {e}", p.display());
+                None
+            }
+        });
+        Self { run: run.to_string(), inner: Mutex::new(Inner { file, ..Inner::default() }), path }
     }
 
     pub fn run(&self) -> &str {
@@ -47,42 +63,108 @@ impl RunLog {
 
     /// Номер, который получит следующее событие (то есть сколько событий уже было).
     pub fn next_seq(&self) -> u64 {
-        self.inner.lock().unwrap().events.len() as u64
+        self.inner.lock().unwrap().next
     }
 
     /// Подписывает на события начиная с номера `from`: сначала приходит история, затем живой поток.
     pub fn subscribe(&self, from: u64, sub: Subscriber) {
+        self.subscribe_for(None, from, sub);
+    }
+
+    pub(crate) fn subscribe_for(&self, client: Option<u64>, from: u64, sub: Subscriber) {
         let mut inner = self.inner.lock().unwrap();
-        for ev in inner.events.iter().skip(from as usize) {
-            if !sub(ev) {
+        let first = inner.events.front().and_then(sequence).unwrap_or(inner.next);
+        if from < first {
+            if let Some(path) = &self.path {
+                match replay(path, from, first, &sub) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => log::warn!("не удалось прочитать журнал {}: {e}", path.display()),
+                }
+            }
+        }
+        for event in inner.events.iter().filter(|event| sequence(event).is_some_and(|seq| seq >= from)) {
+            if !sub(event) {
                 return;
             }
         }
-        inner.subs.push(sub);
+        if let Some(client) = client {
+            inner.subs.retain(|(existing, ..)| *existing != Some(client));
+        }
+        if inner.subs.len() < MAX_SUBSCRIBERS {
+            inner.subs.push((client, from, sub));
+        }
     }
 
-    /// Все события (для отчёта и повторного показа).
+    /// Свежие события в памяти; полный журнал доступен на диске.
     pub fn events(&self) -> Vec<Value> {
-        self.inner.lock().unwrap().events.clone()
+        self.inner.lock().unwrap().events.iter().cloned().collect()
     }
+}
+
+fn sequence(value: &Value) -> Option<u64> {
+    value["seq"].as_u64()
+}
+
+fn replay(path: &Path, from: u64, until: u64, sub: &Subscriber) -> io::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    for line in BufReader::new(file).lines() {
+        let event: Value = serde_json::from_str(&line?).map_err(io::Error::other)?;
+        let Some(seq) = sequence(&event) else { continue };
+        if seq >= until {
+            break;
+        }
+        if seq >= from && !sub(&event) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn replay_saved(dir: &Path, from: u64, sub: Subscriber) -> io::Result<()> {
+    replay(&dir.join("events.jsonl"), from, u64::MAX, &sub).map(|_| ())
 }
 
 impl Sink for RunLog {
     fn emit(&self, kind: &str, fields: Value) {
         let mut inner = self.inner.lock().unwrap();
-        let seq = inner.events.len() as u64;
+        let seq = inner.next;
+        inner.next += 1;
         let mut ev = json!({"ev": "RunEvent", "run": self.run, "seq": seq, "ts": now_ms(), "kind": kind});
         if let (Some(obj), Some(extra)) = (ev.as_object_mut(), fields.as_object()) {
             for (k, v) in extra {
-                obj.insert(k.clone(), v.clone());
+                if !obj.contains_key(k) {
+                    obj.insert(k.clone(), v.clone());
+                }
             }
         }
-        if let Some(f) = self.file.lock().unwrap().as_mut() {
-            let _ = writeln!(f, "{ev}");
-            let _ = f.flush();
+        let mut line = ev.to_string();
+        if line.len() > MAX_EVENT_BYTES {
+            ev = json!({"ev": "RunEvent", "run": self.run, "seq": seq, "ts": ev["ts"], "kind": kind, "truncated": true});
+            line = ev.to_string();
         }
-        inner.subs.retain(|s| s(&ev));
-        inner.events.push(ev);
+        let final_event = matches!(kind, "run_end" | "chain_end");
+        let max_bytes = if final_event { EVENT_LOG_BYTES } else { EVENT_LOG_BYTES - MAX_EVENT_BYTES - 1 };
+        if inner.written + line.len() < max_bytes {
+            if let Some(file) = inner.file.as_mut() {
+                match writeln!(file, "{line}") {
+                    Ok(()) => inner.written += line.len() + 1,
+                    Err(e) => {
+                        log::error!("не удалось записать событие прогона {}: {e}", self.run);
+                        inner.file = None;
+                    }
+                }
+            }
+        }
+        inner.subs.retain(|(_, from, subscriber)| seq < *from || subscriber(&ev));
+        if inner.events.len() == RECENT_EVENTS {
+            inner.events.pop_front();
+        }
+        inner.events.push_back(ev);
     }
 }
 
@@ -146,6 +228,31 @@ mod tests {
         log.emit("log", json!({}));
         log.emit("log", json!({}));
         assert_eq!(*calls.lock().unwrap(), 1, "после отказа больше не вызывается");
+    }
+
+    #[test]
+    fn long_run_keeps_only_recent_events_and_replays_archived_events() {
+        let (_, dir) = crate::history::create_entry(&std::env::temp_dir(), 'l').unwrap();
+        let log = RunLog::new("r", Some(&dir));
+        for payload in 0..(RECENT_EVENTS + 40) {
+            log.emit("log", json!({"number": payload}));
+        }
+        assert_eq!(log.events().len(), RECENT_EVENTS);
+        assert_eq!(log.events()[0]["seq"], 40);
+        assert_eq!(log.next_seq(), (RECENT_EVENTS + 40) as u64);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = events.clone();
+        log.subscribe(
+            0,
+            Box::new(move |value| {
+                output.lock().unwrap().push(value["seq"].as_u64().unwrap());
+                true
+            }),
+        );
+        log.emit("run_end", json!({}));
+        assert_eq!(*events.lock().unwrap(), (0..log.next_seq()).collect::<Vec<_>>());
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

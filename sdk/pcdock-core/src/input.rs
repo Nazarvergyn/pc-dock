@@ -6,6 +6,8 @@
 use crate::hid::*;
 use std::collections::BTreeMap;
 
+const MAX_MOTION_REPORTS: u32 = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     Touch,
@@ -82,6 +84,8 @@ pub enum InputError {
     NoScreenSize,
     /// Поворот должен быть 0..3.
     InvalidRotation(u8),
+    /// Одна команда мыши потребовала слишком много HID-отчётов.
+    MotionTooLarge,
 }
 
 impl std::fmt::Display for InputError {
@@ -92,6 +96,7 @@ impl std::fmt::Display for InputError {
             Self::InvalidKey(k) => write!(f, "недопустимый код клавиши {k:#x}"),
             Self::NoScreenSize => write!(f, "размер экрана телефона ещё неизвестен"),
             Self::InvalidRotation(r) => write!(f, "недопустимый поворот {r}"),
+            Self::MotionTooLarge => write!(f, "слишком большое движение или прокрутка мыши"),
         }
     }
 }
@@ -110,6 +115,8 @@ pub struct HidConfig {
     pub default_touch_size: f32,
     /// Сила касания по умолчанию.
     pub default_pressure: f32,
+    /// Поправка ориентации HID-касания в четвертях оборота (для AOA).
+    pub touch_rotation_offset: u8,
     /// Во сколько раз Android смещает курсор больше, чем мы просим (поправка на ускорение указателя).
     pub mouse_gain: f32,
     /// Какие устройства регистрировать при подключении.
@@ -125,6 +132,7 @@ impl Default for HidConfig {
             max_contacts: 10,
             default_touch_size: 0.04,
             default_pressure: 0.6,
+            touch_rotation_offset: 0,
             mouse_gain: 1.0,
             enabled: [true, true, true],
         }
@@ -150,6 +158,14 @@ pub struct Input {
 
 fn scale(v: f32, max: u16) -> u16 {
     (v.clamp(0.0, 1.0) * f32::from(max)) as u16
+}
+
+fn checked_wheel(ticks: f32) -> Result<f32, InputError> {
+    let whole = ticks.trunc();
+    if !whole.is_finite() || whole.abs() > (127 * MAX_MOTION_REPORTS) as f32 {
+        return Err(InputError::MotionTooLarge);
+    }
+    Ok(whole)
 }
 
 impl Input {
@@ -312,9 +328,9 @@ impl Input {
 
     /// Размер экрана телефона в пикселях в текущей ориентации (из `DisplayInfo`).
     pub fn set_screen(&mut self, width: u32, height: u32) {
-        self.screen = (width, height);
-        if let Some((x, y)) = self.mouse_pos {
-            self.mouse_pos = Some((x.min(width as i32 - 1).max(0), y.min(height as i32 - 1).max(0)));
+        if self.screen != (width, height) {
+            self.screen = (width, height);
+            self.cursor_resync();
         }
     }
 
@@ -328,6 +344,7 @@ impl Input {
                 self.lift_all_contacts(out);
             }
             self.rotation = rotation;
+            self.cursor_resync();
         }
         Ok(())
     }
@@ -359,11 +376,12 @@ impl Input {
             return Err(InputError::InvalidContact(p.id));
         }
         let previous = self.contacts.get(&p.id).copied();
-        let (x, y) = to_device_coords(self.rotation, p.x, p.y);
+        let rotation = (self.rotation + self.cfg.touch_rotation_offset % 4) % 4;
+        let (x, y) = to_device_coords(rotation, p.x, p.y);
         let (w, h) =
             (p.width.unwrap_or(self.cfg.default_touch_size), p.height.unwrap_or(self.cfg.default_touch_size));
         // Пятно касания поворачивается вместе с телефоном: на 90° и 270° ширина и высота меняются местами.
-        let (w, h) = if self.rotation % 2 == 1 { (h, w) } else { (w, h) };
+        let (w, h) = if rotation % 2 == 1 { (h, w) } else { (w, h) };
         let contact = Contact {
             x: scale(x, COORD_MAX),
             y: scale(y, COORD_MAX),
@@ -430,15 +448,28 @@ impl Input {
 
     // ----- мышь -----
 
-    fn move_pixels(&mut self, dx: i32, dy: i32, out: &mut Vec<ControlRequest>) {
+    fn move_pixels(
+        &self,
+        dx: i32,
+        dy: i32,
+        home: bool,
+        out: &mut Vec<ControlRequest>,
+    ) -> Result<(), InputError> {
         let gain = if self.cfg.mouse_gain > 0.0 { self.cfg.mouse_gain } else { 1.0 };
         let (mut rx, mut ry) = ((dx as f32 / gain).round() as i32, (dy as f32 / gain).round() as i32);
+        if rx.unsigned_abs().max(ry.unsigned_abs()).div_ceil(REL_MAX as u32) > MAX_MOTION_REPORTS {
+            return Err(InputError::MotionTooLarge);
+        }
+        if home {
+            self.send(DeviceKind::Mouse, &mouse_report(self.mouse_buttons, -REL_MAX, -REL_MAX, 0, 0), out);
+        }
         while rx != 0 || ry != 0 {
             let (sx, sy) = (rx.clamp(-REL_MAX, REL_MAX), ry.clamp(-REL_MAX, REL_MAX));
             self.send(DeviceKind::Mouse, &mouse_report(self.mouse_buttons, sx, sy, 0, 0), out);
             rx -= sx;
             ry -= sy;
         }
+        Ok(())
     }
 
     /// Двигает курсор в точку (доли отображаемой картинки). При первом вызове «прижимает» его к
@@ -456,12 +487,8 @@ impl Input {
         }
         let tx = (x.clamp(0.0, 1.0) * (w - 1) as f32).round() as i32;
         let ty = (y.clamp(0.0, 1.0) * (h - 1) as f32).round() as i32;
-        if self.mouse_pos.is_none() {
-            self.send(DeviceKind::Mouse, &mouse_report(self.mouse_buttons, -REL_MAX, -REL_MAX, 0, 0), out);
-            self.mouse_pos = Some((0, 0));
-        }
         let (px, py) = self.mouse_pos.unwrap_or((0, 0));
-        self.move_pixels(tx - px, ty - py, out);
+        self.move_pixels(tx - px, ty - py, self.mouse_pos.is_none(), out)?;
         self.mouse_pos = Some((tx, ty));
         Ok(())
     }
@@ -474,10 +501,10 @@ impl Input {
         out: &mut Vec<ControlRequest>,
     ) -> Result<(), InputError> {
         self.require(DeviceKind::Mouse)?;
-        self.move_pixels(dx, dy, out);
+        self.move_pixels(dx, dy, false, out)?;
         if let Some((x, y)) = self.mouse_pos {
             let (w, h) = (self.screen.0 as i32, self.screen.1 as i32);
-            let (nx, ny) = (x + dx, y + dy);
+            let (nx, ny) = (x.saturating_add(dx), y.saturating_add(dy));
             self.mouse_pos =
                 Some(if w > 0 && h > 0 { (nx.clamp(0, w - 1), ny.clamp(0, h - 1)) } else { (nx, ny) });
         }
@@ -508,9 +535,9 @@ impl Input {
     /// Прокрутка в «щелчках» колеса (положительное значение = вверх). Дробные части накапливаются.
     pub fn scroll(&mut self, ticks: f32, out: &mut Vec<ControlRequest>) -> Result<(), InputError> {
         self.require(DeviceKind::Mouse)?;
-        self.wheel_remainder += ticks;
-        let whole = self.wheel_remainder.trunc();
-        self.wheel_remainder -= whole;
+        let ticks = self.wheel_remainder + ticks;
+        let whole = checked_wheel(ticks)?;
+        self.wheel_remainder = ticks - whole;
         let mut left = whole as i32;
         while left != 0 {
             let step = left.clamp(-127, 127);
@@ -524,9 +551,9 @@ impl Input {
     /// В HID это Consumer AC Pan — ядро Linux маппит его в REL_HWHEEL.
     pub fn scroll_h(&mut self, ticks: f32, out: &mut Vec<ControlRequest>) -> Result<(), InputError> {
         self.require(DeviceKind::Mouse)?;
-        self.wheel_remainder_h += ticks;
-        let whole = self.wheel_remainder_h.trunc();
-        self.wheel_remainder_h -= whole;
+        let ticks = self.wheel_remainder_h + ticks;
+        let whole = checked_wheel(ticks)?;
+        self.wheel_remainder_h = ticks - whole;
         let mut left = whole as i32;
         while left != 0 {
             let step = left.clamp(-127, 127);
@@ -572,6 +599,39 @@ mod tests {
         assert_eq!(out[0].index as usize, touch_descriptor(10).len());
         assert!(input.is_registered(DeviceKind::Touch));
         assert!(!input.is_registered(DeviceKind::Mouse));
+    }
+
+    #[test]
+    fn oversized_mouse_input_is_rejected_before_allocating_reports() {
+        let mut input = Input::new(HidConfig::default());
+        let mut out = Vec::new();
+        input.start(&mut out);
+        out.clear();
+        assert_eq!(input.cursor_move_rel(i32::MAX, 0, &mut out), Err(InputError::MotionTooLarge));
+        assert_eq!(input.scroll(200_000.0, &mut out), Err(InputError::MotionTooLarge));
+        assert_eq!(input.scroll_h(200_000.0, &mut out), Err(InputError::MotionTooLarge));
+        assert!(out.is_empty());
+        input.scroll(1.0, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn rotation_resets_cursor_and_touch_calibration_changes_body_coordinates() {
+        let (mut input, mut out) = connected();
+        input.set_screen(720, 1280);
+        input.cursor_move_abs(0.4, 0.5, &mut out).unwrap();
+        assert!(input.mouse_pos.is_some());
+        input.set_rotation(2, &mut out).unwrap();
+        assert!(input.mouse_pos.is_none());
+
+        let mut calibrated = Input::new(HidConfig { touch_rotation_offset: 2, ..Default::default() });
+        calibrated.start(&mut out);
+        let touch = TouchPoint::new(0, TouchPhase::Down, 0.2, 0.3);
+        let mut reference = Vec::new();
+        let mut configured = Vec::new();
+        input.touch(touch, &mut reference).unwrap();
+        calibrated.touch(touch, &mut configured).unwrap();
+        assert_eq!(reference, configured);
     }
 
     #[test]

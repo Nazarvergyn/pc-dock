@@ -86,7 +86,7 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     run_phone_checks(&mut farm, &opts, &mut report);
-    drop(farm); // возвращает телефоны в обычный режим
+    farm.shutdown(); // ждём освобождения телефона и ADB-проброса до process::exit
     finish(report, &args);
 }
 

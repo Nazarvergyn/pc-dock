@@ -9,8 +9,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
 import android.view.Surface
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 
 /**
  * Захват основного дисплея без диалога MediaProjection: зеркальный виртуальный дисплей через закрытый
@@ -22,6 +24,7 @@ class Capture(
     private val screen: ScreenInfo,
     private val onFrame: (jpeg: ByteArray, ptsUs: Long) -> Unit,
     private val onGeometry: () -> Unit,
+    private val onUnavailable: (String) -> Unit,
 ) {
     private val tag = "PcDockServer"
 
@@ -46,6 +49,17 @@ class Capture(
     private var lastFrameAt = 0L
     private var lastJpeg: ByteArray? = null
     private var lastPts = 0L
+    private var listenerRegistered = false
+    private var bitmap: Bitmap? = null
+    private val pixels = PackedPixels()
+    private val jpegBuffer = ByteArrayOutputStream()
+    private val listener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) refreshGeometry()
+        }
+    }
 
     /**
      * Размер потока для дисплея `d`. По умолчанию оригинальный (решение 34); масштаб только по явному
@@ -66,10 +80,18 @@ class Capture(
             running = true
             try {
                 create()
-                handler.postDelayed(watch, WATCH_MS)
+                listenerRegistered = runCatching {
+                    manager!!.registerDisplayListener(listener, handler)
+                }.isSuccess
+                if (!listenerRegistered) {
+                    Log.w(tag, "DisplayListener недоступен, проверяю геометрию по таймеру")
+                    handler.postDelayed(watch, WATCH_MS)
+                }
             } catch (e: Throwable) {
                 Log.e(tag, "Захват не запустился", e)
+                onUnavailable(e.toString())
                 running = false
+                release()
             }
         }
     }
@@ -78,6 +100,10 @@ class Capture(
         handler.post {
             running = false
             handler.removeCallbacks(watch)
+            if (listenerRegistered) {
+                manager?.unregisterDisplayListener(listener)
+                listenerRegistered = false
+            }
             release()
         }
     }
@@ -95,18 +121,24 @@ class Capture(
     private val watch = object : Runnable {
         override fun run() {
             if (!running) return
-            try {
-                val now = screen.current()
-                if (now != shown) {
-                    Log.i(tag, "Экран изменился: $shown -> $now, пересоздаю захват")
-                    release()
-                    create()
-                    onGeometry()
-                }
-            } catch (e: Throwable) {
-                Log.e(tag, "Сбой пересоздания захвата", e)
-            }
+            refreshGeometry()
             if (running) handler.postDelayed(this, WATCH_MS)
+        }
+    }
+
+    private fun refreshGeometry() {
+        if (!running) return
+        try {
+            val now = screen.current()
+            if (now != shown) {
+                Log.i(tag, "Экран изменился: $shown -> $now, пересоздаю захват")
+                release()
+                create()
+                onGeometry()
+            }
+        } catch (e: Throwable) {
+            Log.e(tag, "Сбой пересоздания захвата", e)
+            onUnavailable(e.toString())
         }
     }
 
@@ -116,14 +148,29 @@ class Capture(
         val dm = manager ?: Hidden.displayManager(Hidden.context()).also { manager = it }
         val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         r.setOnImageAvailableListener({ onImage(it, w, h) }, handler)
-        val create = DisplayManager::class.java.getDeclaredMethod(
-            "createVirtualDisplay", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType, Surface::class.java,
-        )
-        display = create.invoke(dm, "pcdock", w, h, 0, r.surface) as VirtualDisplay
         reader = r
+        display = mirrorDisplay(dm, d, w, h, r.surface)
         shown = d
         Log.i(tag, "Захват: ${d.width}x${d.height} rot=${d.rotation} -> поток ${w}x$h")
+    }
+
+    private fun mirrorDisplay(dm: DisplayManager, d: DisplayState, w: Int, h: Int, surface: Surface): VirtualDisplay {
+        val modern = runCatching {
+            val create = DisplayManager::class.java.getDeclaredMethod(
+                "createVirtualDisplay", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType, Surface::class.java,
+            )
+            create.invoke(dm, "pcdock", w, h, 0, surface) as VirtualDisplay
+        }
+        modern.getOrNull()?.let { return it }
+        Log.i(tag, "Зеркалирование по номеру дисплея недоступно, пробую публичный API", modern.exceptionOrNull())
+        try {
+            return dm.createVirtualDisplay("pcdock", w, h, d.dpi, surface, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR)
+                ?: error("DisplayManager вернул пустой виртуальный дисплей")
+        } catch (e: Throwable) {
+            modern.exceptionOrNull()?.let(e::addSuppressed)
+            throw IllegalStateException("захват через DisplayManager недоступен на Android API ${android.os.Build.VERSION.SDK_INT}", e)
+        }
     }
 
     private fun release() {
@@ -138,6 +185,10 @@ class Capture(
         } catch (_: Throwable) {
         }
         reader = null
+        bitmap?.recycle()
+        bitmap = null
+        pixels.clear()
+        lastJpeg = null
         shown = null
     }
 
@@ -153,17 +204,16 @@ class Capture(
             if (fps > 0 && now - lastFrameAt < 1000L / fps) return
             lastFrameAt = now
             val plane = image.planes[0]
-            val rowPixels = plane.rowStride / plane.pixelStride
-            val full = Bitmap.createBitmap(rowPixels, h, Bitmap.Config.ARGB_8888)
-            full.copyPixelsFromBuffer(plane.buffer)
-            val bmp = if (rowPixels != w) Bitmap.createBitmap(full, 0, 0, w, h).also { full.recycle() } else full
-            val out = ByteArrayOutputStream(w * h / 4)
-            bmp.compress(Bitmap.CompressFormat.JPEG, if (jpegQuality > 0) jpegQuality else DEFAULT_QUALITY, out)
-            bmp.recycle()
-            val jpeg = out.toByteArray()
+            val frame = bitmap ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bitmap = it }
+            frame.copyPixelsFromBuffer(pixels.pack(plane.buffer, w * plane.pixelStride, h, plane.rowStride))
+            jpegBuffer.reset()
+            frame.compress(Bitmap.CompressFormat.JPEG, if (jpegQuality > 0) jpegQuality else DEFAULT_QUALITY, jpegBuffer)
+            val jpeg = jpegBuffer.toByteArray()
             lastJpeg = jpeg
             lastPts = now * 1000
             onFrame(jpeg, lastPts)
+        } catch (e: Exception) {
+            Log.e(tag, "Не удалось обработать кадр", e)
         } finally {
             image.close()
         }
@@ -172,5 +222,33 @@ class Capture(
     companion object {
         const val DEFAULT_QUALITY = 70
         private const val WATCH_MS = 500L
+    }
+}
+
+internal class PackedPixels {
+    private var storage: ByteBuffer? = null
+
+    fun pack(source: ByteBuffer, rowBytes: Int, height: Int, stride: Int): ByteBuffer {
+        if (rowBytes == stride) return source
+        val size = rowBytes * height
+        val packed = storage?.takeIf { it.capacity() == size }
+            ?: ByteBuffer.allocateDirect(size).also { storage = it }
+        val input = source.duplicate()
+        val start = input.position()
+        val end = input.limit()
+        packed.clear()
+        for (row in 0 until height) {
+            val offset = start + row * stride
+            input.limit(end)
+            input.position(offset)
+            input.limit(offset + rowBytes)
+            packed.put(input)
+        }
+        packed.flip()
+        return packed
+    }
+
+    fun clear() {
+        storage = null
     }
 }

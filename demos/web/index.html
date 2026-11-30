@@ -31,7 +31,7 @@
 <body>
 <section>
   <h3>pcdockd</h3>
-  <div class="row"><input id="farmUrl" value="ws://127.0.0.1:9002" size="22"><input id="farmToken" placeholder="токен" size="8"><button onclick="connectFarm()">Подключить</button></div>
+  <div class="row"><input id="farmUrl" value="ws://127.0.0.1:9002" size="22"><input id="farmToken" type="password" placeholder="токен" size="8"><button onclick="connectFarm()">Подключить</button></div>
   <div id="farmStatus" class="dim">не подключено</div>
   <div id="phones"></div>
 </section>
@@ -50,7 +50,7 @@
 </section>
 <section style="border-right:0">
   <h3>pcdock-autod: сценарии</h3>
-  <div class="row"><input id="autoUrl" value="ws://127.0.0.1:9102" size="22"><input id="autoToken" placeholder="токен" size="8"><button onclick="connectAuto()">Подключить</button></div>
+  <div class="row"><input id="autoUrl" value="ws://127.0.0.1:9102" size="22"><input id="autoToken" type="password" placeholder="токен" size="8"><button onclick="connectAuto()">Подключить</button></div>
   <div id="autoStatus" class="dim">не подключено</div>
   <div class="row"><select id="scripts" onchange="loadScript()" style="flex:1"></select><button onclick="newScript()">Новый</button></div>
   <textarea id="source" spellcheck="false">test("пример", function()
@@ -74,23 +74,48 @@ const $ = (id) => document.getElementById(id);
 class Daemon {
   constructor(url, token, onEvent, onBinary, onState) {
     this.nextId = 1; this.pending = new Map(); this.onEvent = onEvent; this.onBinary = onBinary;
+    this.ready = false;
     this.ws = new WebSocket(url); this.ws.binaryType = "arraybuffer";
-    this.ws.onopen = () => { onState("подключено"); if (token) this.request({op: "Auth", token}).catch((e) => onState("пароль: " + e)); };
-    this.ws.onclose = () => onState("отключено");
+    this.ws.onopen = () => onState("проверка соединения");
+    this.ws.onclose = () => {
+      for (const pending of this.pending.values()) {
+        clearTimeout(pending.timer);
+        pending.reject("соединение закрыто");
+      }
+      this.pending.clear();
+      onState("отключено");
+    };
     this.ws.onerror = () => onState("ошибка соединения");
-    this.ws.onmessage = (m) => {
-      if (typeof m.data !== "string") { const b = new Uint8Array(m.data); this.onBinary(b[0], b.subarray(1)); return; }
+    this.ws.onmessage = async (m) => {
+      if (typeof m.data !== "string") {
+        if (this.ready) { const b = new Uint8Array(m.data); this.onBinary(b[0], b.subarray(1)); }
+        return;
+      }
       const v = JSON.parse(m.data);
-      if (v.id !== undefined && this.pending.has(v.id)) {
-        const p = this.pending.get(v.id); this.pending.delete(v.id);
+      if (v.ev === "Hello" && !this.ready) {
+        if (v.protocol !== 1) { onState(`неподдерживаемая версия протокола: ${v.protocol}`); return; }
+        if (!token) { onState("укажите токен и подключитесь заново"); return; }
+        try {
+          const response = await this.request({op: "Auth", token});
+          if (response.ev !== "Authed") throw new Error("ожидался ответ Authed");
+          this.ready = true;
+          onState("подключено");
+        } catch (e) { onState("авторизация: " + e); }
+      } else if (v.id !== undefined && this.pending.has(v.id)) {
+        const p = this.pending.get(v.id); this.pending.delete(v.id); clearTimeout(p.timer);
         v.ev === "Error" ? p.reject(v.detail) : p.resolve(v);
-      } else this.onEvent(v);
+      } else if (this.ready) this.onEvent(v);
     };
   }
   send(msg) { this.ws.send(JSON.stringify(msg)); }                       // без ответа
   request(msg) {                                                         // с ответом: добавляем id
     const id = this.nextId++; msg.id = id;
-    return new Promise((resolve, reject) => { this.pending.set(id, {resolve, reject}); this.send(msg); });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject("ответ не пришёл вовремя"); }, 10000);
+      this.pending.set(id, {resolve, reject, timer});
+      try { this.send(msg); }
+      catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e); }
+    });
   }
   sendBinary(kind, bytes) { const b = new Uint8Array(1 + bytes.length); b[0] = kind; b.set(bytes, 1); this.ws.send(b); }
 }
@@ -99,7 +124,15 @@ class Daemon {
 let farm = null, phones = new Map(), current = null;
 
 function connectFarm() {
-  farm = new Daemon($("farmUrl").value, $("farmToken").value, onFarmEvent, onFarmBinary, (s) => { $("farmStatus").textContent = s; if (s === "подключено") refreshPhones(); });
+  const token = $("farmToken").value;
+  if (!token) { $("farmStatus").textContent = "укажите токен"; return; }
+  farm?.ws.close();
+  const connection = new Daemon($("farmUrl").value, token, onFarmEvent, onFarmBinary, (s) => {
+    if (farm !== connection) return;
+    $("farmStatus").textContent = s;
+    if (s === "подключено") refreshPhones().catch((e) => { $("farmStatus").textContent = e; });
+  });
+  farm = connection;
 }
 async function refreshPhones() {
   const r = await farm.request({op: "List"});
@@ -116,11 +149,25 @@ function onFarmEvent(v) {
   drawPhones();
 }
 function drawPhones() {
-  $("phones").innerHTML = [...phones.values()].map((p) =>
-    `<div class="phone ${p.phone === current ? "sel" : ""}" onclick="selectPhone(${p.phone})">
-       <b>Телефон ${p.phone}</b> <span class="badge ${p.state}">${p.state}</span><br>
-       <span class="dim">${p.transport || ""} ${p.serial || ""}</span>
-       ${p.hint ? `<div class="hint">${p.hint}</div>` : ""}</div>`).join("") || '<div class="dim">телефонов нет</div>';
+  const entries = [...phones.values()].map((p) => {
+    const row = element("div", p.phone === current ? "phone sel" : "phone");
+    row.addEventListener("click", () => selectPhone(p.phone));
+    const badge = element("span", "badge", p.state);
+    if (["ready", "connecting", "appeared", "lost", "needs_app", "needs_access", "needs_auth", "needs_permission"].includes(p.state)) {
+      badge.classList.add(p.state);
+    }
+    row.append(element("b", "", `Телефон ${p.phone}`), " ", badge, document.createElement("br"),
+      element("span", "dim", `${p.transport || ""} ${p.serial || ""}`));
+    if (p.hint) row.append(element("div", "hint", p.hint));
+    return row;
+  });
+  $("phones").replaceChildren(...(entries.length ? entries : [element("div", "dim", "телефонов нет")]));
+}
+function element(tag, className, text = "") {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
 }
 async function selectPhone(id) {
   if (current !== null) farm.send({op: "Unwatch", phone: current});
@@ -184,13 +231,30 @@ function handleFileEvent(v) {
 
 // ---------- Автоматизация ----------
 let auto = null, scriptId = null, runId = null;
+const selftest = location.search.includes("selftest");
 
 function connectAuto() {
-  auto = new Daemon($("autoUrl").value, $("autoToken").value, onAutoEvent, () => {}, (s) => { $("autoStatus").textContent = s; if (s === "подключено") refreshScripts(); });
+  const token = $("autoToken").value;
+  if (!token) { $("autoStatus").textContent = "укажите токен"; return; }
+  auto?.ws.close();
+  const connection = new Daemon($("autoUrl").value, token, onAutoEvent, () => {}, async (s) => {
+    if (auto !== connection) return;
+    $("autoStatus").textContent = s;
+    if (s !== "подключено") return;
+    try {
+      await refreshScripts();
+      if (selftest) {
+        $("source").value = 'test("самопроверка", function() step("шаг"); log.info("привет"); assert.eq(1 + 1, 2, "арифметика") end)';
+        $("name").value = "Самопроверка"; scriptId = null;
+        await runScript();
+      }
+    } catch (e) { logLine("bad", String(e)); }
+  });
+  auto = connection;
 }
 async function refreshScripts() {
   const r = await auto.request({op: "ScriptList"});
-  $("scripts").innerHTML = '<option value="">— сценарии —</option>' + r.scripts.map((s) => `<option value="${s.script}">${s.name}</option>`).join("");
+  $("scripts").replaceChildren(new Option("— сценарии —", ""), ...r.scripts.map((s) => new Option(s.name, s.script)));
   if (scriptId) $("scripts").value = scriptId;
 }
 async function loadScript() {
@@ -204,7 +268,7 @@ async function saveScript() {
   scriptId = r.script; await refreshScripts(); return r.script;
 }
 async function runScript() {
-  const id = await saveScript(); $("log").innerHTML = "";
+  const id = await saveScript(); $("log").replaceChildren();
   const r = await auto.request({op: "Run", script: id, ...(current !== null ? {phones: [current]} : {})}).catch((e) => { logLine("bad", "запуск: " + e); });
   if (r) runId = r.run;                               // сервер сам подписывает запустившего на события прогона
 }
@@ -218,17 +282,11 @@ function onAutoEvent(v) {
   else if (t === "test_start") logLine("dim", "— тест: " + v.test);
   else if (t === "test_end") logLine(v.status === "passed" ? "ok" : "bad", `= ${v.test}: ${v.status}${v.error ? " (" + v.error + ")" : ""}`);
   else if (t === "artifact") logLine("dim", "вложение: " + v.name);
-  else if (t === "run_end") logLine(v.status === "passed" ? "ok" : "bad", `ПРОГОН: ${v.status}, прошло ${v.passed}, провалов ${v.failed}, ошибок ${v.errors}`);
+  else if (t === "run_end") logLine(["passed", "ok"].includes(v.status) ? "ok" : "bad", `ПРОГОН: ${v.status}, прошло ${v.passed}, провалов ${v.failed}, ошибок ${v.errors}`);
 }
 function logLine(cls, text) { const d = document.createElement("div"); d.className = cls; d.textContent = text; $("log").appendChild(d); $("log").scrollTop = 1e9; }
 
 connectFarm(); connectAuto();
-
-// Самопроверка для автоматического прогона страницы (`index.html?selftest`): сценарий без телефонов, результат в журнале.
-if (location.search.includes("selftest")) setTimeout(() => {
-  $("source").value = 'test("самопроверка", function() step("шаг"); log.info("привет"); assert.eq(1 + 1, 2, "арифметика") end)';
-  $("name").value = "Самопроверка"; scriptId = null; runScript();
-}, 1500);
 </script>
 </body>
 </html>

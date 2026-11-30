@@ -41,5 +41,23 @@
             android:foregroundServiceType="mediaProjection"
             android:exported="false" />
 
+        <service
+            android:name=".ScreenTreeService"
+            android:exported="true"
+            android:label="PC Dock — дерево экрана"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screen_tree_service" />
+        </service>
+
+        <provider
+            android:name=".ScreenTreeProvider"
+            android:authorities="com.device.media.screen-tree"
+            android:exported="true" />
+
     </application>
 </manifest>

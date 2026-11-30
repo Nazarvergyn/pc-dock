@@ -3,20 +3,29 @@
 
 -- Повторить `fn` до `n` раз с паузой `delay` секунд. Успех: первое возвращённое значение, не равное nil/false.
 function retry(n, delay, fn)
-  local last
+  local last_error
   for i = 1, n do
     local ok, res = pcall(fn, i)
     if ok and res then return res end
-    last = ok and res or tostring(res)
+    if not ok then last_error = tostring(res) end
     if i < n then sleep(delay or 1) end
   end
-  return nil, last
+  if last_error then error(last_error, 2) end
+  return nil
 end
 
 -- Ссылка (https://...) из текста.
 function first_url(text)
   local url = tostring(text or ""):match("https?://[^%s\"<]+")
-  if url then url = url:gsub("[%.,%)]+$", "") end
+  if url then
+    url = url:gsub("[%.,]+$", "")
+    local _, open = url:gsub("%(", "")
+    local _, closed = url:gsub("%)", "")
+    while closed > open and url:sub(-1) == ")" do
+      url = url:sub(1, -2)
+      closed = closed - 1
+    end
+  end
   return url
 end
 

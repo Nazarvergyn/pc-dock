@@ -146,6 +146,7 @@ impl Packet {
 #[derive(Debug, Default)]
 pub struct PacketReader {
     buf: Vec<u8>,
+    start: usize,
     resync: bool,
     dropped: u64,
 }
@@ -156,6 +157,11 @@ impl PacketReader {
     }
 
     pub fn push(&mut self, data: &[u8]) {
+        if self.start >= 4096 && self.start >= self.buf.len() / 2 {
+            self.buf.copy_within(self.start.., 0);
+            self.buf.truncate(self.buf.len() - self.start);
+            self.start = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
@@ -165,69 +171,79 @@ impl PacketReader {
     }
 
     pub fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.start
     }
 
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.start = 0;
         self.resync = false;
     }
 
     pub fn next_packet(&mut self) -> Option<Packet> {
         loop {
-            if self.buf.len() < HEADER_LEN {
+            let data = &self.buf[self.start..];
+            if data.len() < HEADER_LEN {
                 return None;
             }
-            if self.buf[0..2] != MAGIC {
+            if data[0..2] != MAGIC {
                 self.skip_to_candidate();
                 continue;
             }
-            let len = u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
+            let len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
             if len > MAX_PAYLOAD {
                 self.resync = true;
                 self.drop_bytes(1);
                 continue;
             }
             let total = HEADER_LEN + len;
-            if self.buf.len() < total {
+            if data.len() < total {
                 return None;
             }
             if self.resync {
                 // Кандидат после потери синхронизации: подтверждаем следующим заголовком,
                 // если он уже пришёл.
-                if self.buf.len() >= total + 2 && self.buf[total..total + 2] != MAGIC {
+                if data.len() >= total + 2 && data[total..total + 2] != MAGIC {
                     self.drop_bytes(1);
                     continue;
                 }
                 self.resync = false;
             }
             let packet = Packet {
-                ptype: PacketType::from_u8(self.buf[2]),
-                flags: self.buf[3],
-                payload: self.buf[HEADER_LEN..total].to_vec(),
+                ptype: PacketType::from_u8(data[2]),
+                flags: data[3],
+                payload: data[HEADER_LEN..total].to_vec(),
             };
-            self.buf.drain(..total);
+            self.consume(total);
             return Some(packet);
         }
     }
 
     fn skip_to_candidate(&mut self) {
         self.resync = true;
-        let pos = self.buf[1..].windows(2).position(|w| w == MAGIC).map(|p| p + 1);
+        let pos = self.buf[self.start + 1..].windows(2).position(|w| w == MAGIC).map(|p| p + 1);
         match pos {
             Some(p) => self.drop_bytes(p),
             None => {
                 // Последний байт может оказаться началом "PD", оставляем его.
                 let keep = usize::from(self.buf.last() == Some(&MAGIC[0]));
-                let n = self.buf.len() - keep;
+                let n = self.buffered() - keep;
                 self.drop_bytes(n);
             }
         }
     }
 
     fn drop_bytes(&mut self, n: usize) {
-        self.buf.drain(..n);
+        self.consume(n);
         self.dropped += n as u64;
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.start += n;
+        if self.start == self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        }
     }
 }
 

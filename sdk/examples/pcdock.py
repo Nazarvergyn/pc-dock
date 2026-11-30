@@ -15,6 +15,8 @@ import socket
 import struct
 import sys
 
+MAX_PACKET = 32 * 1024 * 1024
+
 
 class Conn:
     def __init__(self, addr=None, token=None, timeout=30):
@@ -30,17 +32,19 @@ class Conn:
         """Один пакет: (тип, тело). Тип 0 это JSON, 1 видео, 2 звук, 3 файл."""
         head = self._exact(4)
         n = struct.unpack("<I", head)[0]
+        if not 0 < n <= MAX_PACKET:
+            raise ValueError(f"недопустимая длина пакета: {n}")
         data = self._exact(n)
         return data[0], data[1:]
 
     def _exact(self, n):
-        buf = b""
+        buf = bytearray()
         while len(buf) < n:
             chunk = self.sock.recv(n - len(buf))
             if not chunk:
                 raise ConnectionError("демон закрыл соединение")
-            buf += chunk
-        return buf
+            buf.extend(chunk)
+        return bytes(buf)
 
     def _read_json(self):
         while True:
@@ -52,6 +56,8 @@ class Conn:
         """Отправляет команду и ждёт ответ на неё (события других команд пропускает)."""
         self.next_id += 1
         body = b"\x00" + json.dumps(dict(msg, id=self.next_id)).encode()
+        if len(body) > MAX_PACKET:
+            raise ValueError("пакет превышает 32 МиБ")
         self.sock.sendall(struct.pack("<I", len(body)) + body)
         while True:
             reply = self._read_json()

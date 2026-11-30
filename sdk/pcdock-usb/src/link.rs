@@ -96,9 +96,10 @@ fn classify_usb(e: &crate::Error) -> LinkError {
         crate::Error::Usb(rusb::Error::Access | rusb::Error::NotSupported) => {
             LinkError::Blocked(pcdock_core::link::PhoneState::NeedsAccess, e.to_string())
         }
-        crate::Error::Usb(_) | crate::Error::NoDevice | crate::Error::HandshakeTimeout => {
-            LinkError::Gone(e.to_string())
-        }
+        crate::Error::Usb(_)
+        | crate::Error::NoDevice
+        | crate::Error::HandshakeTimeout
+        | crate::Error::IncompleteBulkWrite(_) => LinkError::Gone(e.to_string()),
         _ => LinkError::Fatal(e.to_string()),
     }
 }
@@ -108,11 +109,36 @@ fn classify_usb(e: &crate::Error) -> LinkError {
 pub struct UsbDiscovery {
     ctx: rusb::Context,
     vendor_ids: Vec<u16>,
-    /// Порт → (серийник, сколько раз пробовали читать). Неудачное чтение повторяется не больше трёх раз;
-    /// отсутствие прав не считается попыткой: после правки прав телефон подхватится сам.
-    serials: std::collections::HashMap<crate::UsbPort, (Option<String>, u8)>,
+    serials: std::collections::HashMap<(crate::UsbPort, u16, u16, u8), SerialProbe>,
     /// События подключения и отключения от libusb (если платформа их даёт).
     hotplug: Option<Hotplug>,
+}
+
+#[derive(Default)]
+struct SerialProbe {
+    serial: Option<String>,
+    issue: Option<pcdock_core::link::Issue>,
+    attempts: u8,
+    next: Option<std::time::Instant>,
+}
+
+impl SerialProbe {
+    fn update(
+        &mut self,
+        now: std::time::Instant,
+        probe: impl FnOnce() -> (Option<String>, Option<pcdock_core::link::Issue>),
+    ) {
+        if self.serial.is_some()
+            || (self.issue.is_none() && self.attempts >= 3)
+            || self.next.is_some_and(|next| now < next)
+        {
+            return;
+        }
+        (self.serial, self.issue) = probe();
+        self.attempts = if self.issue.is_some() { self.attempts } else { self.attempts + 1 };
+        let delay = if self.issue.is_some() { 30 } else { 2 << self.attempts };
+        self.next = Some(now + std::time::Duration::from_secs(delay));
+    }
 }
 
 /// Подписка на события libusb. Поток обработки живёт, пока жива подписка.
@@ -201,30 +227,51 @@ impl pcdock_core::link::Discovery for UsbDiscovery {
     fn scan(&mut self) -> Vec<pcdock_core::link::Sighting> {
         use pcdock_core::link::{Sighting, Transport};
         let Ok(found) = crate::scan(&self.ctx, &self.vendor_ids) else { return Vec::new() };
-        // Порт, который исчез, забываем: в него может воткнуться другой телефон.
-        self.serials.retain(|port, _| found.iter().any(|(_, info)| &info.port == port));
+        let key = |device: &rusb::Device<rusb::Context>, info: &crate::PhoneInfo| {
+            (info.port.clone(), info.vid, info.pid, device.address())
+        };
+        let live: std::collections::HashSet<_> =
+            found.iter().map(|(device, info)| key(device, info)).collect();
+        self.serials.retain(|id, _| live.contains(id));
         let mut out = Vec::new();
         for (device, info) in &found {
-            let entry = self.serials.entry(info.port.clone()).or_insert((None, 0));
-            let mut issue = None;
-            if entry.0.is_none() && entry.1 < 3 {
-                let (serial, problem) = crate::probe_serial(device, std::time::Duration::from_millis(500));
-                issue = problem;
-                if issue.is_none() {
-                    entry.1 += 1;
-                }
-                entry.0 = serial;
-            } else if entry.0.is_none() {
-                // Серийник не читается, но права проверим: вдруг их только что выдали (или отозвали).
-                issue = crate::probe_serial(device, std::time::Duration::from_millis(500)).1;
-            }
+            let entry = self.serials.entry(key(device, info)).or_default();
+            entry.update(std::time::Instant::now(), || {
+                crate::probe_serial(device, std::time::Duration::from_millis(200))
+            });
             out.push(Sighting {
                 transport: Transport::Usb,
                 address: info.port.to_string(),
-                serial: entry.0.clone(),
-                issue,
+                serial: entry.serial.clone(),
+                issue: entry.issue,
             });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn usb_serial_probe_stops_after_three_failures_and_retries_permission_errors_later() {
+        let start = Instant::now();
+        let mut attempts = 0;
+        let mut missing = SerialProbe::default();
+        for second in 0..60 {
+            missing.update(start + Duration::from_secs(second), || {
+                attempts += 1;
+                (None, None)
+            });
+        }
+        assert_eq!(attempts, 3);
+        let mut denied = SerialProbe::default();
+        let issue = pcdock_core::link::Issue::NoAccess;
+        denied.update(start, || (None, Some(issue)));
+        denied.update(start + Duration::from_secs(1), || panic!("повтор слишком рано"));
+        denied.update(start + Duration::from_secs(30), || (Some("SERIAL".into()), None));
+        assert_eq!(denied.serial.as_deref(), Some("SERIAL"));
     }
 }

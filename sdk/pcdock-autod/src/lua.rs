@@ -5,7 +5,7 @@
 //! (проверка идёт каждые 1000 инструкций и в каждом ожидании).
 //!
 //! Что видит сценарий:
-//! - `test(name, fn)`, `before_each(fn)`, `after_each(fn)`: тесты; без `test` сам сценарий считается одним тестом;
+//! - `test(name, fn)`, `before_each(fn)`, `after_each(fn)`: тесты; обычный сценарий выполняется на верхнем уровне;
 //! - `assert(v, msg)`, `assert.eq/ne/truthy/falsy/near/contains/matches(...)`: проверка; провал прерывает тест;
 //! - `expect.*`: те же проверки, но провал только отмечается, тест продолжается; `fail(msg)`: сразу провал;
 //! - `step(text)`, `log.debug/info/warn/error(...)`, `sleep(sec)`, `now()`, `wait_until(fn, timeout, interval)`;
@@ -34,6 +34,7 @@ use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table, UserData,
     UserDataFields, UserDataMethods, Value, VmState,
 };
+use pcdock_core::vision::{Fingerprint, Region};
 use serde_json::{json, Value as Json};
 
 use crate::backend::{Backend, Frame, PhoneInfo};
@@ -42,6 +43,7 @@ use crate::jpeg::jpeg_size;
 
 /// Действие в конце прогона (до `run_end`).
 pub type Finalizer = Arc<dyn Fn(&Arc<dyn Sink>) + Send + Sync>;
+pub const DEFAULT_LUA_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Параметры прогона.
 pub struct RunConfig {
@@ -53,6 +55,8 @@ pub struct RunConfig {
     pub only: Option<Vec<String>>,
     /// Срок на весь прогон.
     pub timeout: Option<Duration>,
+    /// Лимит памяти аллокатора Lua для одного прогона, в байтах.
+    pub lua_memory_limit: usize,
     /// Куда складывать вложения (кадры); `None` — не сохранять.
     pub artifacts: Option<PathBuf>,
     /// Адрес проверки IP для `public_ip()` и `wait_online`.
@@ -76,24 +80,34 @@ pub struct TestResult {
 /// Итог прогона.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
-    /// `passed`, `failed`, `error`, `stopped`.
+    /// `ok`, `passed`, `failed`, `error`, `stopped`.
     pub status: String,
     pub tests: Vec<TestResult>,
+    pub top_level: Option<TestResult>,
+    pub error: Option<String>,
     pub duration_ms: u64,
 }
 
 impl Report {
     pub fn to_json(&self) -> Json {
+        let all: Vec<_> = self.top_level.iter().chain(self.tests.iter()).collect();
+        let fields = |t: &TestResult| {
+            json!({
+                "name": t.name, "status": t.status, "duration_ms": t.duration_ms,
+                "asserts_passed": t.asserts_passed, "asserts_failed": t.asserts_failed, "error": t.error,
+            })
+        };
         json!({
             "status": self.status,
             "duration_ms": self.duration_ms,
             "passed": self.tests.iter().filter(|t| t.status == "passed").count(),
-            "failed": self.tests.iter().filter(|t| t.status == "failed").count(),
-            "errors": self.tests.iter().filter(|t| t.status == "error").count(),
-            "tests": self.tests.iter().map(|t| json!({
-                "name": t.name, "status": t.status, "duration_ms": t.duration_ms,
-                "asserts_passed": t.asserts_passed, "asserts_failed": t.asserts_failed, "error": t.error,
-            })).collect::<Vec<_>>(),
+            "failed": all.iter().filter(|t| t.status == "failed").count(),
+            "errors": all.iter().filter(|t| t.status == "error").count() + usize::from(self.error.is_some() && self.status == "error"),
+            "asserts_passed": all.iter().map(|t| u64::from(t.asserts_passed)).sum::<u64>(),
+            "asserts_failed": all.iter().map(|t| u64::from(t.asserts_failed)).sum::<u64>(),
+            "tests": self.tests.iter().map(fields).collect::<Vec<_>>(),
+            "top_level": self.top_level.as_ref().map(fields),
+            "error": self.error,
         })
     }
 }
@@ -112,6 +126,7 @@ struct State {
     /// Провал `assert`/`fail` в текущем тесте: тест считается проваленным, а не сломанным.
     fatal: AtomicBool,
     failure_shots: Mutex<u32>,
+    artifact_budget: Mutex<(usize, usize)>,
     acquired: Mutex<Vec<u32>>,
     /// Адрес проверки IP (`check_url` прогона): его берёт `public_ip()` и `wait_online`.
     check_url: Option<String>,
@@ -188,7 +203,9 @@ impl State {
 
     /// При провале сохраняет последние кадры телефонов прогона (не больше трёх раз на прогон).
     fn shoot_failure(&self) {
-        let Some(dir) = &self.artifacts else { return };
+        if self.artifacts.is_none() {
+            return;
+        }
         {
             let mut n = self.failure_shots.lock().unwrap();
             if *n >= 3 {
@@ -200,7 +217,7 @@ impl State {
         for id in &self.phones {
             if let Some(f) = self.backend.latest_frame(*id) {
                 let name = format!("fail_{}_{}_{}.jpg", sanitize(&test), id, f.seq);
-                if std::fs::write(dir.join(&name), f.jpeg.as_slice()).is_ok() {
+                if self.save_frame(&name, &f.jpeg).is_ok() {
                     self.emit(
                         "artifact",
                         json!({"name": name, "kind": "frame", "phone": id, "seq": f.seq, "reason": "assert"}),
@@ -208,6 +225,19 @@ impl State {
                 }
             }
         }
+    }
+
+    fn save_frame(&self, name: &str, data: &[u8]) -> mlua::Result<()> {
+        const MAX_FRAME_WRITES: usize = 256;
+        const MAX_FRAMES_BYTES: usize = 128 * 1024 * 1024;
+        let dir = self.artifacts.as_ref().ok_or_else(|| mlua::Error::runtime("вложения выключены"))?;
+        let mut usage = self.artifact_budget.lock().unwrap();
+        if usage.0 >= MAX_FRAME_WRITES || data.len() > MAX_FRAMES_BYTES - usage.1 {
+            return Err(mlua::Error::runtime("исчерпан лимит снимков прогона"));
+        }
+        usage.0 += 1;
+        usage.1 += data.len();
+        std::fs::write(dir.join(name), data).map_err(|e| mlua::Error::runtime(format!("запись кадра: {e}")))
     }
 
     fn acquire(&self, id: u32) -> mlua::Result<()> {
@@ -220,6 +250,15 @@ impl State {
     }
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        let acquired = self.acquired.get_mut().unwrap_or_else(|e| e.into_inner());
+        for id in acquired.drain(..) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.backend.release(id)));
+        }
+    }
+}
+
 fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
 }
@@ -228,23 +267,40 @@ fn sanitize(s: &str) -> String {
 // Значения
 
 fn show(v: &Value) -> String {
+    show_value(v, 0)
+}
+
+fn show_value(v: &Value, depth: u8) -> String {
     match v {
         Value::Nil => "nil".into(),
         Value::Boolean(b) => b.to_string(),
         Value::Integer(i) => i.to_string(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => format!("{:?}", s.to_string_lossy()),
-        Value::Table(t) => {
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+            if bytes.len() > 512 {
+                format!("{text:?}…")
+            } else {
+                format!("{text:?}")
+            }
+        }
+        Value::Table(t) if depth < 3 => {
             let mut parts = Vec::new();
             for (n, pair) in t.clone().pairs::<Value, Value>().flatten().enumerate() {
                 if n >= 8 {
                     parts.push("…".to_string());
                     break;
                 }
-                parts.push(format!("{} = {}", show(&pair.0), show(&pair.1)));
+                parts.push(format!(
+                    "{} = {}",
+                    show_value(&pair.0, depth + 1),
+                    show_value(&pair.1, depth + 1)
+                ));
             }
             format!("{{{}}}", parts.join(", "))
         }
+        Value::Table(_) => "{…}".into(),
         Value::UserData(_) => "<userdata>".into(),
         Value::Function(_) => "<function>".into(),
         _ => "<?>".into(),
@@ -503,13 +559,9 @@ impl UserData for FrameHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // Сохраняет кадр во вложения прогона; возвращает имя файла.
         methods.add_method("save", |_, t, name: Option<String>| {
-            let Some(dir) = &t.st.artifacts else {
-                return Err(mlua::Error::runtime("вложения выключены"));
-            };
             let base = sanitize(&name.unwrap_or_else(|| format!("frame_{}_{}", t.phone, t.f.seq)));
             let file = format!("{base}.jpg");
-            std::fs::write(dir.join(&file), t.f.jpeg.as_slice())
-                .map_err(|e| mlua::Error::runtime(format!("запись кадра: {e}")))?;
+            t.st.save_frame(&file, &t.f.jpeg)?;
             t.st.emit(
                 "artifact",
                 json!({"name": file, "kind": "frame", "phone": t.phone, "seq": t.f.seq, "reason": "script"}),
@@ -894,19 +946,36 @@ impl UserData for PhoneHandle {
             }
         });
         // Ждёт, пока картинка не изменится относительно текущей; возвращает новый кадр или nil по сроку.
-        methods.add_method("wait_change", |_, t, timeout: Option<f64>| {
+        methods.add_method("wait_change", |_, t, (timeout, region): (Option<f64>, Option<Table>)| {
+            let region = match region {
+                Some(region) => Region::new(
+                    region.get("x")?,
+                    region.get("y")?,
+                    region.get("width")?,
+                    region.get("height")?,
+                )
+                .ok_or_else(|| {
+                    mlua::Error::runtime("region: x, y, width, height должны задавать область в долях экрана")
+                })?,
+                None => Region::default(),
+            };
             t.st.acquire(t.id)?;
-            let end = Instant::now() + Duration::from_secs_f64(timeout.unwrap_or(5.0));
-            let Some(first) = t.st.backend.wait_frame(t.id, None, Duration::from_secs(5)) else {
+            let timeout =
+                Duration::try_from_secs_f64(timeout.unwrap_or(5.0)).map_err(mlua::Error::external)?;
+            let end = Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| mlua::Error::runtime("слишком большой таймаут"))?;
+            let Some(first) = t.st.backend.wait_frame(t.id, None, timeout.min(Duration::from_secs(5))) else {
                 return Ok(None);
             };
-            let (mut seq, hash) = (first.seq, first.hash);
+            let mut seq = first.seq;
+            let fingerprint = Fingerprint::from_jpeg(&first.jpeg, region);
             loop {
                 t.st.check_alive()?;
                 let slice = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
                 if let Some(f) = t.st.backend.wait_frame(t.id, Some(seq), slice) {
                     seq = f.seq;
-                    if f.hash != hash {
+                    if Fingerprint::from_jpeg(&f.jpeg, region).changed(&fingerprint) {
                         return Ok(Some(FrameHandle { f, phone: t.id, st: t.st.clone() }));
                     }
                 }
@@ -927,13 +996,27 @@ struct Hooks {
     after: Vec<RegistryKey>,
 }
 
+const MAX_TESTS: usize = 512;
+const MAX_TEST_NAME_BYTES: usize = 256;
+const MAX_HOOKS: usize = 64;
+
 fn args_to_string(lua: &Lua, args: MultiValue) -> mlua::Result<String> {
     let tostring: Function = lua.globals().get("tostring")?;
-    let mut parts = Vec::new();
-    for a in args {
-        parts.push(tostring.call::<String>(a)?);
+    let mut text = String::new();
+    for (i, a) in args.into_iter().enumerate() {
+        let part = tostring.call::<mlua::String>(a)?;
+        let bytes = part.as_bytes();
+        if i != 0 {
+            text.push(' ');
+        }
+        let remaining = (8_usize * 1024).saturating_sub(text.len());
+        text.push_str(&String::from_utf8_lossy(&bytes[..bytes.len().min(remaining)]));
+        if bytes.len() > remaining {
+            text.push('…');
+            break;
+        }
     }
-    Ok(parts.join(" "))
+    Ok(text)
 }
 
 fn json_to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
@@ -1097,6 +1180,7 @@ pub fn run_script(
         failed: Mutex::new(0),
         fatal: AtomicBool::new(false),
         failure_shots: Mutex::new(0),
+        artifact_budget: Mutex::new((0, 0)),
         acquired: Mutex::new(Vec::new()),
         human: AtomicBool::new(false),
         check_url: cfg.check_url.clone(),
@@ -1104,24 +1188,32 @@ pub fn run_script(
     sink.emit("run_start", json!({"script": script_name, "phones": cfg.phones, "args": cfg.args}));
 
     let mut results: Vec<TestResult> = Vec::new();
-    let outcome = execute(source, script_name, cfg, &st, &mut results);
+    let mut top_level = None;
+    let outcome = st
+        .check_alive()
+        .map_err(|e| e.to_string())
+        .and_then(|()| execute(source, script_name, cfg, &st, &mut top_level, &mut results));
     // Телефоны отпускаются: подписка на кадры снимается, видео на телефоне выключается, если смотреть больше некому.
     for id in st.acquired.lock().unwrap().drain(..) {
         st.backend.release(id);
     }
-    let was_stopped = st.stop.load(Ordering::SeqCst);
-    let status = match outcome {
-        Err(e) if was_stopped || e.contains("остановлен") => "stopped",
-        Err(e) if e.contains("вышло время") => "error",
-        Err(_) => "error",
-        Ok(()) if results.iter().any(|t| t.status == "error") => "error",
-        Ok(()) if results.iter().any(|t| t.status == "failed") => "failed",
-        Ok(()) if results.iter().any(|t| t.status == "stopped") => "stopped",
-        Ok(()) => "passed",
+    let includes = |status: &str| top_level.iter().chain(results.iter()).any(|t| t.status == status);
+    let status = if st.stop.load(Ordering::SeqCst) || includes("stopped") {
+        "stopped"
+    } else if outcome.is_err() || includes("error") {
+        "error"
+    } else if includes("failed") {
+        "failed"
+    } else if outcome == Ok(true) {
+        "passed"
+    } else {
+        "ok"
     };
     let report = Report {
         status: status.to_string(),
         tests: results,
+        top_level,
+        error: outcome.err(),
         duration_ms: started.elapsed().as_millis() as u64,
     };
     if let Some(f) = &cfg.finalizer {
@@ -1136,17 +1228,19 @@ fn execute(
     script_name: &str,
     cfg: &RunConfig,
     st: &Arc<State>,
+    top_level: &mut Option<TestResult>,
     results: &mut Vec<TestResult>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let lua = Lua::new_with(
         StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
         LuaOptions::new(),
     )
     .map_err(|e| e.to_string())?;
+    lua.set_memory_limit(cfg.lua_memory_limit).map_err(|e| e.to_string())?;
     {
         let stop = st.stop.clone();
         let deadline = st.deadline;
-        lua.set_hook(HookTriggers::new().every_nth_instruction(1000), move |_lua, _dbg| {
+        lua.set_global_hook(HookTriggers::new().every_nth_instruction(1000), move |_lua, _dbg| {
             if stop.load(Ordering::SeqCst) {
                 return Err(mlua::Error::runtime("прогон остановлен"));
             }
@@ -1154,26 +1248,24 @@ fn execute(
                 return Err(mlua::Error::runtime("вышло время прогона"));
             }
             Ok(VmState::Continue)
-        });
+        })
+        .map_err(|e| e.to_string())?;
     }
     let hooks = Rc::new(RefCell::new(Hooks { tests: Vec::new(), before: Vec::new(), after: Vec::new() }));
     install(&lua, st, cfg, &hooks).map_err(|e| e.to_string())?;
 
-    // Верхний уровень сценария. Пока нет зарегистрированных тестов, его проверки относятся к тесту «имя сценария».
     *st.current.lock().unwrap() = script_name.to_string();
     let t0 = Instant::now();
     let top = lua.load(source).set_name(format!("={script_name}")).exec();
     let registered = !hooks.borrow().tests.is_empty();
-    if !registered {
-        // Сценарий без `test`: сам сценарий — один тест.
-        let (name, r) = finish_test(st, script_name, t0, top.map_err(|e| e.to_string()));
-        st.sink.emit("test_start", json!({"test": name}));
-        emit_end(st, &r);
-        results.push(r);
-        return Ok(());
+    let fatal = top.is_err();
+    let mut result = finish_test(st, script_name, t0, top.map_err(|e| e.to_string()));
+    if result.status == "passed" {
+        result.status = "ok".into();
     }
-    if let Err(e) = top {
-        return Err(format!("ошибка в сценарии: {e}"));
+    *top_level = Some(result);
+    if fatal || !registered {
+        return Ok(registered);
     }
 
     let tests: Vec<String> = hooks.borrow().tests.iter().map(|(n, _)| n.clone()).collect();
@@ -1191,7 +1283,7 @@ fn execute(
         st.sink.emit("test_start", json!({"test": name}));
         let t0 = Instant::now();
         let outcome = run_test(&lua, &hooks, index);
-        let (_, r) = finish_test(st, name, t0, outcome.map_err(|e| e.to_string()));
+        let r = finish_test(st, name, t0, outcome.map_err(|e| e.to_string()));
         emit_end(st, &r);
         let halted = r.status == "stopped";
         results.push(r);
@@ -1199,7 +1291,7 @@ fn execute(
             return Err("прогон остановлен".into());
         }
     }
-    Ok(())
+    Ok(registered)
 }
 
 fn run_test(lua: &Lua, hooks: &Rc<RefCell<Hooks>>, index: usize) -> mlua::Result<()> {
@@ -1232,12 +1324,7 @@ fn run_test(lua: &Lua, hooks: &Rc<RefCell<Hooks>>, index: usize) -> mlua::Result
     result
 }
 
-fn finish_test(
-    st: &Arc<State>,
-    name: &str,
-    t0: Instant,
-    outcome: Result<(), String>,
-) -> (String, TestResult) {
+fn finish_test(st: &Arc<State>, name: &str, t0: Instant, outcome: Result<(), String>) -> TestResult {
     let passed = *st.passed.lock().unwrap();
     let failed = *st.failed.lock().unwrap();
     let (status, error) = match outcome {
@@ -1249,17 +1336,14 @@ fn finish_test(
         }
         Err(e) => ("error", Some(e)),
     };
-    (
-        name.to_string(),
-        TestResult {
-            name: name.to_string(),
-            status: status.to_string(),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            asserts_passed: passed,
-            asserts_failed: failed,
-            error,
-        },
-    )
+    TestResult {
+        name: name.to_string(),
+        status: status.to_string(),
+        duration_ms: t0.elapsed().as_millis() as u64,
+        asserts_passed: passed,
+        asserts_failed: failed,
+        error,
+    }
 }
 
 fn emit_end(st: &Arc<State>, r: &TestResult) {
@@ -1285,7 +1369,11 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     g.set(
         "test",
         lua.create_function(move |lua, (name, f): (String, Function)| {
-            h.borrow_mut().tests.push((name, lua.create_registry_value(f)?));
+            let mut h = h.borrow_mut();
+            if h.tests.len() >= MAX_TESTS || name.len() > MAX_TEST_NAME_BYTES {
+                return Err(mlua::Error::runtime("превышен предел числа тестов или длины имени"));
+            }
+            h.tests.push((name, lua.create_registry_value(f)?));
             Ok(())
         })?,
     )?;
@@ -1293,7 +1381,11 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     g.set(
         "before_each",
         lua.create_function(move |lua, f: Function| {
-            h.borrow_mut().before.push(lua.create_registry_value(f)?);
+            let mut h = h.borrow_mut();
+            if h.before.len() >= MAX_HOOKS {
+                return Err(mlua::Error::runtime("превышен предел обработчиков before_each"));
+            }
+            h.before.push(lua.create_registry_value(f)?);
             Ok(())
         })?,
     )?;
@@ -1301,7 +1393,11 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     g.set(
         "after_each",
         lua.create_function(move |lua, f: Function| {
-            h.borrow_mut().after.push(lua.create_registry_value(f)?);
+            let mut h = h.borrow_mut();
+            if h.after.len() >= MAX_HOOKS {
+                return Err(mlua::Error::runtime("превышен предел обработчиков after_each"));
+            }
+            h.after.push(lua.create_registry_value(f)?);
             Ok(())
         })?,
     )?;
@@ -1323,7 +1419,7 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
             )
         })?,
     )?;
-    assert_t.set_metatable(Some(meta));
+    assert_t.set_metatable(Some(meta))?;
     g.set("assert", assert_t)?;
     g.set("expect", checks(lua, st, "expect")?)?;
     let s = st.clone();
@@ -1422,6 +1518,7 @@ mod tests {
         seq: AtomicU64,
         state: Mutex<String>,
         files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        panic_on_device: AtomicBool,
     }
 
     impl Fake {
@@ -1513,6 +1610,7 @@ mod tests {
             Ok(())
         }
         fn device(&self, phone: u32, msg: Json) -> Result<Json, String> {
+            assert!(!self.panic_on_device.load(Ordering::Relaxed), "test backend panic");
             self.log.lock().unwrap().push(format!("device {phone} {msg}"));
             match msg["op"].as_str().unwrap_or("") {
                 "AppInfo" => Ok(json!({"apps": msg["packages"].as_array().unwrap().iter()
@@ -1564,6 +1662,7 @@ mod tests {
             args: json!({"level": 3, "name": "x"}),
             only: None,
             timeout: Some(Duration::from_secs(20)),
+            lua_memory_limit: DEFAULT_LUA_MEMORY_LIMIT,
             artifacts: None,
             finalizer: None,
             check_url: None,
@@ -1578,6 +1677,80 @@ mod tests {
         let sink = Arc::new(Collect::default());
         let r = run_script(src, "demo", &cfg, fake.clone(), sink.clone(), Arc::new(AtomicBool::new(false)));
         (r, sink)
+    }
+
+    #[test]
+    fn limits_registered_tests_and_log_messages_outside_the_lua_allocator() {
+        let fake = Fake::new();
+        let (report, events) = run(
+            &format!(
+                "log.info(string.rep('x', 128 * 1024)); for i=1,{} do test('t', function() end) end",
+                MAX_TESTS + 1
+            ),
+            &fake,
+        );
+        assert_eq!(report.status, "error");
+        let log = events.of("log");
+        let text = log[0]["text"].as_str().unwrap();
+        assert!(text.ends_with('…') && text.len() < 9 * 1024);
+        assert!(report.top_level.unwrap().error.unwrap().contains("предел числа тестов"));
+    }
+
+    #[test]
+    fn assertions_can_report_cyclic_lua_tables() {
+        let fake = Fake::new();
+        let (report, events) = run("local t = {}; t.self = t; expect.eq(t, 0)", &fake);
+        assert_eq!(report.status, "failed");
+        assert!(events.of("assert")[0]["actual"].as_str().unwrap().contains("{…}"));
+    }
+
+    #[test]
+    fn a_run_exceeding_its_memory_limit_leaves_the_engine_usable() {
+        let fake = Fake::new();
+        let mut limits = cfg();
+        limits.lua_memory_limit = 512 * 1024;
+        let (report, _) = run_with("local value = string.rep('x', 1024 * 1024)", &fake, limits);
+        assert_eq!(report.status, "error");
+        assert!(report.top_level.as_ref().unwrap().error.as_deref().unwrap().contains("memory"));
+        let (report, _) = run("assert.eq(1 + 1, 2)", &fake);
+        assert_eq!(report.status, "ok");
+    }
+
+    #[test]
+    fn panicking_run_releases_its_phone_and_a_run_without_timeout_uses_the_default() {
+        use crate::runs::{RunOptions, Runs};
+        use crate::store::ScriptStore;
+
+        let (_, root) = crate::history::create_entry(&std::env::temp_dir(), 'p').unwrap();
+        let fake = Fake::new();
+        let store = Arc::new(ScriptStore::open(&root).unwrap());
+        let runs = Runs::new_with_limits(
+            &root,
+            store.clone(),
+            fake.clone(),
+            DEFAULT_LUA_MEMORY_LIMIT,
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        let script = store.put(None, "loop", "while true do end").unwrap();
+        fake.panic_on_device.store(true, Ordering::Relaxed);
+        let opts = RunOptions { stay_awake: true, ..Default::default() };
+        let first = runs.start_with(&script.id, Some(vec![1]), json!({}), None, None, opts).unwrap();
+        assert!(runs.wait(&first.id, Duration::from_secs(2)));
+        assert_eq!(runs.report(&first.id).unwrap()["status"], "error");
+        assert!(runs.get(&first.id).is_none());
+
+        fake.panic_on_device.store(false, Ordering::Relaxed);
+        let second = runs.start(&script.id, Some(vec![1]), json!({}), None, None).unwrap();
+        assert!(runs.wait(&second.id, Duration::from_secs(2)));
+        let report = runs.report(&second.id).unwrap();
+        assert_eq!(report["status"], "error");
+        assert!(report["report"]["top_level"]["error"].as_str().unwrap().contains("вышло время"));
+        assert_eq!(runs.list().len(), 2);
+        drop(runs);
+        let opened = Runs::new(&root, store, fake).unwrap();
+        assert_eq!(opened.summary(&second.id).unwrap()["status"], "error");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1634,12 +1807,21 @@ mod tests {
     }
 
     #[test]
-    fn script_without_tests_is_one_test_named_after_the_script() {
+    fn routine_has_no_synthetic_test_and_top_level_assertions_are_counted() {
         let fake = Fake::new();
-        let (r, _) = run("assert.eq(args.level, 3)\nassert.eq(args.name, 'x')", &fake);
-        assert_eq!((r.status.as_str(), r.tests.len(), r.tests[0].name.as_str()), ("passed", 1, "demo"));
+        let (r, events) = run("assert.eq(args.level, 3)\nassert.eq(args.name, 'x')", &fake);
+        assert_eq!(r.status, "ok");
+        assert!(r.tests.is_empty());
+        assert_eq!(r.to_json()["top_level"]["asserts_passed"], 2);
+        assert!(events.of("test_start").is_empty());
         let (r, _) = run("assert.eq(args.level, 4)", &fake);
-        assert_eq!((r.status.as_str(), r.tests[0].status.as_str()), ("failed", "failed"));
+        assert_eq!(r.status, "failed");
+        let (r, _) = run("expect.eq(1, 2); test('check', function() assert(true) end)", &fake);
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.tests[0].status, "passed");
+        let report = r.to_json();
+        assert_eq!(report["asserts_passed"], 1);
+        assert_eq!(report["asserts_failed"], 1);
     }
 
     #[test]
@@ -1661,7 +1843,7 @@ mod tests {
              assert.truthy(string.format('%d', 3) == '3')",
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -1723,6 +1905,18 @@ mod tests {
     }
 
     #[test]
+    fn deadline_applies_inside_a_coroutine() {
+        let mut options = cfg();
+        options.timeout = Some(Duration::from_millis(20));
+        let (report, _) = run_with(
+            "local task = coroutine.wrap(function() local n = 0; for i = 1, 100000000 do n = n + i end end); task()",
+            &Fake::new(), options,
+        );
+        assert_eq!(report.status, "error");
+        assert!(report.top_level.as_ref().and_then(|r| r.error.as_deref()).unwrap().contains("вышло время"));
+    }
+
+    #[test]
     fn targets_and_standard_library_work() {
         assert!(target_json(&Value::Nil).is_err());
         let fake = Fake::new();
@@ -1755,7 +1949,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert!(log.iter().any(|l| l.contains(r#""any""#) && l.contains("Нет такого")));
         assert!(log.iter().any(|l| l.contains(r#""op":"SetMobileData""#) && l.contains("false")));
@@ -1780,7 +1974,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         let touches: Vec<_> = log.iter().filter(|l| l.starts_with("touch")).collect();
         assert_eq!(touches.len(), 4, "{log:?}");
@@ -1813,7 +2007,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert!(log.iter().any(|l| l.contains(r#""op":"ForceStop""#) && l.contains("com.have.app")));
         assert!(log.iter().any(|l| l.contains(r#""keep_data":true"#)));
@@ -1840,7 +2034,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert_eq!(log[0], "touch 1 0 0.50 0.25 p=Some(0.7) s=Some(0.05) f=0");
         assert_eq!(log[1], "touch 1 2 0.50 0.25 p=Some(0.7) s=Some(0.05) f=0");
@@ -1869,11 +2063,14 @@ mod tests {
     fn unknown_phone_and_bad_arguments_are_clear_errors() {
         let fake = Fake::new();
         let (r, _) = run("phone(7)", &fake);
-        assert!(r.tests[0].error.as_ref().unwrap().contains("не выделен"), "{r:?}");
+        assert!(r.top_level.as_ref().unwrap().error.as_ref().unwrap().contains("не выделен"), "{r:?}");
         let (r, _) = run("phones()[1]:key('нет такой')", &fake);
-        assert!(r.tests[0].error.as_ref().unwrap().contains("неизвестная клавиша"), "{r:?}");
+        assert!(
+            r.top_level.as_ref().unwrap().error.as_ref().unwrap().contains("неизвестная клавиша"),
+            "{r:?}"
+        );
         let (r, _) = run("phones()[1]:touch('sideways', 0, 0)", &fake);
-        assert!(r.tests[0].error.as_ref().unwrap().contains("фаза касания"), "{r:?}");
+        assert!(r.top_level.as_ref().unwrap().error.as_ref().unwrap().contains("фаза касания"), "{r:?}");
     }
 
     #[test]
@@ -1903,13 +2100,30 @@ mod tests {
             &fake,
             c,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert_eq!(log.iter().filter(|l| l.starts_with("acquire")).count(), 1, "подписка берётся один раз");
         assert_eq!(log.last().map(String::as_str), Some("release 1"), "и снимается в конце прогона");
         assert!(dir.join("home.jpg").exists());
         assert_eq!(sink.of("artifact")[0]["name"], "home.jpg");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_writes_are_bounded_per_run() {
+        let fake = Fake::new();
+        fake.push_frame(vec![0xff, 0xd8, 0xff, 0xd9]);
+        let (_, dir) = crate::history::create_entry(&std::env::temp_dir(), 't').unwrap();
+        let mut config = cfg();
+        config.artifacts = Some(dir.clone());
+        let (report, _) = run_with(
+            "local f = phones()[1]:frame(); for i = 1, 257 do f:save(tostring(i)) end",
+            &fake,
+            config,
+        );
+        assert_eq!(report.status, "error");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 256);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1943,7 +2157,7 @@ mod tests {
         let (r, _) =
             run("local f = phones()[1]:wait_change(5)\nassert.truthy(f ~= nil)\nassert.eq(f.seq, 3)", &fake);
         t.join().unwrap();
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -1960,7 +2174,7 @@ mod tests {
             &fake,
         );
         t.join().unwrap();
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -1978,7 +2192,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -1998,7 +2212,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]

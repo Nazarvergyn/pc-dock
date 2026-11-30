@@ -141,6 +141,35 @@ fn version_mismatch_sends_error_and_disconnects() {
 }
 
 #[test]
+fn reconnect_discards_unflushed_transmits() {
+    let mut session = Session::new(Config::default());
+    session.start(0);
+    feed(&mut session, 5, &[phone_hello()]);
+    session.key(4, true).unwrap();
+    session.close();
+    assert_eq!(session.poll_transmit(), None);
+
+    session.start(10);
+    session.start(20);
+    let mut fresh = Session::new(Config::default());
+    fresh.start(20);
+    assert_eq!(drain(&mut session), drain(&mut fresh));
+}
+
+#[test]
+fn stalled_transport_cannot_grow_the_transmit_queue_indefinitely() {
+    let mut session = Session::new(Config::default());
+    session.start(0);
+    feed(&mut session, 5, &[phone_hello()]);
+    for _ in 0..4096 {
+        session.request_frame();
+    }
+    assert_eq!(session.state(), State::Idle);
+    assert!(events(&mut session).contains(&Event::Disconnected(DisconnectReason::Overloaded)));
+    assert_eq!(session.poll_transmit(), None);
+}
+
+#[test]
 fn stream_settings_are_sent_after_negotiation() {
     let settings = SetStream {
         video: true,

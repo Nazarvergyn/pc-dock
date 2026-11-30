@@ -155,6 +155,9 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
         while let Some(ev) = self.session.poll_event() {
             events.push(ev);
         }
+        if self.session.state() == pcdock_core::session::State::Idle {
+            self.stream = None;
+        }
         Ok(events)
     }
 

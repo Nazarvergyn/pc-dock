@@ -16,6 +16,7 @@ pub use outbox::Outbox;
 
 /// Тип пакета: JSON.
 pub const KIND_JSON: u8 = 0;
+pub const MAX_PACKET_SIZE: usize = 32 * 1024 * 1024;
 
 /// Собирает конверт потоковой трубы.
 pub fn envelope(kind: u8, payload: &[u8]) -> Vec<u8> {

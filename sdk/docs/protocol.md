@@ -66,23 +66,22 @@
 | `3` | данные файла (`pcdockd`, в обе стороны) |
 | `4` | вложение прогона (`pcdock-autod`) |
 
-Максимальная длина пакета 32 МБ.
+Максимальная длина пакета 32 МиБ, включая байт типа. До авторизации принимаются только пакеты длиной до 8 КиБ.
 
 ### Приветствие и версия
 
-Сразу после подключения (до пароля) сервер шлёт `{"ev":"Hello","protocol":1,"server":"pcdockd/0.1.0-alpha.3"}`; у `pcdock-autod` добавляется
+Сразу после подключения (до пароля) сервер шлёт `{"ev":"Hello","protocol":1,"server":"pcdockd/1"}`; у `pcdock-autod` добавляется
 `"role":"autod"`. Клиент проверяет `protocol`. Версия растёт при несовместимых изменениях.
 
 ### Пароль
 
-Если демон запущен с `--token`, первой командой должна быть `{"op":"Auth","token":"…"}`; ответ `{"ev":"Authed"}`. До этого любые другие команды
-получают `Error`, события не приходят. На неверный токен ответ задерживается на 0,5 с.
+На любом слушателе первой командой должна быть `{"op":"Auth","token":"…"}`. Ответ `{"ev":"Authed","server":"pcdockd/0.1.0-alpha.4"}` сообщает версию сборки. На авторизацию отводится 10 с. До неё команды получают `Error`, события недоступны. Неудачные попытки ограничиваются по адресу клиента. Соединение закрывается после 15 мин без обмена данными. WebSocket принимает браузерные Origin `null`, localhost, loopback и значения из `--ws-origin`.
 
 ### Команды над телефоном
 
 Команды `DeviceInfo`, `DeviceStats`, `AppInfo`, `ForceStop`, `ClearAppData`, `UninstallApp`, `InstallApk`, `Logcat`, `SetMobileData`,
 `StayAwake`, `ScreenState`, `Button` отвечают событием `{"ev":"DeviceResult","phone":N,"op":"ИМЯ","data":{…}}` (с тем же `id`). Выполняются
-по ADB в отдельном потоке (установка не задерживает остальных); у телефона должен быть известен серийник и доступен ADB, иначе ответ `Error`.
+по ADB в общем пуле с ограниченной очередью (при заполнении возвращается `Error`); у телефона должен быть известен серийник и доступен ADB, иначе ответ `Error`.
 Демон запуска `pcdockd --no-device-ops` их отключает.
 
 Элемент экрана (`UiFind`, `UiDump` …): `text`, `desc`, `id`, `class`, `package`, `kind`, `bounds` `[l,t,r,b]` в пикселях, `x`, `y` (центр), `w`, `h` в долях экрана
@@ -121,7 +120,7 @@
 | `List` | | `Phones {phones, details}`; `details`: для каждого `{phone, state, transport, address, serial, name, display, error?}`; `error {code, detail}` есть у телефона, который не готов (подсказка по состоянию или последняя ошибка демона) |
 | `SetConnectPolicy` | `serial?`, `prefer?` (`usb`/`adb`/`serial`/`auto`), `fallback_secs?`, `scan_secs?`, `if_unset?` | правила выбора пути на ходу: предпочтение (для телефона или общее), через сколько секунд пробовать другой путь (0: не переключаться), период поиска; `if_unset`: не менять, если для телефона `serial` предпочтение уже задано. Ответ `Ok`, а при `serial` и `prefer` `ConnectPolicy {chosen}`: `same` (уже так), `switching` (переключаем), `connecting` (подключаем) |
 | `Health` | | `Health {server, protocol, phones, errors}`; `phones` как `details` в `List`; `errors`: последние 100 ошибок `{at, phone, kind, detail}` (обрыв связи, предупреждения, битые пакеты, сбои команд над телефоном) |
-| `Watch` | `phone`, `fps?`, `on_change?`, `audio?` | `Watched`; затем последний кадр из кэша. Повторный `Watch` меняет условия |
+| `Watch` | `phone`, `fps?`, `on_change?`, `audio?`, `region?` | `Watched`; затем последний кадр из кэша. Повторный `Watch` меняет условия |
 | `Unwatch` | `phone` | `Watched {on:false}` |
 | `Snapshot` | `phone` | `Ok` (если был `id`) и один видеопакет только вам; нет кадра: `Error` |
 | `TouchEx` | `phone, cid, phase, x, y, width?, height?, pressure?` | `Ok` (если был `id`) |
@@ -153,7 +152,7 @@
 | `StayAwake` | `phone`, `on` | `data.previous`: прежнее значение настройки |
 | `ScreenState` | `phone` | `wakefulness`, `on`, `locked` |
 | `Button` | `phone`, `name` | `back home recents menu power wakeup sleep volume_up volume_down volume_mute enter delete tab` |
-| `LaunchApp` | `phone`, `package`, `activity?` | запустить приложение (пакет из блок-листа отклоняется) |
+| `LaunchApp` | `phone`, `package`, `activity?` | запустить приложение (пакет из списка подсказок запуска отклоняется) |
 | `ListApps` | `phone`, `all?` | `data.packages`: со значком запуска, с `all` все |
 | `ForegroundApp` | `phone` | `data.package`, `data.activity`, `data.blocked` |
 | `UiDump`, `UiElements` | `phone` | `data.elements`: все элементы экрана / готовый список для показа (`kind`: `button field switch image list text other`) |
@@ -163,13 +162,15 @@
 | `TypeText` | `phone`, `text` | набрать текст в поле в фокусе (по ADB печатный ASCII) |
 | `NetworkInfo` | `phone` | `data.online`, `data.local_ip`, `data.interface` |
 | `SetAirplaneMode` | `phone`, `on` | режим полёта |
-| `SetBlocklist` | `packages` | блок-лист пакетов (маска `*` в начале или конце), общий на демон; `Ok` |
+| `SetBlocklist` | `packages` | список подсказок запуска (маска `*` в начале или конце), общий на демон; `Ok` |
 | `SetStream` | `phone, video, audio` | |
 | `FilePut` | `phone, dest, size, media?` | `FileReady {transfer}`, затем данные клиента (тип 3), итог `FileDone`/`FileFailed` |
 | `FileGet` | `phone, src` | `FileInfo {transfer, size}`, данные сервера (тип 3), итог `FileDone`/`FileFailed` |
 | `FileList` | `phone, path` | `Files {phone, path, names}` |
 | `FileDelete` | `phone, path` | `Ok` |
 | `FileCancel` | `transfer` | `Ok` |
+
+Для `Watch` с `on_change:true` поле `region: {x,y,width,height}` задаёт область сравнения в долях экрана. По умолчанию сравнение пропускает верхние 7% изображения.
 
 Координаты, размер пятна и сила касания доли `0..1` отображаемой картинки; `phase`: 0 down, 1 move, 2 up, 3 cancel.
 
@@ -246,18 +247,20 @@
 | `SchedulePut` | `schedule?, name, rule, target, enabled?, skip_if_running?` | `ScheduleSaved {schedule}` |
 | `ScheduleDelete` | `schedule` | `Ok` |
 | `Artifacts` | `run` | `Artifacts {run, names}` |
-| `Artifact` | `run, name` | `Artifact {run, name, size}` и пакет типа 4: `[длина имени u8][имя][содержимое]` |
+| `Artifact` | `run, name, chunked?` | `Artifact {run, name, size}`, затем пакеты типа 4. В режиме `chunked:true` метаданные содержат `chunked:true`, а передачу завершает `ArtifactDone` или `ArtifactFailed` |
+
+Формат пакета типа 4 по умолчанию: `[длина имени u8][имя UTF-8][содержимое]`. Если файл превышает лимит пакета, сервер возвращает `Error`. В режиме `chunked:true`: `[длина имени u8][имя UTF-8][смещение u64 LE][данные до 128 КиБ]`. Смещения отсчитываются от начала файла.
 
 `Run`: `phones` телефоны, выделяемые прогону (по умолчанию все готовые); телефон занимается эксклюзивно, пока прогон идёт; `args` параметры, доступные
-сценарию как `args`; `tests` выполнить только тесты с этими именами; `timeout` срок прогона в секундах; `stay_awake` не давать экранам гаснуть на время
-прогона (прежняя настройка возвращается); `device_logs` в конце сохранить `logcat` каждого телефона в папку прогона (`phone-N-logcat.txt`), `exit_info` список пакетов, для которых сохранить `ExitInfo` (`phone-N-exit-ПАКЕТ.txt`); `wifi_during_run` (`true` или список серийных номеров) включить Wi-Fi на время прогона и вернуть прежнее состояние после; `check_url` адрес проверки IP для `public_ip()` и `wait_online` (в Lua это глобальная `check_url`); `phones` принимает и серийные номера строками; `record` записывать экраны с таким числом кадров в секунду (до 30): `rec-N.mp4`, если на ПК есть `ffmpeg`, иначе кадры JPEG в `rec-N/`. Сбой любого из них идёт в журнал прогона предупреждением. Если в сценарии есть `-- @param`, `args` проверяются по схеме (тип, обязательность, лишние поля) и дополняются значениями по умолчанию.
+сценарию как `args`; `tests` выполнить только тесты с этими именами; `timeout` срок прогона в секундах (по умолчанию 1800); `stay_awake` не давать экранам гаснуть на время
+прогона (прежняя настройка возвращается); `device_logs` в конце сохранить `logcat` каждого телефона в папку прогона (`phone-N-logcat.txt`), `exit_info` список пакетов, для которых сохранить `ExitInfo` (`phone-N-exit-ПАКЕТ.txt`); `wifi_during_run` (`true` или список серийных номеров) включить Wi-Fi на время прогона и вернуть прежнее состояние после; `check_url` адрес проверки IP для `public_ip()` и `wait_online` (в Lua это глобальная `check_url`); `phones` принимает и серийные номера строками; `record` записывать экраны с таким числом кадров в секунду (до 30): `rec-N.avi` (MJPEG), до 15 минут и 128 МиБ на телефон. Сбой любого из них идёт в журнал прогона предупреждением. Если в сценарии есть `-- @param`, `args` проверяются по схеме (тип, обязательность, лишние поля) и дополняются значениями по умолчанию.
 
 `RunChain`: `steps` список `{script, args?, phones?, on_fail?, retries?, pause?, timeout?}`, `rounds` кругов (1), `round_pause` секунд между кругами.
 `on_fail`: `stop` (по умолчанию), `continue`, `retry` (повторить `retries` раз, потом остановить). События цепочки приходят как `RunEvent` с `run` = номер цепочки:
 `chain_start`, `chain_round {round}`, `chain_step {round, step, script, attempt, step_run, status}`, `chain_end {status}`. Итог в `chains/<номер>/chain.json`.
 `Subscribe` принимает и номер цепочки. Всем клиентам приходят `ChainStarted` и `ChainEnded`.
 
-`SchedulePut`: `rule` это `{"every": секунды}`, `{"daily": "ЧЧ:ММ", "days": [1..7], "utc_offset_min": 180}` (1 понедельник) или `{"at": время_мс}`; `target` это
+`SchedulePut`: `rule` это `{"every": секунды}`, `{"daily": "ЧЧ:ММ", "days": [1..7], "utc_offset_min": 180}` (1 понедельник, вместо фиксированного смещения можно задать `time_zone` в формате IANA) или `{"at": время_мс}`; `target` это
 `{"script": id, "args"?, "phones"?}` или `{"chain": описание}`. Расписание хранится в `schedules.json` и переживает перезапуск; пропущенные за простой запуски не
 наверстываются; пока предыдущий запуск идёт, новый пропускается (`skip_if_running: false` отключает).
 
@@ -278,16 +281,18 @@
 | `test_end` | `test, status (passed/failed/error/stopped), duration_ms, asserts_passed, asserts_failed, error` |
 | `run_end` | `status, duration_ms, passed, failed, errors, tests` |
 
-Статус прогона: `passed`, `failed` (проверка не прошла), `error` (ошибка в сценарии или вышло время), `stopped`.
+Статус прогона: `ok` (сценарий без объявленных тестов успешно завершился), `passed` (тесты прошли), `failed` (проверка не прошла), `error` (ошибка в сценарии или вышло время), `stopped`.
 
 ### Хранение
 
-Папка данных (`--data`): `scripts/<id>.lua` и `scripts/index.json` (id → читаемое имя, даты, размер), `runs/<run>/events.jsonl` (все события),
-`runs/<run>/report.json` (итоговый отчёт) и вложения (кадры). Файлы и идентификаторы выдаёт демон; пути от клиента не принимаются.
+Папка данных (`--data`): `scripts/<id>.lua` и `scripts/index.json` (id → читаемое имя, даты, размер), `runs/<run>/events.jsonl` (журнал до 32 МиБ, в памяти до 256 последних событий),
+`runs/<run>/report.json` (итоговый отчёт) и вложения (кадры). Файлы и идентификаторы выдаёт демон. Для завершённых прогонов и цепочек действует хранение до 14 дней и до 128 записей каждого типа.
 
 ## Роли токенов
 
-`pcdockd --role-token РОЛЬ=ТОКЕН` (можно повторять) добавляет токен с ограничением; основной токен остаётся полным. Роли: `view` (список, просмотр, чтение сведений, поиск по экрану), `input` (то же и ввод: касания, клавиши, кнопки, текст), `nofiles` (всё, кроме передачи файлов). Запрещённая команда отвечает `Error` с названием роли.
+`pcdockd --role-token РОЛЬ=ТОКЕН` (можно повторять) добавляет токен с ограничением; основной токен остаётся полным. Роли: `view` (список, просмотр, чтение сведений, поиск по экрану), `input` (то же и ввод: касания, клавиши, кнопки, текст), `nofiles` (управление без файлового API и административных команд). Запрещённая команда отвечает `Error` с названием роли.
+
+`view` даёт доступ к содержимому экрана и UI. `input` и `nofiles` позволяют пользоваться интерфейсом Android в пределах прав пользователя телефона. Установка и удаление APK, очистка данных и настройка проверки пакетов требуют полного токена. Для отключения проверки пакетов и подтверждения системных диалогов требуется также `--allow-dangerous-device-ops`. `SetBlocklist` применяется к командам прямого запуска, включая запрос компаньону. Список хранится до перезапуска и не ограничивает запуск из интерфейса Android.
 
 ## Запись сценария
 
