@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use pcdock_autod::backend::{FarmTarget, ReconnectBackend};
 use pcdock_autod::runs::Runs;
 use pcdock_autod::service;
@@ -14,6 +14,9 @@ use pcdock_autod::store::ScriptStore;
 #[derive(Debug, Parser)]
 #[command(name = "pcdock-autod", version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Где `pcdockd`: `host:port`, `tcp://host:port` или `local:имя` (локальная труба).
     #[arg(long, default_value = "127.0.0.1:9001")]
     farm: String,
@@ -69,19 +72,36 @@ struct Args {
     verbose: u8,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Выполнить один локальный файл Lua и записать JUnit XML.
+    Run {
+        file: PathBuf,
+        #[arg(long)]
+        junit: PathBuf,
+        /// Параметры сценария в виде JSON-объекта.
+        #[arg(long, default_value = "{}")]
+        args: serde_json::Value,
+        /// Выделить конкретный телефон. Можно повторять.
+        #[arg(long = "phone")]
+        phones: Vec<u32>,
+    },
+}
+
+mod oneshot;
+
 fn main() {
     let args = Args::parse();
-    if std::env::var("RUST_LOG").is_err() {
-        let level = match args.verbose {
-            0 => "info",
-            1 => "debug",
-            _ => "trace",
-        };
-        // SAFETY: однопоточный старт, гонок нет.
-        unsafe { std::env::set_var("RUST_LOG", level) };
-    }
-    env_logger::init();
+    let level = match args.verbose {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).init();
 
+    if let Some(Command::Run { file, junit, args: params, phones }) = &args.command {
+        std::process::exit(oneshot::run(&args, file, junit, params, phones));
+    }
     let token = args.token.clone().or_else(|| std::env::var("PCDOCK_TOKEN").ok()).filter(|t| !t.is_empty());
     if token.is_none()
         && [(!args.no_tcp, &args.tcp), (!args.no_ws, &args.ws), (!args.no_local, &args.local)]
@@ -134,7 +154,14 @@ fn main() {
             std::process::exit(2);
         }
     }
-    scheduler.spawn(std::time::Duration::from_secs(5));
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    if let Err(e) = ctrlc::set_handler(move || {
+        let _ = stop_tx.send(());
+    }) {
+        log::error!("не удалось установить обработчик завершения: {e}");
+        std::process::exit(2);
+    }
+    let (stop_scheduler, scheduler_worker) = scheduler.spawn(std::time::Duration::from_secs(5));
 
     if !args.no_tcp {
         match args.tcp.as_deref().unwrap_or("") {
@@ -165,19 +192,11 @@ fn main() {
     }
     log::info!("pcdock-autod работает, данные: {}", args.data.display());
 
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    if ctrlc::set_handler(move || {
-        let _ = stop_tx.send(());
-    })
-    .is_err()
-    {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
-    }
     let _ = stop_rx.recv();
     log::info!("завершаюсь: останавливаю идущие прогоны");
+    let _ = stop_scheduler.send(());
+    let _ = scheduler_worker.join();
     chains.stop_all();
-    runs.stop_all();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    runs.shutdown();
+    chains.shutdown();
 }

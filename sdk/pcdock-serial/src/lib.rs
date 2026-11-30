@@ -4,10 +4,11 @@
 //! Прошивка про протокол ничего не знает: гоняет байты между телефоном и ПК.
 
 use std::io::{Read, Write};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use pcdock_core::input::TouchPoint;
-use pcdock_core::link::{Discovery, InputCmd, LinkError, PhoneLink, Sighting, Transport};
+use pcdock_core::link::{Discovery, InputCmd, LinkError, PhoneLink, PhoneState, Sighting, Transport};
 use pcdock_core::packet::SetStream;
 use pcdock_core::session::{Config, Event, Session, Transmit};
 
@@ -56,7 +57,7 @@ fn port_names() -> Vec<String> {
 pub struct StreamLink<S: Read + Write + Send> {
     session: Session,
     /// Как открыть поток заново (после обрыва).
-    open: Box<dyn FnMut() -> Result<S, String> + Send>,
+    open: Box<dyn FnMut() -> Result<S, LinkError> + Send>,
     stream: Option<S>,
     buf: Vec<u8>,
     t0: Instant,
@@ -68,20 +69,82 @@ pub type SerialLink = StreamLink<Box<dyn serialport::SerialPort>>;
 impl SerialLink {
     pub fn open(config: Config, path: impl Into<String>, baud: u32) -> Self {
         let path = path.into();
-        StreamLink::new(
-            config,
-            Box::new(move || {
-                serialport::new(&path, baud)
-                    .timeout(Duration::from_millis(100))
-                    .open()
-                    .map_err(|e| format!("{path}: {e}"))
-            }),
-        )
+        let mut pending = None;
+        let open = Box::new(move || {
+            if pending.is_none() {
+                let (tx, rx) = mpsc::sync_channel(1);
+                let port = path.clone();
+                std::thread::Builder::new()
+                    .name("serial-open".into())
+                    .spawn(move || {
+                        let result = serialport::new(&port, baud).timeout(Duration::from_millis(100)).open();
+                        let _ = tx.send(result.map_err(|error| open_error(&port, error)));
+                    })
+                    .map_err(|e| LinkError::Fatal(format!("{path}: поток открытия порта: {e}")))?;
+                pending = Some(rx);
+            }
+            match pending.as_ref().unwrap().recv_timeout(Duration::from_secs(1)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Открытие в драйвере может продолжаться. Повторное подключение ждёт тот же запрос.
+                    Err(LinkError::Gone(format!("{path}: истёк таймаут открытия порта")))
+                }
+                result => {
+                    pending = None;
+                    result.map_err(|e| LinkError::Gone(format!("{path}: {e}")))?
+                }
+            }
+        });
+        Self::with_opener(config, open)
     }
 }
 
+fn open_error(path: &str, error: serialport::Error) -> LinkError {
+    use serialport::ErrorKind;
+    use std::io::ErrorKind::PermissionDenied;
+
+    let mut denied = error.kind() == ErrorKind::Io(PermissionDenied);
+    // serialport объединяет ERROR_ACCESS_DENIED и отсутствие устройства в NoDevice.
+    if cfg!(windows) && error.kind() == ErrorKind::NoDevice {
+        denied = windows_access_denied(path);
+    }
+    let detail = format!("{path}: {error}");
+    if denied {
+        LinkError::Blocked(
+            PhoneState::NeedsAccess,
+            format!("{detail}. {}", PhoneState::NeedsAccess.hint_for_transport(Some(Transport::Serial))),
+        )
+    } else {
+        LinkError::Gone(detail)
+    }
+}
+
+#[cfg(windows)]
+fn windows_access_denied(path: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let device = if path.starts_with('\\') { path.to_string() } else { format!(r"\\.\{path}") };
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(device)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+#[cfg(not(windows))]
+fn windows_access_denied(_: &str) -> bool {
+    false
+}
+
 impl<S: Read + Write + Send> StreamLink<S> {
-    pub fn new(config: Config, open: Box<dyn FnMut() -> Result<S, String> + Send>) -> Self {
+    pub fn new(config: Config, mut open: Box<dyn FnMut() -> Result<S, String> + Send>) -> Self
+    where
+        S: 'static,
+    {
+        Self::with_opener(config, Box::new(move || open().map_err(LinkError::Gone)))
+    }
+
+    fn with_opener(config: Config, open: Box<dyn FnMut() -> Result<S, LinkError> + Send>) -> Self {
         Self { session: Session::new(config), open, stream: None, buf: vec![0u8; 65536], t0: Instant::now() }
     }
 
@@ -125,7 +188,7 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
         if self.stream.is_some() {
             return Ok(());
         }
-        self.stream = Some((self.open)().map_err(LinkError::Gone)?);
+        self.stream = Some((self.open)()?);
         self.session.start(self.now_ms());
         self.flush().map_err(|e| self.lost(e.to_string()))
     }

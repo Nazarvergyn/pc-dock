@@ -228,7 +228,7 @@ fn tcp_hello_watch_input_and_frame() {
     let mut c = Conn::open(addr);
 
     c.expect_hello();
-    c.send(&ClientMsg::List);
+    c.send(&ClientMsg::List {});
     match c.msg() {
         ServerMsg::Phones { phones, details } => {
             assert_eq!(phones, vec![7]);
@@ -397,7 +397,7 @@ fn token_is_required_before_anything_else() {
     c.expect_hello(); // приветствие идёт до пароля
 
     // Без пароля команды не исполняются.
-    c.send(&ClientMsg::List);
+    c.send(&ClientMsg::List {});
     assert!(matches!(c.msg(), ServerMsg::Error { .. }));
 
     // Неверный пароль отклоняется.
@@ -407,7 +407,7 @@ fn token_is_required_before_anything_else() {
     // Верный открывает доступ.
     c.send(&ClientMsg::Auth { token: "s3cret".into() });
     assert_eq!(c.msg(), ServerMsg::Authed);
-    c.send(&ClientMsg::List);
+    c.send(&ClientMsg::List {});
     assert!(matches!(c.msg(), ServerMsg::Phones { phones, .. } if phones.is_empty()));
 }
 

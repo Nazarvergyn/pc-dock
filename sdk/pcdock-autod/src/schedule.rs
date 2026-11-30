@@ -310,15 +310,21 @@ impl Scheduler {
     }
 
     /// Поток, который раз в `every` секунд вызывает `tick`.
-    pub fn spawn(self: &Arc<Self>, every: std::time::Duration) {
+    pub fn spawn(
+        self: &Arc<Self>,
+        every: std::time::Duration,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let me = self.clone();
-        std::thread::Builder::new()
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
             .name("scheduler".into())
-            .spawn(move || loop {
-                std::thread::sleep(every);
-                me.tick(now_ms());
+            .spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                    me.tick(now_ms());
+                }
             })
             .expect("не встал поток расписания");
+        (stop, worker)
     }
 }
 

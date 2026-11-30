@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.util.Log
 import android.util.Xml
 import android.view.WindowManager
@@ -79,16 +80,20 @@ class ScreenTreeService : AccessibilityService() {
         val bounds = Rect()
         val pending = ArrayDeque<AccessibilityNodeInfo>()
         pending.add(root)
-        xml.startTag(null, "hierarchy")
-        val rotation = (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
-        xml.attribute(null, "rotation", rotation.toString())
-        var count = 0
         try {
-            while (pending.isNotEmpty() && count < 750 && writer.buffer.length < 96 * 1024) {
+            val display = (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay
+            val metrics = DisplayMetrics().also(display::getRealMetrics)
+            xml.startTag(null, "hierarchy")
+            xml.attribute(null, "rotation", display.rotation.toString())
+            xml.attribute(null, "width", metrics.widthPixels.toString())
+            xml.attribute(null, "height", metrics.heightPixels.toString())
+            var visited = 0
+            while (pending.isNotEmpty() && visited < 750 && writer.buffer.length < 96 * 1024) {
                 val node = pending.removeFirst()
+                visited++
                 try {
                     for (index in node.childCount - 1 downTo 0) {
-                        if (pending.size >= 750) break
+                        if (visited + pending.size >= 750) break
                         node.getChild(index)?.let(pending::addFirst)
                     }
                     if (!node.isVisibleToUser) continue
@@ -99,7 +104,7 @@ class ScreenTreeService : AccessibilityService() {
                     }
                     attr("bounds", "[${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}]")
                     attr("text", if (node.isPassword) null else node.text)
-                    attr("content-desc", node.contentDescription)
+                    attr("content-desc", if (node.isPassword) null else node.contentDescription)
                     attr("resource-id", node.viewIdResourceName)
                     attr("class", node.className)
                     attr("package", node.packageName)
@@ -109,7 +114,6 @@ class ScreenTreeService : AccessibilityService() {
                         "selected" to node.isSelected,
                     )) attr(key, value.toString())
                     xml.endTag(null, "node")
-                    count += 1
                 } finally {
                     node.recycle()
                 }

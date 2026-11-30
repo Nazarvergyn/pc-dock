@@ -100,7 +100,7 @@ impl Report {
         json!({
             "status": self.status,
             "duration_ms": self.duration_ms,
-            "passed": self.tests.iter().filter(|t| t.status == "passed").count(),
+            "passed": all.iter().filter(|t| t.status == "passed").count(),
             "failed": all.iter().filter(|t| t.status == "failed").count(),
             "errors": all.iter().filter(|t| t.status == "error").count() + usize::from(self.error.is_some() && self.status == "error"),
             "asserts_passed": all.iter().map(|t| u64::from(t.asserts_passed)).sum::<u64>(),
@@ -203,6 +203,10 @@ impl State {
 
     /// При провале сохраняет последние кадры телефонов прогона (не больше трёх раз на прогон).
     fn shoot_failure(&self) {
+        self.capture_failure(&self.phones, "assert", false);
+    }
+
+    fn capture_failure(&self, phones: &[u32], reason: &str, request_frame: bool) {
         if self.artifacts.is_none() {
             return;
         }
@@ -214,13 +218,20 @@ impl State {
             *n += 1;
         }
         let test = self.current.lock().unwrap().clone();
-        for id in &self.phones {
-            if let Some(f) = self.backend.latest_frame(*id) {
+        for id in phones {
+            let frame = self.backend.latest_frame(*id).or_else(|| {
+                if request_frame && self.check_alive().is_ok() && self.acquire(*id).is_ok() {
+                    self.backend.wait_frame(*id, None, Duration::from_secs(1))
+                } else {
+                    None
+                }
+            });
+            if let Some(f) = frame {
                 let name = format!("fail_{}_{}_{}.jpg", sanitize(&test), id, f.seq);
                 if self.save_frame(&name, &f.jpeg).is_ok() {
                     self.emit(
                         "artifact",
-                        json!({"name": name, "kind": "frame", "phone": id, "seq": f.seq, "reason": "assert"}),
+                        json!({"name": name, "kind": "frame", "phone": id, "seq": f.seq, "reason": reason}),
                     );
                 }
             }
@@ -489,6 +500,9 @@ fn target_json(v: &Value) -> mlua::Result<Json> {
     match v {
         Value::String(s) => {
             let s = s.to_str()?;
+            if let Some(text) = s.strip_prefix("text:") {
+                return Ok(json!({"text": text}));
+            }
             let alts: Vec<Json> = s.split('|').filter(|a| !a.trim().is_empty()).map(one).collect();
             match alts.len() {
                 0 => Err(mlua::Error::runtime("цель поиска пустая")),
@@ -1500,6 +1514,14 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     )?;
     // Стандартная библиотека сценариев (retry, find_any, tap_any, human_tap, net_restart, ...).
     lua.load(include_str!("std.lua")).set_name("std.lua").exec()?;
+    let state = st.clone();
+    let on_failure = lua.create_function(move |_, id: Option<u32>| {
+        if let Some(id) = id.filter(|id| state.phones.contains(id)) {
+            state.capture_failure(&[id], "verb", true);
+        }
+        Ok(())
+    })?;
+    lua.load(include_str!("verbs.lua")).set_name("verbs.lua").call::<()>(on_failure)?;
     Ok(())
 }
 
@@ -1677,6 +1699,40 @@ mod tests {
         let sink = Arc::new(Collect::default());
         let r = run_script(src, "demo", &cfg, fake.clone(), sink.clone(), Arc::new(AtomicBool::new(false)));
         (r, sink)
+    }
+
+    #[test]
+    fn verbs_report_top_level_errors_and_capture_the_screen() {
+        let fake = Fake::new();
+        fake.push_frame(vec![1, 2, 3]);
+        let (_, dir) = crate::history::create_entry(&std::env::temp_dir(), 'v').unwrap();
+        let mut config = cfg();
+        config.artifacts = Some(dir.clone());
+        let (report, events) = run_with(
+            r#"
+            use(1)
+            assert.eq(find("Войти").text, "Войти")
+            assert.truthy(exists("Войти"))
+            click("Войти")
+            type("hello")
+            open("com.have.app")
+            back()
+            home()
+            screenshot("demo")
+            wait("missing", 0)
+        "#,
+            &fake,
+            config,
+        );
+        let top = report.top_level.unwrap();
+        assert_eq!(report.status, "error");
+        assert!(report.tests.is_empty());
+        assert_eq!(top.asserts_passed, 2);
+        assert!(top.error.unwrap().contains("элемент missing не найден"));
+        assert!(events.of("artifact").iter().any(|event| event["reason"] == "verb"));
+        assert!(dir.join("demo.jpg").exists());
+        assert!(fake.log().iter().any(|line| line == "release 1"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -688,20 +688,12 @@ impl AdbDevice {
 
 impl AdbDevice {
     fn tree(&self, serial: &str, screen: Option<(i32, i32)>) -> Result<crate::ui::UiTree, String> {
-        let xml = match self.cached_tree(serial, None, Duration::ZERO) {
-            Some(snapshot) => snapshot.xml.ok_or("служба PC Dock не видит элементов экрана")?,
-            None => self.sh(serial, "uiautomator dump /dev/tty")?,
-        };
-        self.screen_tree(serial, &xml, screen)
-    }
-
-    fn screen_tree(
-        &self,
-        serial: &str,
-        xml: &str,
-        screen: Option<(i32, i32)>,
-    ) -> Result<crate::ui::UiTree, String> {
-        let mut tree = crate::ui::parse_dump_with_screen(xml, screen)?;
+        if let Some(snapshot) = self.cached_tree(serial, None, Duration::ZERO) {
+            let xml = snapshot.xml.ok_or("служба PC Dock не видит элементов экрана")?;
+            return crate::ui::parse_dump_with_screen(&xml, screen);
+        }
+        let xml = self.sh(serial, "uiautomator dump /dev/tty")?;
+        let mut tree = crate::ui::parse_dump_with_screen(&xml, screen)?;
         if screen.is_none() {
             let data = device_info("", &self.sh(serial, "wm size")?, "");
             let width = data["screen_w"].as_u64().and_then(|w| i32::try_from(w).ok()).filter(|&w| w > 0);
@@ -750,7 +742,7 @@ impl AdbDevice {
             let mut found = Vec::new();
             loop {
                 if let Some(xml) = &snapshot.xml {
-                    let tree = self.screen_tree(serial, xml, screen).ok();
+                    let tree = crate::ui::parse_dump_with_screen(xml, screen).ok();
                     found = tree
                         .as_ref()
                         .map(|t| t.find(sel).iter().map(|n| n.to_json(t)).collect())

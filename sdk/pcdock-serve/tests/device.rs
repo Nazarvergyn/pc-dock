@@ -463,7 +463,7 @@ fn recording_turns_touches_into_lua_and_steps_can_be_edited() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(steps[0]["lua"], "p:tap_on(\"Войти\")", "{steps}");
+    assert_eq!(steps[0]["lua"], "click(\"Войти\")", "{steps}");
     assert_eq!(steps[0]["pkg"], "com.a");
     let list = c.ask(json!({"op": "RecordList"}));
     assert_eq!(list["records"].as_array().unwrap().len(), 1);
@@ -473,7 +473,7 @@ fn recording_turns_touches_into_lua_and_steps_can_be_edited() {
     let num = s["num"].as_u64().unwrap();
     assert_eq!(s["elements"][0]["label"], "Кабинет");
     let r = c.ask(json!({"op": "RecordAddCheck", "phone": p, "num": num, "idx": 0}));
-    assert_eq!(r["state"]["steps"][1]["lua"], "assert.truthy(p:find_one(\"Кабинет\"))", "{r}");
+    assert_eq!(r["state"]["steps"][1]["lua"], "wait(\"Кабинет\")", "{r}");
     let r = c.ask(json!({"op": "RecordAddCheck", "phone": p, "num": num, "idx": 1}));
     assert!(r["detail"].as_str().unwrap().starts_with("bad_request"), "{r}");
     let r = c.ask(json!({"op": "RecordAddCheck", "phone": p, "num": 99, "idx": 0}));

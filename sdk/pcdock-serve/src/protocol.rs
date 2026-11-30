@@ -9,16 +9,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::ui::Selector;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WatchRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Команда клиента. `phone` — трубка-получатель.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "op")]
+#[serde(tag = "op", deny_unknown_fields)]
 pub enum ClientMsg {
     /// Пароль. Если демон запущен с токеном, это должно быть первое сообщение клиента.
     Auth {
         token: String,
     },
     /// Список трубок.
-    List,
+    List {},
     /// Подписаться на кадры телефона. `fps` — не чаще стольких кадров в секунду (без него: все кадры),
     /// `on_change` — только кадры, отличающиеся от предыдущего, `audio` — присылать и звук. Повторный
     /// `Watch` меняет условия подписки.
@@ -30,6 +39,8 @@ pub enum ClientMsg {
         on_change: bool,
         #[serde(default)]
         audio: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<WatchRegion>,
     },
     /// Один последний кадр телефона, только этому клиенту (подписка не нужна).
     Snapshot {
@@ -272,7 +283,7 @@ pub enum ClientMsg {
         phone: u32,
     },
     /// Снимки всех идущих записей (`RecordList`).
-    RecordList,
+    RecordList {},
     /// Заменить шаги: порядок как в списке, `id: 0` новый шаг, не названные удалены.
     RecordSetSteps {
         phone: u32,
@@ -293,7 +304,7 @@ pub enum ClientMsg {
         phone: u32,
     },
     /// Состояние демона: версия, протокол, телефоны. Ответ `Health`.
-    Health,
+    Health {},
     /// Выход в сеть (`online`), локальный адрес и интерфейс.
     NetworkInfo {
         phone: u32,
@@ -632,11 +643,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_undeclared_command_fields() {
+        for command in [
+            r#"{"op":"List","typo":true}"#,
+            r#"{"op":"Snapshot","phone":1,"typo":true}"#,
+            r#"{"op":"Watch","phone":1,"region":{"x":0,"y":0,"width":1,"height":1,"typo":true}}"#,
+        ] {
+            assert!(serde_json::from_str::<ClientMsg>(command).is_err(), "{command}");
+        }
+    }
+
+    #[test]
     fn json_commands_roundtrip() {
         let msgs = vec![
-            ClientMsg::List,
-            ClientMsg::Health,
-            ClientMsg::Watch { phone: 7, fps: Some(5.0), on_change: true, audio: false },
+            ClientMsg::List {},
+            ClientMsg::Health {},
+            ClientMsg::Watch { phone: 7, fps: Some(5.0), on_change: true, audio: false, region: None },
             ClientMsg::TouchEx {
                 phone: 7,
                 cid: 0,

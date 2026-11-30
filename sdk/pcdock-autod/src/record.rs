@@ -109,6 +109,9 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
     }
 }
 

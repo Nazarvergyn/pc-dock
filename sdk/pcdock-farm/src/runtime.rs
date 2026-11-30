@@ -495,6 +495,20 @@ impl Farm {
         }
     }
 
+    /// Остановить каналы и ограничить ожидание очистки общим сроком.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) -> bool {
+        self.stop_workers();
+        let start = Instant::now();
+        while self.retiring.iter().any(|worker| !worker.is_finished()) {
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            thread::sleep(left.min(Duration::from_millis(20)));
+        }
+        self.retiring.drain(..).fold(true, |ok, worker| worker.join().is_ok() && ok)
+    }
+
     fn stop_workers(&mut self) {
         self.retiring.extend(self.slots.drain().map(|(_, slot)| slot.worker.stop()));
     }
@@ -663,7 +677,11 @@ impl Farm {
             if slot.state != state {
                 slot.state = state;
                 slot.meta.state = state;
-                out.push(FarmEvent::State { phone, state, detail: state.hint().to_string() });
+                out.push(FarmEvent::State {
+                    phone,
+                    state,
+                    detail: state.hint_for_transport(slot.meta.transport).to_string(),
+                });
             }
         }
     }

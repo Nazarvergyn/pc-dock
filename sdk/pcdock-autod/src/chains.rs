@@ -132,6 +132,7 @@ pub struct Chains {
     chains: Mutex<HashMap<String, Arc<Chain>>>,
     notify: Mutex<Option<Notify>>,
     history: History,
+    workers: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl Chains {
@@ -145,6 +146,7 @@ impl Chains {
             chains: Mutex::new(HashMap::new()),
             notify: Mutex::new(None),
             history,
+            workers: Mutex::new(Some(Vec::new())),
         }))
     }
 
@@ -221,6 +223,17 @@ impl Chains {
         }
     }
 
+    /// Запрещает новые запуски и ждёт записи отчётов и освобождения ресурсов.
+    pub fn shutdown(&self) {
+        let workers = self.workers.lock().unwrap().take();
+        self.stop_all();
+        for worker in workers.into_iter().flatten() {
+            if worker.join().is_err() {
+                log::error!("аварийное завершение рабочего потока");
+            }
+        }
+    }
+
     pub fn stop_all(&self) {
         let ids: Vec<String> = self.chains.lock().unwrap().keys().cloned().collect();
         for id in ids {
@@ -240,6 +253,9 @@ impl Chains {
     }
 
     pub fn start(self: &Arc<Self>, spec: ChainSpec) -> Result<Arc<Chain>, String> {
+        let mut lifecycle = self.workers.lock().unwrap();
+        let workers = lifecycle.as_mut().ok_or("демон завершает работу")?;
+        workers.retain(|worker| !worker.is_finished());
         let mut active = self.chains.lock().unwrap();
         if active.len() >= MAX_ACTIVE_CHAINS {
             return Err("busy: достигнут предел одновременных цепочек".into());
@@ -275,10 +291,13 @@ impl Chains {
             *c.finished.lock().unwrap() = Some((finished, status.clone()));
             me.notify(json!({"ev": "ChainEnded", "chain": c.id, "status": status}));
         });
-        if let Err(e) = spawned {
-            let _ = fs::remove_dir_all(&dir);
-            self.notify(json!({"ev": "ChainEnded", "chain": id, "status": "error"}));
-            return Err(format!("не встал поток цепочки: {e}"));
+        match spawned {
+            Ok(worker) => workers.push(worker),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                self.notify(json!({"ev": "ChainEnded", "chain": id, "status": "error"}));
+                return Err(format!("не встал поток цепочки: {e}"));
+            }
         }
         Ok(chain)
     }

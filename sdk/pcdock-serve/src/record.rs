@@ -214,6 +214,7 @@ pub fn lua_str(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
+            c if c.is_ascii_control() => o.push_str(&format!("\\{:03}", c as u32)),
             c => o.push(c),
         }
     }
@@ -236,7 +237,7 @@ pub fn step_lua(kind: &str, v: &Value) -> Result<String, String> {
     let target = v.get("target").and_then(Value::as_str).filter(|s| !s.is_empty());
     match kind {
         "tap" => match target {
-            Some(t) => Ok(format!("p:tap_on({})", lua_str(t))),
+            Some(t) => Ok(format!("click({})", lua_str(t))),
             None => Ok(format!("p:tap({}, {})", n4(need("x")?), n4(need("y")?))),
         },
         "long" => Ok(format!(
@@ -258,15 +259,14 @@ pub fn step_lua(kind: &str, v: &Value) -> Result<String, String> {
             if crate::device::button_keycode(n).is_none() {
                 return Err(format!("неизвестная кнопка {n}"));
             }
-            Ok(format!("p:button({})", lua_str(n)))
+            Ok(format!("press({})", lua_str(n)))
         }
-        "text" => Ok(format!(
-            "p:type_text({})",
-            lua_str(v.get("text").and_then(Value::as_str).ok_or("нет поля text")?)
-        )),
+        "text" => {
+            Ok(format!("type({})", lua_str(v.get("text").and_then(Value::as_str).ok_or("нет поля text")?)))
+        }
         "check" => {
             let t = target.ok_or("нет поля target")?;
-            Ok(format!("assert.truthy(p:find_one({}))", lua_str(t)))
+            Ok(format!("wait({})", lua_str(t)))
         }
         "wait" => Ok(format!("sleep({})", n4(need("seconds")?))),
         other => Err(format!("этот шаг не перевести в Lua: вид {other}")),
@@ -276,10 +276,18 @@ pub fn step_lua(kind: &str, v: &Value) -> Result<String, String> {
 /// Цель поиска элемента: сначала resource-id, затем подпись и видимый текст.
 pub fn element_target(e: &Value) -> Option<String> {
     let s = |k: &str| e.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-    s("id")
-        .map(|i| format!("id:{}", i.rsplit(":id/").next().unwrap_or(i)))
-        .or_else(|| s("desc").map(|d| format!("desc:{d}")))
-        .or_else(|| s("text").map(str::to_string))
+    s("id").map(|i| format!("id:{i}")).or_else(|| s("desc").map(|d| format!("desc:{d}"))).or_else(|| {
+        s("text").map(|text| {
+            if text.contains('|')
+                || text.trim() != text
+                || ["id:", "desc:", "desc~", "text:", "~"].iter().any(|prefix| text.starts_with(prefix))
+            {
+                format!("text:{text}")
+            } else {
+                text.to_string()
+            }
+        })
+    })
 }
 
 fn now_s() -> u64 {
@@ -416,7 +424,10 @@ impl Recording {
         for l in origin.lines() {
             lua.push_str(&format!("-- {l}\n"));
         }
-        lua.push_str(&format!("test({}, function()\n  local p = phones()[1]\n", lua_str(name)));
+        lua.push_str(&format!(
+            "test({}, function()\n  local p = phones()[1]\n  use(p and p.id)\n",
+            lua_str(name)
+        ));
         let mut problem = None;
         let mut prev = 0.0;
         for s in &self.steps {
@@ -428,11 +439,7 @@ impl Recording {
             let target = (s.kind == "tap").then(|| s.v["target"].as_str()).flatten();
             if s.kind != "wait" && s.src == "gesture" && gap >= 0.6 {
                 if let Some(target) = target {
-                    lua.push_str(&format!(
-                        "  assert.truthy(p:tap_on({}, {{timeout = {}}}))\n",
-                        lua_str(target),
-                        n4(gap.max(5.0))
-                    ));
+                    lua.push_str(&format!("  click({}, {})\n", lua_str(target), n4(gap.clamp(5.0, 600.0))));
                     prev = prev.max(s.t);
                     continue;
                 }
@@ -554,12 +561,12 @@ mod tests {
         let target =
             element_target(&json!({"id": "com.a:id/ok", "text": "обновляемый текст", "desc": "Подпись"}))
                 .unwrap();
-        assert_eq!(target, "id:ok");
+        assert_eq!(target, "id:com.a:id/ok");
         let mut record = Recording::new();
         record.add(18.0, "tap", json!({"target": target}), "gesture", None, None);
         let (lua, problem) = record.script("demo", "");
         assert!(problem.is_none());
-        assert!(lua.contains("p:tap_on(\"id:ok\", {timeout = 18})"));
+        assert!(lua.contains("click(\"id:com.a:id/ok\", 18)"));
         assert!(!lua.contains("sleep(5)"));
     }
 
@@ -575,19 +582,16 @@ mod tests {
     fn lua_is_built_quoted_and_problems_are_reported() {
         assert_eq!(
             step_lua("tap", &json!({"x": 0.1, "y": 0.2, "target": "Войти \"в\" кабинет"})).unwrap(),
-            "p:tap_on(\"Войти \\\"в\\\" кабинет\")"
+            "click(\"Войти \\\"в\\\" кабинет\")"
         );
-        assert_eq!(step_lua("button", &json!({"name": "back"})).unwrap(), "p:button(\"back\")");
-        assert_eq!(
-            step_lua("check", &json!({"target": "id:ok"})).unwrap(),
-            "assert.truthy(p:find_one(\"id:ok\"))"
-        );
+        assert_eq!(step_lua("button", &json!({"name": "back"})).unwrap(), "press(\"back\")");
+        assert_eq!(step_lua("check", &json!({"target": "id:ok"})).unwrap(), "wait(\"id:ok\")");
         assert!(step_lua("swipe", &json!({"x1": 0.1})).is_err());
         assert!(step_lua("mouse", &json!({})).unwrap_err().contains("не перевести"));
         assert_eq!(element_target(&json!({"text": "", "desc": "Ring", "id": ""})), Some("desc:Ring".into()));
         assert_eq!(
             element_target(&json!({"text": "", "desc": "", "id": "com.a:id/go"})),
-            Some("id:go".into())
+            Some("id:com.a:id/go".into())
         );
     }
 
@@ -605,21 +609,17 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(r.steps.len(), 3, "шаг {c} удалён");
-        assert_eq!(r.steps[0].lua, "p:tap_on(\"Войти\")");
+        assert_eq!(r.steps[0].lua, "click(\"Войти\")");
         assert_eq!(r.steps[1].id, 4);
         assert!(r.set_steps(&[json!({"id": 99, "t": "tap", "v": {}})]).is_err());
         let (lua, problem) = r.script("Вход", "из теста");
         assert!(problem.is_none());
         assert!(lua.starts_with("-- из теста\ntest(\"Вход\", function()"), "{lua}");
-        assert!(
-            lua.contains("  assert.truthy(p:tap_on(\"Войти\", {timeout = 5}))\n")
-                && lua.contains("  assert.truthy(p:find_one(\"Кабинет\"))\n"),
-            "{lua}"
-        );
+        assert!(lua.contains("  click(\"Войти\", 5)\n") && lua.contains("  wait(\"Кабинет\")\n"), "{lua}");
         assert!(lua.ends_with("end)\n"));
         let snap = r.snapshot(1);
         assert_eq!(snap["status"], "recording");
-        assert_eq!(snap["steps"][0]["lua"], "p:tap_on(\"Войти\")");
+        assert_eq!(snap["steps"][0]["lua"], "click(\"Войти\")");
         assert_eq!(snap["app"], "com.a");
     }
 

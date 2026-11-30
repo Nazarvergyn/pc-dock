@@ -313,6 +313,17 @@ impl<D: Send + 'static> Hub<D> {
             return self.error(id, req_id, "плохая команда: нет поля op");
         };
         if op == "Auth" {
+            if msg
+                .as_object()
+                .is_some_and(|fields| fields.keys().any(|key| !matches!(key.as_str(), "op" | "id" | "token")))
+                || !msg["token"].is_string()
+            {
+                return self.error(
+                    id,
+                    req_id,
+                    "плохая команда Auth: ожидаются op, token и необязательный id",
+                );
+            }
             let given = msg.get("token").and_then(Value::as_str).unwrap_or("");
             let role = self.0.auth_failures.lock().unwrap().check(connection.peer, Instant::now(), || {
                 let roles = self.0.roles.lock().unwrap();

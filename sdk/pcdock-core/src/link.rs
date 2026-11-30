@@ -216,6 +216,13 @@ pub enum PhoneState {
 
 impl PhoneState {
     /// Что сказать пользователю в этом состоянии (пусто, если ничего делать не нужно).
+    pub fn hint_for_transport(self, transport: Option<Transport>) -> &'static str {
+        if self == Self::NeedsAccess && transport == Some(Transport::Serial) {
+            return "Нет доступа к serial-порту. Проверьте права учётной записи и освободите порт, если он занят.";
+        }
+        self.hint()
+    }
+
     pub fn hint(self) -> &'static str {
         match self {
             Self::NeedsPermission => "Разрешите запись экрана на телефоне (диалог «Начать запись»).",

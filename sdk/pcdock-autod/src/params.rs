@@ -30,8 +30,10 @@ fn parse_default(kind: &str, raw: &str) -> Result<Value, String> {
     match kind {
         "number" => raw
             .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
             .map(|n| json!(n))
-            .map_err(|_| format!("значение по умолчанию {raw:?} не число")),
+            .ok_or_else(|| format!("значение по умолчанию {raw:?} не конечное число")),
         "boolean" => match raw {
             "true" => Ok(json!(true)),
             "false" => Ok(json!(false)),
@@ -50,8 +52,17 @@ pub fn parse_schema(source: &str) -> Result<Vec<Param>, String> {
             continue;
         };
         let bad = |what: &str| format!("строка {}: @param: {what}", n + 1);
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        if out.len() >= 64 {
+            return Err(bad("не больше 64 параметров"));
+        }
         let mut it = rest.split_whitespace();
         let name = it.next().ok_or_else(|| bad("нет имени"))?;
+        if name.len() > 64 {
+            return Err(bad("имя длиннее 64 байт"));
+        }
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             || name.starts_with(|c: char| c.is_ascii_digit())
         {
@@ -67,8 +78,9 @@ pub fn parse_schema(source: &str) -> Result<Vec<Param>, String> {
         }
         let mut rest: Vec<&str> = it.collect();
         let mut default = None;
-        if rest.first() == Some(&"=") && rest.len() >= 2 {
-            default = Some(parse_default(kind, rest[1]).map_err(|e| bad(&e))?);
+        if rest.first() == Some(&"=") {
+            let raw = rest.get(1).ok_or_else(|| bad("нет значения после ="))?;
+            default = Some(parse_default(kind, raw).map_err(|e| bad(&e))?);
             rest.drain(..2);
         }
         if out.iter().any(|p| p.name == name) {
@@ -138,7 +150,12 @@ mod tests {
         assert_eq!(s[0].description, "Сколько раз");
         assert_eq!((s[1].required, s[2].required), (false, true));
         assert!(parse_schema("-- @param x date").is_err());
-        assert!(parse_schema("-- @param x number = abc").is_err());
+        for raw in ["abc", "\"abc\"", "NaN", "inf", "1e999", ""] {
+            assert!(parse_schema(&format!("-- @param x number = {raw}")).is_err());
+        }
+        assert!(parse_schema(&format!("-- @param {} string", "a".repeat(65))).is_err());
+        let too_many = (0..65).map(|n| format!("-- @param p{n} number\n")).collect::<String>();
+        assert!(parse_schema(&too_many).is_err());
         assert!(parse_schema("-- @param x number\n-- @param x string").is_err());
         assert!(parse_schema("print(1)").unwrap().is_empty());
     }

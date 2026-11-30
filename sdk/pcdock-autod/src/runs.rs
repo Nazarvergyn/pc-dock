@@ -98,6 +98,7 @@ pub struct Runs {
     lua_memory_limit: usize,
     run_timeout: Duration,
     history: History,
+    workers: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 /// Допустимое имя вложения: без путей.
@@ -148,6 +149,7 @@ impl Runs {
             lua_memory_limit,
             run_timeout,
             history,
+            workers: Mutex::new(Some(Vec::new())),
         }))
     }
 
@@ -267,13 +269,30 @@ impl Runs {
         timeout: Option<Duration>,
         opts: RunOptions,
     ) -> Result<Arc<Run>, String> {
+        let (meta, source) = self.store.get(script_id)?;
+        self.start_source(meta, source, phones, args, only, timeout, opts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_source(
+        self: &Arc<Self>,
+        meta: crate::store::ScriptMeta,
+        source: String,
+        phones: Option<Vec<u32>>,
+        args: Value,
+        only: Option<Vec<String>>,
+        timeout: Option<Duration>,
+        opts: RunOptions,
+    ) -> Result<Arc<Run>, String> {
+        if source.len() > crate::store::MAX_SOURCE {
+            return Err("сценарий больше 1 МиБ".into());
+        }
         if args.to_string().len() > 128 * 1024 {
             return Err("параметры прогона превышают 128 КиБ".into());
         }
         if opts.exit_info.len() > MAX_EXIT_INFO_PACKAGES {
             return Err(format!("exit_info: не больше {MAX_EXIT_INFO_PACKAGES} пакетов"));
         }
-        let (meta, source) = self.store.get(script_id)?;
         let args = crate::params::apply(&crate::params::parse_schema(&source)?, &args)?;
         let known = self.backend.phones();
         let phones = if opts.serials.is_empty() {
@@ -306,6 +325,9 @@ impl Runs {
         if timeout.is_zero() || timeout > MAX_RUN_TIMEOUT {
             return Err("таймаут прогона должен быть больше нуля и не больше суток".into());
         }
+        let mut lifecycle = self.workers.lock().unwrap();
+        let workers = lifecycle.as_mut().ok_or("демон завершает работу")?;
+        workers.retain(|worker| !worker.is_finished());
         let mut active = self.runs.lock().unwrap();
         if active.len() >= MAX_ACTIVE_RUNS {
             return Err("busy: достигнут предел одновременных прогонов".into());
@@ -364,10 +386,13 @@ impl Runs {
                 *r.finished.lock().unwrap() = Some((finished, report.status.clone()));
                 me.notify(json!({"ev": "RunEnded", "run": r.id, "status": report.status}));
             });
-        if let Err(e) = spawned {
-            let _ = fs::remove_dir_all(&dir);
-            self.notify(json!({"ev": "RunEnded", "run": id, "status": "error"}));
-            return Err(format!("не встал поток прогона: {e}"));
+        match spawned {
+            Ok(worker) => workers.push(worker),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                self.notify(json!({"ev": "RunEnded", "run": id, "status": "error"}));
+                return Err(format!("не встал поток прогона: {e}"));
+            }
         }
         Ok(run)
     }
@@ -461,6 +486,17 @@ impl Runs {
     }
 
     /// Останавливает все идущие прогоны (при выходе демона).
+    /// Запрещает новые запуски и ждёт записи отчётов и освобождения ресурсов.
+    pub fn shutdown(&self) {
+        let workers = self.workers.lock().unwrap().take();
+        self.stop_all();
+        for worker in workers.into_iter().flatten() {
+            if worker.join().is_err() {
+                log::error!("аварийное завершение рабочего потока");
+            }
+        }
+    }
+
     pub fn stop_all(&self) {
         for r in self.runs.lock().unwrap().values() {
             r.stop.store(true, Ordering::SeqCst);

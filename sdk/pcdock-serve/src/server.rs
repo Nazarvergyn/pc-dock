@@ -168,13 +168,6 @@ pub struct Serve {
     hub: Hub<ClientState>,
 }
 
-fn watch_region(value: Option<&Value>) -> Result<Region, String> {
-    let Some(value) = value.filter(|v| !v.is_null()) else { return Ok(Region::default()) };
-    let number = |key| value[key].as_f64().unwrap_or(f64::NAN) as f32;
-    Region::new(number("x"), number("y"), number("width"), number("height"))
-        .ok_or_else(|| "region: x, y, width, height должны задавать область в долях экрана".into())
-}
-
 fn to_value(msg: &ServerMsg) -> Value {
     serde_json::to_value(msg).unwrap_or_else(|_| json!({"ev": "Error", "detail": "encode"}))
 }
@@ -559,7 +552,7 @@ impl Shared {
     fn phone_with_error(&self, i: &pcdock_farm::PhoneInfo) -> Value {
         let mut v = phone_json(i);
         if i.state != PhoneState::Ready {
-            let hint = i.state.hint();
+            let hint = i.state.hint_for_transport(i.transport);
             let last = self
                 .errors
                 .lock()
@@ -693,7 +686,10 @@ impl Handler<ClientState> for Handle {
         if !role_allows(&role, op) {
             return hub.error(client, id, format!("роль {role} не разрешает команду {op}"));
         }
-        let region = if op == "Watch" { watch_region(msg.get("region")) } else { Ok(Region::default()) };
+        let mut msg = msg;
+        if let Some(object) = msg.as_object_mut() {
+            object.remove("id");
+        }
         let msg: ClientMsg = match serde_json::from_value(msg) {
             Ok(m) => m,
             Err(e) => return hub.error(client, id, format!("плохая команда: {e}")),
@@ -702,7 +698,7 @@ impl Handler<ClientState> for Handle {
         let fail = |detail: String| hub.error(client, id, detail);
         match msg {
             ClientMsg::Auth { .. } => reply(ServerMsg::Authed),
-            ClientMsg::List => {
+            ClientMsg::List {} => {
                 let info = self.shared.daemon.lock().unwrap().phones_info();
                 let phones = info.iter().map(|i| i.id).collect();
                 let details = info.iter().map(|i| self.shared.phone_with_error(i)).collect();
@@ -745,7 +741,7 @@ impl Handler<ClientState> for Handle {
                 Ok(()) => self.shared.record_reply(hub, client, id, phone),
                 Err(e) => fail(e),
             },
-            ClientMsg::RecordList => {
+            ClientMsg::RecordList {} => {
                 let records =
                     self.shared.records.lock().unwrap().iter().map(|(p, a)| a.rec.snapshot(*p)).collect();
                 reply(ServerMsg::RecordList { records })
@@ -837,7 +833,7 @@ impl Handler<ClientState> for Handle {
                 }
                 None => fail(format!("not_found: нет записи телефона {phone}")),
             },
-            ClientMsg::Health => {
+            ClientMsg::Health {} => {
                 let info = self.shared.daemon.lock().unwrap().phones_info();
                 reply(ServerMsg::Health {
                     server: format!("pcdockd/{}", env!("CARGO_PKG_VERSION")),
@@ -846,7 +842,12 @@ impl Handler<ClientState> for Handle {
                     errors: self.shared.errors.lock().unwrap().iter().cloned().collect(),
                 })
             }
-            ClientMsg::Watch { phone, fps, on_change, audio } => {
+            ClientMsg::Watch { phone, fps, on_change, audio, region } => {
+                let region = region.map_or(Ok(Region::default()), |r| {
+                    Region::new(r.x, r.y, r.width, r.height).ok_or_else(|| {
+                        "region: x, y, width, height должны задавать область в долях экрана".to_string()
+                    })
+                });
                 let region = match region {
                     Ok(region) => region,
                     Err(e) => return fail(e),
@@ -1198,7 +1199,7 @@ impl Handle {
             return fail("компаньон работает по USB-аксессуару (AOA); по ADB эта команда недоступна".into());
         }
         if companion.is_some() && info.state != PhoneState::Ready {
-            let hint = info.state.hint();
+            let hint = info.state.hint_for_transport(info.transport);
             return fail(format!(
                 "компаньон недоступен: телефон в состоянии {}{}{}",
                 state_name(info.state),
@@ -1705,7 +1706,7 @@ fn map_input(msg: ClientMsg) -> Result<(PhoneId, InputCmd), String> {
             (phone, InputCmd::SetStream { video, audio, max_fps: 0 })
         }
         ClientMsg::Auth { .. }
-        | ClientMsg::List
+        | ClientMsg::List {}
         | ClientMsg::Watch { .. }
         | ClientMsg::Unwatch { .. }
         | ClientMsg::Snapshot { .. }
@@ -1727,12 +1728,12 @@ fn map_input(msg: ClientMsg) -> Result<(PhoneId, InputCmd), String> {
         | ClientMsg::ScreenState { .. }
         | ClientMsg::Button { .. }
         | ClientMsg::NetworkInfo { .. }
-        | ClientMsg::Health
+        | ClientMsg::Health {}
         | ClientMsg::RecordStart { .. }
         | ClientMsg::RecordPause { .. }
         | ClientMsg::RecordStop { .. }
         | ClientMsg::RecordState { .. }
-        | ClientMsg::RecordList
+        | ClientMsg::RecordList {}
         | ClientMsg::RecordSetSteps { .. }
         | ClientMsg::RecordScreen { .. }
         | ClientMsg::RecordAddCheck { .. }

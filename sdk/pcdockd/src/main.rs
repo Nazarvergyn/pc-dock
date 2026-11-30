@@ -160,16 +160,12 @@ fn parse_touch_rotation(s: &str) -> Result<(String, u8), String> {
 
 fn main() {
     let args = Args::parse();
-    if std::env::var("RUST_LOG").is_err() {
-        let level = match args.verbose {
-            0 => "info",
-            1 => "debug",
-            _ => "trace",
-        };
-        // SAFETY: однопоточный старт, гонок нет.
-        unsafe { std::env::set_var("RUST_LOG", level) };
-    }
-    env_logger::init();
+    let level = match args.verbose {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).init();
     let token = args.token.clone().or_else(|| std::env::var("PCDOCK_TOKEN").ok()).filter(|t| !t.is_empty());
     if token.is_none()
         && args.role_tokens.is_empty()

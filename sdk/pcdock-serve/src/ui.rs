@@ -53,6 +53,7 @@ pub fn parse_dump_with_screen(xml: &str, screen: Option<(i32, i32)>) -> Result<U
     let mut reader = Reader::from_str(xml);
     let mut tree = UiTree::default();
     let mut in_tree = false;
+    let mut cached_size = None;
     loop {
         match reader.read_event().map_err(|e| format!("XML дерева экрана: {e}"))? {
             Event::Start(event) if !in_tree && event.name().as_ref() == b"hierarchy" => {
@@ -62,6 +63,17 @@ pub fn parse_dump_with_screen(xml: &str, screen: Option<(i32, i32)>) -> Result<U
                     .and_then(|v| v.normalized_value(XmlVersion::Implicit1_0).ok()?.parse::<u8>().ok())
                     .filter(|&rotation| rotation <= 3)
                     .unwrap_or(0);
+                let dimension = |key| {
+                    event
+                        .try_get_attribute(key)
+                        .ok()
+                        .flatten()
+                        .and_then(|attr| {
+                            attr.normalized_value(XmlVersion::Implicit1_0).ok()?.parse::<i32>().ok()
+                        })
+                        .filter(|&size| size > 0)
+                };
+                cached_size = dimension("width").zip(dimension("height"));
             }
             Event::Empty(event) if !in_tree && event.name().as_ref() == b"hierarchy" => break,
             Event::Start(event) | Event::Empty(event) if in_tree && event.name().as_ref() == b"node" => {
@@ -95,7 +107,7 @@ pub fn parse_dump_with_screen(xml: &str, screen: Option<(i32, i32)>) -> Result<U
         }
     }
     let first = tree.nodes.first().ok_or("на экране нет элементов (экран выключен или защищён от съёмки)")?;
-    (tree.width, tree.height) = screen.unwrap_or((first.bounds[2], first.bounds[3]));
+    (tree.width, tree.height) = cached_size.or(screen).unwrap_or((first.bounds[2], first.bounds[3]));
     Ok(tree)
 }
 
@@ -302,6 +314,16 @@ mod tests {
         assert_eq!(t.nodes[1].text, "Войти & продолжить");
         assert_eq!(t.nodes[1].bounds, [100, 1000, 900, 1200]);
         assert!(parse_dump("ERROR: null root node returned by UiTestAutomationBridge.").is_err());
+    }
+
+    #[test]
+    fn cached_tree_uses_geometry_from_the_same_snapshot() {
+        let xml = r#"<hierarchy rotation="1" width="1600" height="900">
+          <node text="OK" bounds="[400,200][1200,800]"/>
+        </hierarchy>"#;
+        let tree = parse_dump_with_screen(xml, Some((900, 1600))).unwrap();
+        assert_eq!((tree.width, tree.height, tree.rotation), (1600, 900, 1));
+        assert_eq!(tree.nodes[0].to_json(&tree)["x"], 0.5);
     }
 
     #[test]
