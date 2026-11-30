@@ -16,10 +16,17 @@ object Hidden {
         val atClass = Class.forName("android.app.ActivityThread")
         val ctor = atClass.getDeclaredConstructor().apply { isAccessible = true }
         val thread = ctor.newInstance()
-        atClass.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }.set(null, thread)
+        val current = atClass.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }
+        val getContext = atClass.getDeclaredMethod("getSystemContext")
         atClass.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(thread, true)
-        val system = atClass.getDeclaredMethod("getSystemContext").invoke(thread) as Context
-        ShellContext(system)
+        val previous = current.get(null)
+        current.set(null, thread)
+        try {
+            ShellContext(getContext.invoke(thread) as Context)
+        } catch (e: Throwable) {
+            runCatching { current.set(null, previous) }.exceptionOrNull()?.let(e::addSuppressed)
+            throw e
+        }
     }
 
     /** Системный контекст с именем пакета shell. */

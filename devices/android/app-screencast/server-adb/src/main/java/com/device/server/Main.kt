@@ -61,8 +61,13 @@ object Main {
             onConfig = { rate, ch -> link?.sendControl(Messages.audioConfig(rate, ch).encode()) },
             onAudio = { pcm, pts -> link?.offerAudio(Messages.audioFrame(pcm, pts).encode()) },
             onUnavailable = { why ->
-                link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio unavailable: $why").encode())
-                audioOn = false
+                val source = link
+                events.add {
+                    if (link === source) {
+                        source?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio unavailable: $why").encode())
+                        audioOn = false
+                    }
+                }
             },
         )
 
@@ -104,50 +109,83 @@ object Main {
         }
 
         private fun attach(socket: LocalSocket) {
-            link?.close("новое соединение")
-            val l = TcpLink(socket.inputStream, socket.outputStream, socket, this)
-            link = l
-            Log.i(TAG, "ПК подключён, жду HELLO")
-            l.start()
+            val attached = java.util.concurrent.CountDownLatch(1)
+            events.add {
+                try {
+                    link?.let { previous ->
+                        previous.close("новое соединение")
+                        resetSession(previous, "новое соединение")
+                    }
+                    val l = TcpLink(socket, this)
+                    link = l
+                    Log.i(TAG, "ПК подключён, жду HELLO")
+                    l.start()
+                } catch (e: Exception) {
+                    socket.close()
+                    throw e
+                } finally {
+                    attached.countDown()
+                }
+            }
+            attached.await()
         }
 
-        override fun onPacket(packet: Packet) {
+        private val inputSlots = java.util.concurrent.Semaphore(64)
+
+        private fun postInput(source: HostLink, size: Int, limit: Int, process: () -> Unit) {
+            if (source.isClosed) return
+            if (size > limit || !inputSlots.tryAcquire()) {
+                source.close("превышен лимит входящих пакетов")
+                return
+            }
             events.add {
+                try {
+                    if (link === source && !source.isClosed) process()
+                } finally {
+                    inputSlots.release()
+                }
+            }
+        }
+
+        override fun onPacket(source: HostLink, packet: Packet) {
+            postInput(source, packet.payload.size, 16 * 1024 + 4) {
                 when (packet.type) {
                     Proto.T_HELLO -> onHello()
-                    Proto.T_PING -> link?.sendControl(Messages.pong(packet.payload).encode())
+                    Proto.T_PING -> source.sendControl(Messages.pong(packet.payload).encode())
                     Proto.T_SET_STREAM -> Messages.parseSetStream(packet.payload)?.let { onSetStream(it) }
                     Proto.T_REQUEST_FRAME -> capture.resend()
                     Proto.T_WAKE -> injector.wake()
-                    // Звук и побудка — отдельные шаги.
                     else -> {}
                 }
             }
         }
 
-        override fun onHid(cmd: HidCommand) {
-            events.add {
-                if (cmd.request != 57) return@add
+        override fun onHid(source: HostLink, cmd: HidCommand) {
+            if (cmd.request != 57) return
+            postInput(source, cmd.payload.size, 1024) {
                 val unsupported = injector.handle(cmd.hidId, cmd.payload)
                 if (unsupported != null) {
                     Log.w(TAG, "Ввод не поддержан: $unsupported")
-                    link?.sendControl(
+                    source.sendControl(
                         Messages.status(Proto.STATUS_INPUT_UNSUPPORTED, "input unsupported: $unsupported").encode(),
                     )
                 }
             }
         }
 
-        override fun onClosed(reason: String) {
-            events.add {
-                Log.i(TAG, "Канал закрыт: $reason")
-                injector.releaseAll()
-                capture.stop()
-                audio.stop()
-                audioOn = false
-                videoOn = false
-                link = null
-            }
+        override fun onClosed(source: HostLink, reason: String) {
+            events.add { resetSession(source, reason) }
+        }
+
+        private fun resetSession(source: HostLink, reason: String) {
+            if (link !== source) return
+            Log.i(TAG, "Канал закрыт: $reason")
+            link = null
+            audioOn = false
+            videoOn = false
+            capture.stop()
+            audio.stop()
+            injector.releaseAll()
         }
 
         private fun onSetStream(st: com.device.media.SetStream) {
@@ -156,7 +194,10 @@ object Main {
             capture.maxFps = st.maxFps
             if (st.audio && !audioOn) {
                 audioOn = true
-                audio.start()
+                if (!audio.start()) {
+                    audioOn = false
+                    link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio is stopping").encode())
+                }
             } else if (!st.audio && audioOn) {
                 audioOn = false
                 audio.stop()

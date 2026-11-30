@@ -1,5 +1,6 @@
 package com.device.server
 
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
@@ -10,35 +11,62 @@ data class DisplayState(val width: Int, val height: Int, val dpi: Int, val rotat
 
 /**
  * Состояние основного дисплея через закрытый `DisplayManagerGlobal.getDisplayInfo` (рефлексия,
- * `Method` кэшируется). Размеры уже в текущей ориентации.
+ * поля и метод кэшируются). Размеры уже в текущей ориентации.
  */
 class ScreenInfo {
     private val hidden by lazy {
         runCatching {
             val cls = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val global = cls.getDeclaredMethod("getInstance").invoke(null)!!
-            global to cls.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
+            val method = cls.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
+            val info = method.returnType
+            HiddenDisplay(
+                global, method, info.getField("logicalWidth"), info.getField("logicalHeight"),
+                info.getField("logicalDensityDpi"), info.getField("rotation"),
+            )
         }
     }
     private val displayManager by lazy { Hidden.displayManager(Hidden.context()) }
     private val fallbackLogged = AtomicBoolean()
 
-    fun current(): DisplayState = displayState(::readHidden) { cause ->
-        if (fallbackLogged.compareAndSet(false, true)) {
-            Log.w("PcDockServer", "DisplayManagerGlobal недоступен, пробую получить размеры через Display", cause)
+    private class HiddenDisplay(
+        val global: Any,
+        val method: java.lang.reflect.Method,
+        val width: java.lang.reflect.Field,
+        val height: java.lang.reflect.Field,
+        val dpi: java.lang.reflect.Field,
+        val rotation: java.lang.reflect.Field,
+    )
+
+    private var cached: DisplayState? = null
+    private var refreshedAt = 0L
+
+    @Synchronized
+    fun current(): DisplayState {
+        val now = SystemClock.elapsedRealtime()
+        cached?.takeIf { now - refreshedAt < 100 }?.let { return it }
+        return displayState(::readHidden) { cause ->
+            if (fallbackLogged.compareAndSet(false, true)) {
+                Log.w("PcDockServer", "DisplayManagerGlobal недоступен, пробую получить размеры через Display", cause)
+            }
+            readPublic()
+        }.also {
+            cached = it
+            refreshedAt = SystemClock.elapsedRealtime()
         }
-        readPublic()
+    }
+
+    @Synchronized
+    fun invalidate() {
+        cached = null
     }
 
     private fun readHidden(): DisplayState {
-        val (global, getInfo) = hidden.getOrThrow()
-        val info = getInfo.invoke(global, 0)!!
-        val c = info.javaClass
+        val reader = hidden.getOrThrow()
+        val info = reader.method.invoke(reader.global, 0)!!
         return DisplayState(
-            width = c.getField("logicalWidth").getInt(info),
-            height = c.getField("logicalHeight").getInt(info),
-            dpi = c.getField("logicalDensityDpi").getInt(info),
-            rotation = c.getField("rotation").getInt(info),
+            reader.width.getInt(info), reader.height.getInt(info),
+            reader.dpi.getInt(info), reader.rotation.getInt(info),
         )
     }
 

@@ -7,23 +7,21 @@ import kotlin.test.assertNull
 
 class MusicVolumeTest {
     @Test
-    fun restoresVolumeAfterTheServiceInstanceIsRecreated() {
-        var volume = 7
-        var saved: Int? = null
-        fun newService() = MusicVolume({ volume }, { volume = it }, { saved }, { saved = it; true })
-        newService().mute()
-        assertEquals(0, volume)
-        assertEquals(7, saved)
-        newService().restore()
+    fun restoresVolumeSavedByAnOlderVersion() {
+        var volume = 0
+        var saved: Int? = 7
+        val music = MusicVolume({ volume = it }, { saved }, { saved = null; true })
+        music.restore()
         assertEquals(7, volume)
         assertNull(saved)
+        volume = 4
+        music.restore()
+        assertEquals(4, volume)
     }
 
     @Test
-    fun storageFailurePreventsMuting() {
-        var volume = 7
-        val music = MusicVolume({ volume }, { volume = it }, { null }, { false })
-        assertFailsWith<IllegalStateException> { music.mute() }
-        assertEquals(7, volume)
+    fun failedCleanupCanBeRetried() {
+        val music = MusicVolume({}, { 7 }, { false })
+        assertFailsWith<IllegalStateException> { music.restore() }
     }
 }

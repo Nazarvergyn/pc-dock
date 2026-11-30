@@ -34,6 +34,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Живёт постоянно: держит MediaProjection (диалог захвата нужен один раз), сам подхватывает USB-аксессуар
@@ -59,6 +64,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         private const val USB_POLL_MS = 1000L
         private const val HOST_SILENT_MS = 6000L
         private const val IDLE_FRAME_INTERVAL_MS = 1000L
+        private const val MAX_COMMAND_PAYLOAD = 16 * 1024 + 4
         private const val NAME = "pcdock-android/1.0"
     }
 
@@ -91,14 +97,17 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     private lateinit var usbManager: UsbManager
     private lateinit var displayManager: DisplayManager
     private var captureThread: HandlerThread? = null
-    private val commandExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-    private var handler: Handler? = null
+    private val packetSlots = Semaphore(64)
+    private val commandExecutor = ThreadPoolExecutor(
+        1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(16),
+    )
+    @Volatile private var handler: Handler? = null
     private var receiverRegistered = false
     private var displayListenerRegistered = false
     private var permissionRequested = false
 
     // Состояние сессии
-    private var link: HostLink? = null
+    @Volatile private var link: HostLink? = null
     private var sessionActive = false
     private var lastHostRx = 0L
     private var stream = StreamConfig()
@@ -113,24 +122,19 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     private var pendingImage: Image? = null
     private var trailingScheduled = false
 
-    // Звук: захват через ту же проекцию + глушим локальный вывод, как будто мы колонка
+    // Звук захватывается через ту же проекцию без изменения системной громкости.
     private var audioCapture: AudioCapture? = null
     private val musicVolume by lazy {
         val manager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val prefs = getSharedPreferences("audio_capture", Context.MODE_PRIVATE)
         val key = "previous_music_volume"
         MusicVolume(
-            { manager.getStreamVolume(AudioManager.STREAM_MUSIC) },
             { manager.setStreamVolume(AudioManager.STREAM_MUSIC, it, 0) },
             { prefs.getInt(key, -1).takeIf { it >= 0 } },
-            { value ->
-                val editor = prefs.edit()
-                if (value == null) editor.remove(key) else editor.putInt(key, value)
-                editor.commit()
-            },
+            { prefs.edit().remove(key).commit() },
         )
     }
-    private var audioActive = false
+    @Volatile private var audioActive = false
     private var audioFramesSent = 0L
 
     // Экран не гаснет, пока идёт док-сессия: иначе при блокировке нечего захватывать
@@ -578,36 +582,34 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "no projection").encode())
             return
         }
-        // Глушим локальный вывод, как будто мы внешняя колонка. Захват идёт до громкости,
-        // поэтому данные продолжают идти, а из динамика тихо. Громкость вернём при остановке.
-        try {
-            musicVolume.mute()
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось приглушить музыку: $e")
-        }
-        val cap = AudioCapture(projection, object : AudioCapture.Listener {
+        val source = link ?: return
+        lateinit var cap: AudioCapture
+        cap = AudioCapture(projection, object : AudioCapture.Listener {
             override fun onPcm(data: ByteArray, ptsUs: Long) {
-                val l = link ?: return
-                if (!canDeliverAudio()) return
-                l.offerAudio(Messages.audioFrame(data, ptsUs).encode())
+                if (source.isClosed || !canDeliverAudio()) return
+                source.offerAudio(Messages.audioFrame(data, ptsUs).encode())
                 audioFramesSent++
             }
 
             override fun onError(message: String) {
                 Log.w(TAG, "Звук: $message")
                 handler?.post {
-                    link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, message).encode())
+                    if (audioCapture !== cap) return@post
+                    source.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, message).encode())
                     stopAudio()
                     stream.audio = false
                 }
             }
         })
+        audioCapture = cap
         if (!cap.start()) {
-            stopAudio()
             stream.audio = false
             return
         }
-        audioCapture = cap
+        if (source.isClosed) {
+            stopAudio()
+            return
+        }
         audioActive = true
         link?.sendControl(Messages.audioConfig(AudioCapture.SAMPLE_RATE, AudioCapture.CHANNELS).encode())
         Log.d(TAG, "Звук включён: PCM ${AudioCapture.SAMPLE_RATE} Гц стерео")
@@ -617,7 +619,6 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         audioCapture?.stop()
         audioCapture = null
         audioActive = false
-        restoreMusicVolume()
     }
 
     private fun restoreMusicVolume() {
@@ -771,18 +772,28 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     // HostLink.Listener (вызывается из потоков каналов)
-    override fun onPacket(packet: Packet) {
-        handler?.post { handlePacket(packet) }
+    override fun onPacket(source: HostLink, packet: Packet) {
+        if (source.isClosed) return
+        if (packet.payload.size > MAX_COMMAND_PAYLOAD || !packetSlots.tryAcquire()) {
+            source.close("превышен лимит входящих пакетов")
+            return
+        }
+        val posted = handler?.post {
+            try {
+                if (link === source && !source.isClosed) handlePacket(packet)
+            } finally {
+                packetSlots.release()
+            }
+        } ?: false
+        if (!posted) {
+            packetSlots.release()
+            source.close("обработчик пакетов остановлен")
+        }
     }
 
-    /** HID-команда из ADB-канала: перевод во ввод — следующим шагом (accessibility-мост). */
-    override fun onHid(cmd: HidCommand) {
-        Log.d(TAG, "HID по ADB: request=${cmd.request} id=${cmd.hidId} ${cmd.payload.size}Б (мост ввода — todo)")
-    }
-
-    override fun onClosed(reason: String) {
+    override fun onClosed(source: HostLink, reason: String) {
         handler?.post {
-            if (link?.isClosed == true) {
+            if (link === source) {
                 Log.w(TAG, "USB отключён: $reason (кадров отправлено=$framesSent)")
                 stopAudio()
                 releaseDockWakeLock()
@@ -848,9 +859,15 @@ class ScreenCaptureService : Service(), HostLink.Listener {
                 reactivateIfPaused("COMMAND")
                 val (req, body) = Messages.parseCommand(p.payload) ?: return
                 // Команды выполняются вне потока приёма: запуск приложения или список пакетов могут занять время.
-                commandExecutor.execute {
-                    val r = PhoneCommands.run(this, body)
-                    l.sendControl(Messages.commandResult(req, r.ok, r.body).encode())
+                try {
+                    commandExecutor.execute {
+                        if (!l.isClosed) {
+                            val r = PhoneCommands.run(this, body)
+                            l.sendControl(Messages.commandResult(req, r.ok, r.body).encode())
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    l.sendControl(Messages.commandResult(req, false, "очередь команд занята").encode())
                 }
             }
 
@@ -975,6 +992,8 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         running = false
         isRunning = false
         projectionAlive = false
+        link?.close("service destroyed")
+        commandExecutor.shutdownNow()
         stopAudio()
         releaseDockWakeLock()
         if (displayListenerRegistered) displayManager.unregisterDisplayListener(displayListener)
@@ -984,7 +1003,6 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             } catch (_: IllegalArgumentException) {
             }
         }
-        link?.close("service destroyed")
         pendingImage?.close()
         imageReader?.setOnImageAvailableListener(null, null)
         virtualDisplay?.release()

@@ -57,7 +57,10 @@ class Capture(
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId == Display.DEFAULT_DISPLAY) refreshGeometry()
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                screen.invalidate()
+                refreshGeometry()
+            }
         }
     }
 

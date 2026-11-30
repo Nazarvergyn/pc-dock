@@ -1,20 +1,14 @@
 package com.device.media
 
+/** Возвращает громкость, которую сохранила предыдущая версия компаньона. */
 internal class MusicVolume(
-    private val read: () -> Int,
     private val set: (Int) -> Unit,
     private val load: () -> Int?,
-    private val save: (Int?) -> Boolean,
+    private val clear: () -> Boolean,
 ) {
-    fun mute() {
-        restore()
-        check(save(read())) { "Не удалось сохранить громкость музыки" }
-        set(0)
-    }
-
     fun restore() {
         val volume = load() ?: return
         set(volume)
-        check(save(null)) { "Не удалось очистить сохранённую громкость музыки" }
+        check(clear()) { "Не удалось очистить сохранённую громкость музыки" }
     }
 }

@@ -35,13 +35,13 @@ class AudioCapture(
     }
 
     private val tag = "DeviceMedia"
-    private var record: AudioRecord? = null
     private var thread: Thread? = null
-    @Volatile
-    private var running = false
+    private var stopping = false
 
+    @Synchronized
     fun start(): Boolean {
-        if (running) return true
+        if (thread != null) return !stopping
+        stopping = false
         try {
             val capture = AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -56,95 +56,95 @@ class AudioCapture(
             val minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT
             )
-            if (minBuf <= 0) {
-                listener.onError("AudioRecord.getMinBufferSize вернул $minBuf")
-                return false
-            }
+            check(minBuf > 0) { "AudioRecord.getMinBufferSize вернул $minBuf" }
             val rec = AudioRecord.Builder()
                 .setAudioPlaybackCaptureConfig(capture)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(maxOf(minBuf * 4, FRAME_BYTES * 4))
                 .build()
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                listener.onError("AudioRecord не инициализирован")
-                try {
-                    rec.release()
-                } catch (_: Exception) {
+            var handedOff = false
+            try {
+                check(rec.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord не инициализирован" }
+                rec.startRecording()
+                check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord не начал запись" }
+                val worker = Thread({ readLoop(rec) }, "audio-capture")
+                thread = worker
+                worker.start()
+                handedOff = true
+            } finally {
+                if (!handedOff) {
+                    thread = null
+                    release(rec)
                 }
-                return false
             }
-            rec.startRecording()
-            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                listener.onError("AudioRecord не начал запись")
-                try {
-                    rec.stop()
-                } catch (_: Exception) {
-                }
-                rec.release()
-                return false
-            }
-            record = rec
-            running = true
-            thread = Thread({ readLoop() }, "audio-capture").also { it.start() }
             Log.d(tag, "Захват звука запущен: PCM $SAMPLE_RATE Гц стерео, кадр ${FRAME_BYTES}Б")
             return true
-        } catch (e: SecurityException) {
-            listener.onError("нет разрешения на захват звука: ${e.message}")
-            return false
         } catch (e: Exception) {
             listener.onError("не удалось запустить захват звука: $e")
             return false
         }
     }
 
-    private fun readLoop() {
-        val buf = ByteArray(FRAME_BYTES)
+    private fun readLoop(rec: AudioRecord) {
+        var failure: String? = null
         try {
-            while (running) {
-                val rec = record ?: break
-                var off = 0
-                while (off < buf.size && running) {
-                    val n = rec.read(buf, off, buf.size - off)
-                    if (n < 0) {
-                        val msg = when (n) {
-                            AudioRecord.ERROR_INVALID_OPERATION -> "invalid operation"
-                            AudioRecord.ERROR_BAD_VALUE -> "bad value"
-                            AudioRecord.ERROR_DEAD_OBJECT -> "dead object"
-                            else -> "код $n"
-                        }
-                        listener.onError("AudioRecord.read вернул $msg")
-                        return
-                    }
-                    if (n == 0) break
-                    off += n
+            val buf = ByteArray(FRAME_BYTES)
+            val worker = Thread.currentThread()
+            var offset = 0
+            while (!worker.isInterrupted) {
+                val n = rec.read(buf, offset, buf.size - offset, AudioRecord.READ_NON_BLOCKING)
+                check(n >= 0) { "AudioRecord.read вернул $n" }
+                if (n == 0) {
+                    Thread.sleep(5)
+                    continue
                 }
-                if (off > 0) {
-                    val ptsUs = SystemClock.elapsedRealtimeNanos() / 1000
-                    listener.onPcm(if (off == buf.size) buf.copyOf() else buf.copyOf(off), ptsUs)
+                offset += n
+                if (offset == buf.size && !worker.isInterrupted) {
+                    listener.onPcm(buf.copyOf(), SystemClock.elapsedRealtimeNanos() / 1000)
+                    offset = 0
                 }
             }
+        } catch (_: InterruptedException) {
+            // Остановка записи.
         } catch (e: Exception) {
-            if (running) listener.onError("сбой чтения звука: $e")
+            if (!Thread.currentThread().isInterrupted) failure = "сбой чтения звука: $e"
         } finally {
             try {
-                record?.stop()
-            } catch (_: Exception) {
+                release(rec)
+            } finally {
+                synchronized(this) { thread = null }
             }
+        }
+        failure?.let(listener::onError)
+    }
+
+    private fun release(rec: AudioRecord) {
+        try {
+            rec.stop()
+        } catch (e: Exception) {
+            Log.d(tag, "Остановка AudioRecord: $e")
+        } finally {
             try {
-                record?.release()
-            } catch (_: Exception) {
+                rec.release()
+            } catch (e: Exception) {
+                Log.w(tag, "Освобождение AudioRecord: $e")
             }
-            record = null
         }
     }
 
     fun stop() {
-        running = false
-        try {
-            record?.stop()
-        } catch (_: Exception) {
+        val worker = synchronized(this) {
+            thread?.also {
+                stopping = true
+                it.interrupt()
+            }
         }
-        thread?.interrupt()
-        thread = null
+        if (worker != null && worker !== Thread.currentThread()) {
+            try {
+                worker.join(500)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 }
