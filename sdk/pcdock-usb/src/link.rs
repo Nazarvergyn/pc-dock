@@ -89,8 +89,7 @@ impl UsbLink {
         let s = self.dock.session();
         let r = match cmd {
             InputCmd::DeviceEnable { kind, on } => {
-                s.device_enable(*kind, *on);
-                Ok(())
+                s.device_enable(*kind, *on).map_err(|e| e.to_string())
             }
             InputCmd::Touch { cid, phase, x, y, width, height, pressure } => {
                 let mut pt = TouchPoint::new(*cid, *phase, *x, *y);
@@ -112,26 +111,21 @@ impl UsbLink {
             InputCmd::ScrollH { ticks } => s.scroll_h(*ticks).map_err(|e| e.to_string()),
             InputCmd::Key { usage, down } => s.key(*usage, *down).map_err(|e| e.to_string()),
             InputCmd::ReleaseAll => {
-                s.release_all();
-                Ok(())
+                s.release_all().map_err(|e| e.to_string())
             }
             InputCmd::RequestFrame => {
-                s.request_frame();
-                Ok(())
+                s.request_frame().map_err(|e| e.to_string())
             }
             InputCmd::Wake => {
-                s.wake();
-                Ok(())
+                s.wake().map_err(|e| e.to_string())
             }
             InputCmd::Command { req, body } => {
-                s.command(*req, body);
-                Ok(())
+                s.command(*req, body).map_err(|e| e.to_string())
             }
             InputCmd::SetStream { video, audio, max_fps } => {
                 let st =
                     SetStream { video: *video, audio: *audio, max_fps: *max_fps, ..SetStream::default() };
-                s.set_stream(st);
-                Ok(())
+                s.set_stream(st).map_err(|e| e.to_string())
             }
         };
         r.map_err(|e| LinkError::Fatal(e.to_string()))
@@ -270,7 +264,7 @@ impl UsbDiscovery {
                             }
                         })
                         .ok();
-                    Some(Hotplug { changed, stop, thread, _registration: registration })
+                    thread.map(|worker| Hotplug { changed, stop, thread: Some(worker), _registration: registration })
                 }
                 Err(_) => None,
             }
@@ -280,20 +274,9 @@ impl UsbDiscovery {
         Ok(Self { ctx, vendor_ids, serials: Default::default(), hotplug })
     }
 
-    /// Работают ли события подключения (иначе остаётся только опрос по таймеру).
-    pub fn has_hotplug(&self) -> bool {
-        self.hotplug.is_some()
-    }
-}
-
-impl pcdock_core::link::Discovery for UsbDiscovery {
-    fn changed(&mut self) -> bool {
-        self.hotplug.as_ref().is_some_and(|h| h.changed.swap(false, std::sync::atomic::Ordering::SeqCst))
-    }
-
-    fn scan(&mut self) -> Vec<pcdock_core::link::Sighting> {
+    pub fn try_scan(&mut self) -> Result<Vec<pcdock_core::link::Sighting>, crate::Error> {
         use pcdock_core::link::{Sighting, Transport};
-        let Ok(found) = crate::scan(&self.ctx, &self.vendor_ids) else { return Vec::new() };
+        let found = crate::scan(&self.ctx, &self.vendor_ids)?;
         let key = |device: &rusb::Device<rusb::Context>, info: &crate::PhoneInfo| {
             (info.port.clone(), info.vid, info.pid, device.address())
         };
@@ -313,7 +296,22 @@ impl pcdock_core::link::Discovery for UsbDiscovery {
                 issue: entry.issue,
             });
         }
-        out
+        Ok(out)
+    }
+
+    /// Работают ли события подключения (иначе остаётся только опрос по таймеру).
+    pub fn has_hotplug(&self) -> bool {
+        self.hotplug.is_some()
+    }
+}
+
+impl pcdock_core::link::Discovery for UsbDiscovery {
+    fn changed(&mut self) -> bool {
+        self.hotplug.as_ref().is_some_and(|h| h.changed.swap(false, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn scan(&mut self) -> Vec<pcdock_core::link::Sighting> {
+        self.try_scan().unwrap_or_default()
     }
 }
 

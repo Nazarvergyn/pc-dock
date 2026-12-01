@@ -284,12 +284,24 @@ impl FarmBackend {
         let invalidate = match kind {
             "Appeared" => {
                 let entry = map.entry(id).or_insert_with(|| PhoneInfo { id, ..Default::default() });
+                let same_port = entry.serial.is_none() && event["serial"].is_string()
+                    && entry.address.as_deref().is_some_and(|address| Some(address) == event["address"].as_str())
+                    && entry.transport.as_deref() == event["transport"].as_str();
+                if same_port {
+                    entry.serial = event["serial"].as_str().map(String::from);
+                    return;
+                }
                 entry.state = "connecting".into();
                 entry.screen = None;
                 entry.transport = event["transport"].as_str().map(String::from);
                 entry.address = event["address"].as_str().map(String::from);
                 entry.serial = event["serial"].as_str().map(String::from);
                 true
+            }
+            "Connected" => {
+                let entry = map.entry(id).or_insert_with(|| PhoneInfo { id, ..Default::default() });
+                entry.name = event["name"].as_str().map(String::from);
+                false
             }
             "State" => {
                 let entry = map.entry(id).or_insert_with(|| PhoneInfo { id, ..Default::default() });
@@ -312,6 +324,11 @@ impl FarmBackend {
             _ => false,
         };
         if invalidate {
+            if let Some(info) = map.get_mut(&id) {
+                info.screen = None;
+                info.rotation = 0;
+                info.name = None;
+            }
             frames.frames.lock().unwrap().remove(&id);
             frames.changed.notify_all();
         }
@@ -586,16 +603,23 @@ impl Backend for FarmBackend {
             | "SetMobileData" | "SetMobileDataScoped" | "SetAirplaneMode"));
         let serial = if setting_write { self.phone(phone).and_then(|info| info.serial) } else { None };
         msg["phone"] = json!(phone);
-        let bounded = msg.get("pcdock_timeout_ms").is_some();
-        let result = if setting_write || bounded {
-            self.client.request_with_reply_until(msg, |_| {}, cancelled, &|request| {
-                if setting_write {
-                    let _ = self.client.send(json!({"op": "CancelSettingRequest", "request": request}));
-                }
-            })
-        } else {
-            self.client.request(msg)
-        };
+        let bounded_read = msg["pcdock_timeout_ms"].is_u64() && matches!(msg["op"].as_str(),
+            Some("NetworkInfo" | "MobileNetworkInfo" | "PublicIp" | "WaitFor"));
+        let cancellation = std::cell::RefCell::new(None);
+        let result = self.client.request_with_reply_until(msg, |_| {}, cancelled, &|request| {
+            if bounded_read {
+                let client = self.client.clone();
+                let _ = thread::Builder::new().name("cancel-device-read".into()).spawn(move || {
+                    let _ = client.send(json!({"op":"CancelDeviceRequest","request":request}));
+                });
+                return;
+            }
+            let reply = self.client.request_timeout(json!({"op": "CancelDeviceRequest", "request": request}), Duration::from_secs(2));
+            *cancellation.borrow_mut() = Some(match reply {
+                Ok(reply) if reply["cancelled"] == true => "команда снята с очереди",
+                _ => "команда могла начаться, её результат не подтверждён",
+            });
+        });
         match result {
             Ok(reply) => Ok(reply.get("data").cloned().unwrap_or(Value::Null)),
             Err(error) => {
@@ -604,7 +628,10 @@ impl Backend for FarmBackend {
                         self.setting_fences.lock().unwrap().insert(serial);
                     }
                 }
-                Err(error.to_string())
+                match cancellation.into_inner() {
+                    Some(detail) => Err(format!("{error}: {detail}")),
+                    None => Err(error.to_string()),
+                }
             }
         }
     }
@@ -749,13 +776,13 @@ impl ReconnectBackend {
 
     fn restore(backend: &FarmBackend, watches: &mut HashMap<u32, HeldWatch>) {
         let phones = backend.phones();
-        for (&id, watch) in watches {
+        for watch in watches.values_mut() {
             if watch.remote.is_some() {
                 continue;
             }
             let phone = phones.iter().find(|phone| match &watch.serial {
                 Some(serial) => phone.serial.as_ref() == Some(serial),
-                None => phone.id == id,
+                None => false,
             });
             if let Some(phone) = phone {
                 if backend.acquire(phone.id).is_ok() {
@@ -826,11 +853,15 @@ impl Backend for ReconnectBackend {
     }
     fn acquire(&self, phone: u32) -> Result<(), String> {
         let mut watches = self.watches.lock().unwrap();
+        let backend = self.get()?;
         if let Some(watch) = watches.get_mut(&phone) {
+            let current = backend.phone(phone).ok_or_else(|| format!("нет телефона {phone}"))?;
+            if watch.remote != Some(phone) || watch.serial != current.serial {
+                return Err(format!("номер {phone} занят подпиской предыдущего подключения"));
+            }
             watch.refs += 1;
             return Ok(());
         }
-        let backend = self.get()?;
         backend.acquire(phone)?;
         let serial = backend.phone(phone).and_then(|info| info.serial);
         watches.insert(phone, HeldWatch { refs: 1, serial, remote: Some(phone) });
@@ -895,6 +926,9 @@ impl Backend for ReconnectBackend {
     fn device(&self, phone: u32, msg: Value) -> Result<Value, String> {
         self.get()?.device(phone, msg)
     }
+    fn device_until(&self, phone: u32, msg: Value, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
+        self.get()?.device_until(phone, msg, cancelled)
+    }
 }
 
 #[cfg(test)]
@@ -920,9 +954,11 @@ mod tests {
         }
     }
 
-    fn backend(id: u32) -> Arc<FarmBackend> {
-        let addr = Hub::new(TestFarm(id), None).run_tcp("127.0.0.1:0").unwrap();
-        FarmBackend::new(Client::connect_tcp(&addr.to_string(), None).unwrap(), 5.0).unwrap()
+    fn backend(id: u32) -> (Hub<()>, Arc<FarmBackend>) {
+        let hub = Hub::new(TestFarm(id), None);
+        let addr = hub.run_tcp("127.0.0.1:0").unwrap();
+        let backend = FarmBackend::new(Client::connect_tcp(&addr.to_string(), None).unwrap(), 5.0).unwrap();
+        (hub, backend)
     }
 
     #[test]
@@ -932,10 +968,12 @@ mod tests {
             watches: Mutex::default(),
             setting_fences: Arc::default(),
         };
-        link.replace(backend(1), 0);
+        let (_first, initial) = backend(1);
+        link.replace(initial, 0);
         let run = link.pin_for_run().unwrap().unwrap();
 
-        link.replace(backend(42), 1u64 << 32);
+        let (_next, next) = backend(42);
+        link.replace(next, 1u64 << 32);
 
         assert_eq!(run.phones()[0].id, 1);
         assert_eq!(link.phones()[0].id, 42);
@@ -948,11 +986,11 @@ mod tests {
             watches: Mutex::default(),
             setting_fences: Arc::default(),
         };
-        let first = backend(1);
+        let (_first, first) = backend(1);
         link.replace(first, 0);
         link.acquire(1).unwrap();
         link.acquire(1).unwrap();
-        let next = backend(42);
+        let (_next, next) = backend(42);
         link.replace(next.clone(), 1u64 << 32);
         assert_eq!(next.watches.lock().unwrap().get(&42), Some(&1));
         next.frames

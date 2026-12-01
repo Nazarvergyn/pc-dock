@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use interprocess::local_socket::{
     self,
-    traits::{ListenerExt, Stream as _},
+    traits::{Listener as _, Stream as _},
     ListenerOptions, ToNsName,
 };
 use interprocess::TryClone;
@@ -34,6 +34,7 @@ const AUTH_WINDOW: Duration = Duration::from_secs(60);
 const MAX_FAILURE_SOURCES: usize = 4096;
 
 struct Connection {
+    stopped: Arc<AtomicBool>,
     slots: Arc<Mutex<usize>>,
     out: Arc<Outbox>,
     peer: Option<IpAddr>,
@@ -56,7 +57,7 @@ impl Connection {
     }
 
     fn active(&self) -> bool {
-        !self.out.is_closed()
+        !self.stopped.load(Ordering::Acquire) && !self.out.is_closed()
             && if self.authenticated.load(Ordering::Relaxed) {
                 self.activity.lock().unwrap().elapsed() < IDLE_TIMEOUT
             } else {
@@ -119,6 +120,7 @@ pub trait Handler<D>: Send + Sync + 'static {
 }
 
 struct Inner<D> {
+    stopped: Arc<AtomicBool>,
     clients: Mutex<HashMap<u64, Client<D>>>,
     next: AtomicU64,
     token: Option<Arc<str>>,
@@ -131,11 +133,37 @@ struct Inner<D> {
 }
 
 /// Клиенты и носители демона. Дёшево копируется (общее состояние за `Arc`).
-pub struct Hub<D>(Arc<Inner<D>>);
+pub struct Hub<D>(Arc<Inner<D>>, Option<Arc<ServerLifetime<D>>>);
+
+struct ServerLifetime<D> {
+    inner: Arc<Inner<D>>,
+    listeners: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+impl<D> Drop for ServerLifetime<D> {
+    fn drop(&mut self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        for listener in self.listeners.get_mut().unwrap().drain(..) {
+            let _ = listener.join();
+        }
+        for client in self.inner.clients.lock().unwrap().values() {
+            client.out.close();
+        }
+    }
+}
+
+pub struct WeakHub<D>(std::sync::Weak<Inner<D>>);
+
+impl<D> WeakHub<D> {
+    pub fn upgrade(&self) -> Option<Hub<D>> {
+        let inner = self.0.upgrade()?;
+        (!inner.stopped.load(Ordering::Acquire)).then(|| Hub(inner, None))
+    }
+}
 
 impl<D> Clone for Hub<D> {
     fn clone(&self) -> Self {
-        Hub(self.0.clone())
+        Hub(self.0.clone(), self.1.clone())
     }
 }
 
@@ -158,7 +186,8 @@ fn with_id(mut v: Value, id: Option<u64>) -> String {
 impl<D: Send + 'static> Hub<D> {
     /// С паролем: клиент первым сообщением шлёт `{"op":"Auth","token":"…"}`, до этого ему не отвечают.
     pub fn new(handler: impl Handler<D>, token: Option<String>) -> Self {
-        Hub(Arc::new(Inner {
+        let inner = Arc::new(Inner {
+            stopped: Arc::default(),
             clients: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             token: token.filter(|t| !t.is_empty()).map(Arc::from),
@@ -167,7 +196,31 @@ impl<D: Send + 'static> Hub<D> {
             auth_failures: Mutex::new(AuthFailures::default()),
             ws_origins: Mutex::new(Vec::new()),
             handler: Arc::new(handler),
-        }))
+        });
+        let owner = ServerLifetime { inner: inner.clone(), listeners: Mutex::default() };
+        Hub(inner, Some(Arc::new(owner)))
+    }
+
+    pub fn downgrade(&self) -> WeakHub<D> {
+        WeakHub(Arc::downgrade(&self.0))
+    }
+
+    fn listen<T>(&self, name: String, accept: impl Fn() -> io::Result<T> + Send + 'static,
+        serve: impl Fn(&Hub<D>, T) + Send + 'static) -> io::Result<()> {
+        let owner = self.1.as_ref().ok_or_else(|| io::Error::other("нет владельца слушателя"))?;
+        let hub = Hub(self.0.clone(), None);
+        let handle = thread::Builder::new().name(name).spawn(move || {
+            while !hub.0.stopped.load(Ordering::Acquire) {
+                match accept() {
+                    Ok(stream) => serve(&hub, stream),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        })?;
+        owner.listeners.lock().unwrap().push(handle);
+        Ok(())
     }
 
     /// Ещё один токен, дающий ограниченную роль (проверку роли делает обработчик). Пока есть такие токены,
@@ -224,6 +277,13 @@ impl<D: Send + 'static> Hub<D> {
         }
     }
 
+    pub fn reply_wait(&self, client: u64, id: Option<u64>, msg: Value, timeout: std::time::Duration) {
+        let out = self.with_clients(|clients| clients.get(&client).map(|c| c.out.clone()));
+        if out.is_some_and(|out| !out.json_wait(with_id(msg, id), timeout)) {
+            self.remove_client(client);
+        }
+    }
+
     pub fn error(&self, client: u64, id: Option<u64>, detail: impl Into<String>) {
         self.reply(client, id, json!({"ev": "Error", "detail": detail.into()}));
     }
@@ -255,6 +315,7 @@ impl<D: Send + 'static> Hub<D> {
         }
         let now = Instant::now();
         Some(Arc::new(Connection {
+            stopped: self.0.stopped.clone(),
             slots: self.0.slots.clone(),
             out: Arc::new(Outbox::new()),
             peer: peer.map(|ip| ip.to_canonical()),
@@ -391,18 +452,16 @@ impl<D: Send + 'static> Hub<D> {
         if !local.ip().to_canonical().is_loopback() {
             self.check_listener_token()?;
         }
-        let me = self.clone();
-        thread::Builder::new().name(format!("tcp-{local}")).spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let Ok(peer) = stream.peer_addr() else { continue };
-                let Some(connection) = me.reserve(Some(peer.ip())) else { continue };
-                if stream.set_read_timeout(Some(READ_POLL)).is_ok()
-                    && stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_ok()
-                    && stream.set_nodelay(true).is_ok()
-                {
-                    if let Ok(reader) = stream.try_clone() {
-                        me.serve_stream(connection, reader, stream);
-                    }
+        listener.set_nonblocking(true)?;
+        self.listen(format!("tcp-{local}"), move || listener.accept().map(|(s, _)| s), |me, stream| {
+            let Ok(peer) = stream.peer_addr() else { return };
+            let Some(connection) = me.reserve(Some(peer.ip())) else { return };
+            if stream.set_read_timeout(Some(READ_POLL)).is_ok()
+                && stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_ok()
+                && stream.set_nodelay(true).is_ok()
+            {
+                if let Ok(reader) = stream.try_clone() {
+                    me.serve_stream(connection, reader, stream);
                 }
             }
         })?;
@@ -421,15 +480,13 @@ impl<D: Send + 'static> Hub<D> {
         self.check_listener_token()?;
         let listener = TcpListener::bind(addr)?;
         let local = listener.local_addr()?;
-        let me = self.clone();
-        thread::Builder::new().name(format!("ws-{local}")).spawn(move || {
-            for s in listener.incoming().flatten() {
-                let Ok(peer) = s.peer_addr() else { continue };
-                let Some(connection) = me.reserve(Some(peer.ip())) else { continue };
-                let me = me.clone();
-                let _ =
-                    thread::Builder::new().name("ws-client".into()).spawn(move || me.serve_ws(connection, s));
-            }
+        listener.set_nonblocking(true)?;
+        self.listen(format!("ws-{local}"), move || listener.accept().map(|(s, _)| s), |me, s| {
+            let Ok(peer) = s.peer_addr() else { return };
+            let Some(connection) = me.reserve(Some(peer.ip())) else { return };
+            let me = me.clone();
+            let _ =
+                thread::Builder::new().name("ws-client".into()).spawn(move || me.serve_ws(connection, s));
         })?;
         Ok(local)
     }
@@ -504,7 +561,7 @@ impl<D: Send + 'static> Hub<D> {
             .to_owned()
             .to_ns_name::<local_socket::GenericNamespaced>()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("плохое имя трубы: {e:?}")))?;
-        let options = ListenerOptions::new().name(ns);
+        let options = ListenerOptions::new().name(ns).nonblocking(local_socket::ListenerNonblockingMode::Accept);
         #[cfg(windows)]
         let options = {
             use interprocess::os::windows::{
@@ -514,24 +571,21 @@ impl<D: Send + 'static> Hub<D> {
             options.security_descriptor(SecurityDescriptor::deserialize(dacl)?)
         };
         let listener = options.create_sync()?;
-        let me = self.clone();
-        thread::Builder::new().name("local".into()).spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let Some(connection) = me.reserve(None) else { continue };
-                #[cfg(not(windows))]
-                let configured = stream.set_recv_timeout(Some(READ_POLL))
-                    .and_then(|_| stream.set_send_timeout(Some(WRITE_TIMEOUT)));
+        self.listen("local".into(), move || listener.accept(), |me, stream| {
+            let Some(connection) = me.reserve(None) else { return };
+            #[cfg(not(windows))]
+            let configured = stream.set_recv_timeout(Some(READ_POLL))
+                .and_then(|_| stream.set_send_timeout(Some(WRITE_TIMEOUT)));
+            #[cfg(windows)]
+            let configured = stream.set_nonblocking(true);
+            if configured.is_err() {
+                return;
+            }
+            if let Ok(reader) = stream.try_clone() {
                 #[cfg(windows)]
-                let configured = stream.set_nonblocking(true);
-                if configured.is_err() {
-                    continue;
-                }
-                if let Ok(reader) = stream.try_clone() {
-                    #[cfg(windows)]
-                    me.serve_stream(connection, NonblockingPipe(reader), NonblockingPipe(stream));
-                    #[cfg(not(windows))]
-                    me.serve_stream(connection, reader, stream);
-                }
+                me.serve_stream(connection, NonblockingPipe(reader), NonblockingPipe(stream));
+                #[cfg(not(windows))]
+                me.serve_stream(connection, reader, stream);
             }
         })?;
         Ok(())

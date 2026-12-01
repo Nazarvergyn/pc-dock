@@ -15,14 +15,14 @@ import java.io.StringWriter
 import java.util.ArrayDeque
 
 internal object ScreenTreeCache {
-    data class Snapshot(val revision: Long, val xml: String?, val active: Boolean)
+    data class Snapshot(val revision: Long, val xml: String?, val active: Boolean, val capturedUs: Long)
 
     private val monitor = Object()
-    private var current = Snapshot(0, null, false)
+    private var current = Snapshot(0, null, false, 0)
 
     fun publish(xml: String?, active: Boolean) = synchronized(monitor) {
         if (current.xml != xml || current.active != active) {
-            current = Snapshot(maxOf(current.revision + 1, SystemClock.elapsedRealtimeNanos()), xml, active)
+            current = Snapshot(maxOf(current.revision + 1, SystemClock.elapsedRealtimeNanos()), xml, active, System.nanoTime() / 1000)
             monitor.notifyAll()
         }
     }
@@ -104,7 +104,13 @@ class ScreenTreeService : AccessibilityService() {
                     node.getBoundsInScreen(bounds)
                     xml.startTag(null, "node")
                     fun attr(key: String, value: CharSequence?) {
-                        xml.attribute(null, key, value?.toString().orEmpty().take(256).filter { it >= ' ' || it in "\n\r\t" })
+                        val text = value?.toString().orEmpty()
+                        var end = minOf(256, text.length)
+                        if (end < text.length) {
+                            truncated = true
+                            if (text[end - 1].isHighSurrogate()) end--
+                        }
+                        xml.attribute(null, key, text.take(end).filter { it >= ' ' || it in "\n\r\t" })
                     }
                     attr("bounds", "[${bounds.left},${bounds.top}][${bounds.right},${bounds.bottom}]")
                     attr("text", if (node.isPassword) null else node.text)

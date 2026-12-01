@@ -81,10 +81,10 @@ pub fn build_with(
         },
         token,
     );
-    let h = hub.clone();
-    runs.set_notify(Box::new(move |v| h.broadcast(|_| true, v)));
-    let h = hub.clone();
-    chains.set_notify(Box::new(move |v| h.broadcast(|_| true, v)));
+    let h = hub.downgrade();
+    runs.set_notify(Box::new(move |v| { if let Some(hub) = h.upgrade() { hub.broadcast(|_| true, v); } }));
+    let h = hub.downgrade();
+    chains.set_notify(Box::new(move |v| { if let Some(hub) = h.upgrade() { hub.broadcast(|_| true, v); } }));
     Ok((hub, chains, scheduler))
 }
 
@@ -248,7 +248,14 @@ impl Handler<()> for Service {
                     fail("нет идущей цепочки".into())
                 }
             }
-            "ScheduleList" => reply(json!({"ev": "Schedules", "schedules": self.scheduler.list()})),
+            "ScheduleList" => {
+                let offset = msg["offset"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                let limit = msg["limit"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+                match self.scheduler.page(offset, limit.max(1)) {
+                    Ok(page) => reply(page),
+                    Err(error) => fail(error),
+                }
+            }
             "SchedulePut" => match self.scheduler.put(str_of("schedule").as_deref(), &msg) {
                 Ok(id) => reply(json!({"ev": "ScheduleSaved", "schedule": id})),
                 Err(e) => fail(e),
@@ -459,14 +466,16 @@ impl Service {
                 }) as crate::events::Subscriber
             };
             let result = replay(&subscriber);
-            replaying.store(false, Ordering::Release);
-            match result {
-                Ok(true) if failed.load(Ordering::Acquire) => hub.error(client, id, "клиент не успел получить историю"),
-                Ok(true) if id.is_some() => hub.reply(client, id, json!({"ev": "Ok"})),
-                Ok(true) => {}
-                Ok(false) => hub.error(client, id, "история недоступна"),
-                Err(error) => hub.error(client, id, error),
+            let reply = match result {
+                Ok(true) if failed.load(Ordering::Acquire) => Some(json!({"ev":"Error","detail":"клиент не успел получить историю"})),
+                Ok(true) => id.map(|_| json!({"ev":"Ok"})),
+                Ok(false) => Some(json!({"ev":"Error","detail":"история недоступна"})),
+                Err(error) => Some(json!({"ev":"Error","detail":error})),
+            };
+            if let Some(reply) = reply {
+                hub.reply_wait(client, id, reply, Duration::from_secs(5));
             }
+            replaying.store(false, Ordering::Release);
         }).map(|_| ()).map_err(|error| format!("не удалось запустить выдачу истории: {error}"))
     }
 }

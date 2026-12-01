@@ -223,6 +223,14 @@ pub trait DeviceBackend: Send + Sync {
         self.run(serial, op, roots)
     }
 
+    fn run_until(&self, serial: &str, op: &DeviceOp, roots: &[String], screen: Option<(i32, i32)>, _deadline: Option<Instant>) -> Result<Value, String> {
+        self.run_with_screen(serial, op, roots, screen)
+    }
+
+    fn element_at_touch(&self, _serial: &str, _x: f64, _y: f64, _time: f64, _rotation: u8, _screen: Option<(i32, i32)>) -> Option<Value> {
+        None
+    }
+
     /// Строки потока касаний (`getevent -lt`) до `stop` или обрыва; `on_line` вернула `false`: хватит.
     fn input_lines(
         &self,
@@ -438,6 +446,10 @@ pub fn cpu_percent(a: &str, b: &str) -> Option<f64> {
 
 /// `dumpsys package <имя>` → установлено ли, версия, включено ли.
 pub fn parse_package(name: &str, out: &str) -> Value {
+    parse_user_package(name, out, Some(0))
+}
+
+fn parse_user_package(name: &str, out: &str, user: Option<u32>) -> Value {
     if !out.contains(&format!("Package [{name}]")) {
         return json!({"package": name, "installed": false});
     }
@@ -447,13 +459,19 @@ pub fn parse_package(name: &str, out: &str) -> Value {
     };
     let version_code = field("versionCode=").and_then(|v| v.parse::<u64>().ok());
     // `enabled=` у пользователя: 0 по умолчанию, 1 включено; 2, 3, 4 выключено.
-    let enabled = !matches!(
-        out.lines().find_map(|l| l.trim().strip_prefix("enabled=")).and_then(|v| v.split_whitespace().next()),
-        Some("2" | "3" | "4")
-    );
+    let state = user.and_then(|id| {
+        let label = format!("User {id}:");
+        out.lines().find_map(|line| line.trim_start().strip_prefix(&label))
+    });
+    let property = |key: &str| state.and_then(|line| line.split_whitespace().find_map(|w| w.strip_prefix(key)));
+    let enabled = match property("enabled=") {
+        Some("0" | "1") => Some(true),
+        Some("2" | "3" | "4") => Some(false),
+        _ => None,
+    };
     json!({
         "package": name,
-        "installed": true,
+        "installed": property("installed=") != Some("false"),
         "version_code": version_code,
         "version_name": field("versionName="),
         "enabled": enabled,
@@ -680,6 +698,15 @@ pub fn parse_route(out: &str) -> (Option<String>, Option<String>) {
 // ---------- исполнение по ADB ----------
 
 impl AdbDevice {
+    fn sh_until(&self, serial: &str, cmd: &str, deadline: Option<Instant>) -> Result<String, String> {
+        let limit = Duration::from_secs(30);
+        let timeout = deadline.map_or(limit, |end| limit.min(end.saturating_duration_since(Instant::now())));
+        if timeout.is_zero() {
+            return Err("вышло время команды ADB".into());
+        }
+        self.adb.exec_text_with_timeout(serial, cmd, timeout)
+    }
+
     fn sh(&self, serial: &str, cmd: &str) -> Result<String, String> {
         self.adb.exec_text(serial, cmd)
     }
@@ -792,15 +819,15 @@ pcdock-ok
 }
 
 impl AdbDevice {
-    fn tree(&self, serial: &str, screen: Option<(i32, i32)>) -> Result<crate::ui::UiTree, String> {
-        if let Some(snapshot) = self.cached_tree(serial, None, Duration::ZERO) {
+    fn tree(&self, serial: &str, screen: Option<(i32, i32)>, deadline: Option<Instant>) -> Result<crate::ui::UiTree, String> {
+        if let Some(snapshot) = self.cached_tree(serial, None, Duration::ZERO, deadline) {
             let xml = snapshot.xml.ok_or("служба PC Dock не видит элементов экрана")?;
             return crate::ui::parse_dump_with_screen(&xml, screen);
         }
-        let xml = self.sh(serial, "uiautomator dump /dev/tty")?;
+        let xml = self.sh_until(serial, "uiautomator dump /dev/tty", deadline)?;
         let mut tree = crate::ui::parse_dump_with_screen(&xml, screen)?;
         if screen.is_none() {
-            let data = device_info("", &self.sh(serial, "wm size")?, "");
+            let data = device_info("", &self.sh_until(serial, "wm size", deadline)?, "");
             let width = data["screen_w"].as_u64().and_then(|w| i32::try_from(w).ok()).filter(|&w| w > 0);
             let height = data["screen_h"].as_u64().and_then(|h| i32::try_from(h).ok()).filter(|&h| h > 0);
             if let (Some(width), Some(height)) = (width, height) {
@@ -811,7 +838,7 @@ impl AdbDevice {
         Ok(tree)
     }
 
-    fn cached_tree(&self, serial: &str, after: Option<u64>, wait: Duration) -> Option<CachedScreen> {
+    fn cached_tree(&self, serial: &str, after: Option<u64>, wait: Duration, deadline: Option<Instant>) -> Option<CachedScreen> {
         let now = Instant::now();
         {
             let mut retry = self.screen_tree_retry.lock().unwrap();
@@ -823,12 +850,14 @@ impl AdbDevice {
         let revision = after.map_or_else(|| "-1".into(), |after| after.to_string());
         let wait_ms = wait.as_millis().min(1500);
         let command = format!("content call --uri content://com.device.media.screen-tree --method read --arg '{revision},{wait_ms}'");
+        let timeout = deadline.map_or(Duration::from_secs(4), |end| Duration::from_secs(4).min(end.saturating_duration_since(now)));
+        if timeout.is_zero() { return None; }
         let snapshot = self
             .adb
-            .exec_text_with_timeout(serial, &command, Duration::from_secs(4))
+            .exec_text_with_timeout(serial, &command, timeout)
             .ok()
             .and_then(|reply| parse_cached_screen(&reply));
-        if snapshot.is_none() {
+        if snapshot.is_none() && deadline.is_none_or(|end| Instant::now() < end) {
             self.screen_tree_retry.lock().unwrap().insert(serial.to_string(), now + Duration::from_secs(10));
         }
         snapshot
@@ -841,12 +870,19 @@ impl AdbDevice {
         timeout: f64,
         gone: bool,
         screen: Option<(i32, i32)>,
+        deadline: Option<Instant>,
     ) -> Result<Value, String> {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout.clamp(0.0, 120.0));
+        if timeout == 0.0 {
+            let tree = self.tree(serial, screen, deadline)?;
+            let elements: Vec<_> = tree.find(sel).iter().map(|node| node.to_json(&tree)).collect();
+            return Ok(json!({"ok": elements.is_empty() == gone && (!gone || !tree.truncated), "elements": elements}));
+        }
+        let end = Instant::now() + Duration::from_secs_f64(timeout.clamp(0.0, 120.0));
+        let end = deadline.map_or(end, |outer| end.min(outer));
         let locate = |tree: &crate::ui::UiTree| -> Vec<Value> {
             tree.find(sel).iter().map(|n| n.to_json(tree)).collect()
         };
-        if let Some(mut snapshot) = self.cached_tree(serial, None, Duration::ZERO) {
+        if let Some(mut snapshot) = self.cached_tree(serial, None, Duration::ZERO, Some(end)) {
             let mut found = None;
             loop {
                 if let Some(xml) = &snapshot.xml {
@@ -859,7 +895,7 @@ impl AdbDevice {
                 if remaining.is_zero() {
                     return Ok(json!({"ok": false, "elements": found.unwrap_or_default()}));
                 }
-                let Some(next) = self.cached_tree(serial, Some(snapshot.revision), remaining) else { break };
+                let Some(next) = self.cached_tree(serial, Some(snapshot.revision), remaining, Some(end)) else { break };
                 if next.revision != snapshot.revision {
                     found = None;
                 }
@@ -867,7 +903,7 @@ impl AdbDevice {
             }
         }
         loop {
-            let found = self.tree(serial, screen).ok().as_ref().filter(|tree| !gone || !tree.truncated).map(locate);
+            let found = self.tree(serial, screen, Some(end)).ok().as_ref().filter(|tree| !gone || !tree.truncated).map(locate);
             if found.as_ref().is_some_and(|items| items.is_empty() == gone) {
                 return Ok(json!({"ok": true, "elements": found}));
             }
@@ -918,6 +954,7 @@ pub(crate) fn tree_result(tree: &crate::ui::UiTree, op: &DeviceOp) -> Result<Val
 
 struct CachedScreen {
     revision: u64,
+    captured_us: Option<u64>,
     xml: Option<String>,
 }
 
@@ -936,10 +973,18 @@ fn parse_cached_screen(reply: &str) -> Option<CachedScreen> {
     let xml = field("pcdock_tree")
         .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
         .and_then(|bytes| String::from_utf8(bytes).ok());
-    Some(CachedScreen { revision, xml })
+    Some(CachedScreen { revision, captured_us: field("pcdock_capture_us").and_then(|v| v.parse().ok()), xml })
 }
 
 impl DeviceBackend for AdbDevice {
+    fn element_at_touch(&self, serial: &str, x: f64, y: f64, time: f64, rotation: u8, screen: Option<(i32, i32)>) -> Option<Value> {
+        let snapshot = self.cached_tree(serial, None, Duration::ZERO, None)?;
+        if snapshot.captured_us? as f64 > time * 1_000_000.0 { return None; }
+        let tree = crate::ui::parse_dump_with_screen(snapshot.xml.as_deref()?, screen).ok()?;
+        if tree.rotation != rotation || tree.truncated { return None; }
+        tree_result(&tree, &DeviceOp::UiAtLabeled { x, y }).ok()?.get("element").filter(|v| !v.is_null()).cloned()
+    }
+
     fn input_lines(
         &self,
         serial: &str,
@@ -982,14 +1027,19 @@ impl DeviceBackend for AdbDevice {
         roots: &[String],
         screen: Option<(i32, i32)>,
     ) -> Result<Value, String> {
+        self.run_until(serial, op, roots, screen, None)
+    }
+
+    fn run_until(&self, serial: &str, op: &DeviceOp, roots: &[String], screen: Option<(i32, i32)>, deadline: Option<Instant>) -> Result<Value, String> {
         match op {
             DeviceOp::Info => self.info(serial),
             DeviceOp::Stats => self.stats(serial),
             DeviceOp::AppInfo { packages } => {
+                let user = self.sh(serial, "am get-current-user")?.trim().parse::<u32>().ok();
                 let mut apps = Vec::new();
                 for p in packages {
                     check_package(p)?;
-                    apps.push(parse_package(p, &self.sh(serial, &format!("dumpsys package {p}"))?));
+                    apps.push(parse_user_package(p, &self.sh(serial, &format!("dumpsys package {p}"))?, user));
                 }
                 Ok(json!({ "apps": apps }))
             }
@@ -1116,19 +1166,19 @@ impl DeviceBackend for AdbDevice {
             | DeviceOp::UiAt { .. }
             | DeviceOp::UiAtLabeled { .. }
             | DeviceOp::UiFocused => {
-                let tree = self.tree(serial, screen)?;
+                let tree = self.tree(serial, screen, deadline)?;
                 tree_result(&tree, op)
             }
             DeviceOp::WaitFor { selector, timeout, gone } => {
-                self.wait_for(serial, selector, *timeout, *gone, screen)
+                self.wait_for(serial, selector, *timeout, *gone, screen, deadline)
             }
             DeviceOp::TypeText { text } => {
                 self.run_checked(serial, &input_text_command(text)?)?;
                 Ok(json!({}))
             }
             DeviceOp::NetworkInfo => {
-                let ping = self.sh(serial, "ping -c 1 -W 2 1.1.1.1")?;
-                let route = self.sh(serial, "ip route get 1.1.1.1").unwrap_or_default();
+                let ping = self.sh_until(serial, "ping -c 1 -W 2 1.1.1.1", deadline)?;
+                let route = self.sh_until(serial, "ip route get 1.1.1.1", deadline).unwrap_or_default();
                 let (ip, iface) = parse_route(&route);
                 Ok(json!({ "online": ping.contains(" 1 received") || ping.contains("1 packets received"),
                            "local_ip": ip, "interface": iface }))
@@ -1162,7 +1212,7 @@ impl DeviceBackend for AdbDevice {
                 Ok(json!({}))
             }
             DeviceOp::SystemDialog { action } => {
-                let tree = self.tree(serial, screen)?;
+                let tree = self.tree(serial, screen, deadline)?;
                 let r = system_dialog(&tree, action.as_deref())?;
                 if let Some(t) = r.get("target").filter(|t| !t.is_null()) {
                     let (x, y) = (t["x"].as_f64().unwrap_or(0.5), t["y"].as_f64().unwrap_or(0.5));
@@ -1176,9 +1226,15 @@ impl DeviceBackend for AdbDevice {
                 Ok(json!({ "text": self.sh(serial, &format!("dumpsys activity exit-info {package}"))? }))
             }
             DeviceOp::SetPackageVerifier { on } => {
-                let v = if *on { 1 } else { 0 };
-                self.sh(serial, &format!("settings put global verifier_verify_adb_installs {v}"))?;
-                self.sh(serial, &format!("settings put global package_verifier_enable {v}"))?;
+                let v = if *on { "1" } else { "0" };
+                for key in ["verifier_verify_adb_installs", "package_verifier_enable"] {
+                    self.run_checked(serial, &format!("settings put global {key} {v}"))
+                        .map_err(|error| format!("{key}: {error}"))?;
+                    let current = self.sh(serial, &format!("settings get global {key}"))?;
+                    if current.trim() != v {
+                        return Err(format!("{key}: ожидалось {v}, получено {current:?}"));
+                    }
+                }
                 Ok(json!({}))
             }
             DeviceOp::GetClipboard | DeviceOp::SetClipboard { .. } => Err(
@@ -1213,7 +1269,7 @@ impl DeviceBackend for AdbDevice {
             DeviceOp::InputRanges => {
                 let out = self.sh(serial, "getevent -pl")?;
                 let (r, device) = crate::record::touchscreen(&out)?;
-                Ok(json!({ "max_x": r.max_x, "max_y": r.max_y, "device": device }))
+                Ok(json!({ "min_x": r.min_x, "min_y": r.min_y, "max_x": r.max_x, "max_y": r.max_y, "device": device }))
             }
             DeviceOp::CompanionCall { .. } => Err("CompanionCall идёт только через компаньона".into()),
             DeviceOp::CompanionRestart => {
@@ -1293,7 +1349,7 @@ impl DeviceBackend for AdbDevice {
                     None => "http://api.ipify.org".to_string(),
                 };
                 let out =
-                    self.sh(serial, &format!("curl -s -m 5 '{url}' || toybox wget -q -T 5 -O - '{url}'"))?;
+                    self.sh_until(serial, &format!("curl -s -m 5 '{url}' || toybox wget -q -T 5 -O - '{url}'"), deadline)?;
                 parse_ip(&out)
                     .map(|ip| json!({ "ip": ip }))
                     .ok_or_else(|| "внешний адрес не получен".to_string())

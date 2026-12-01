@@ -2,6 +2,8 @@ package com.device.server
 
 import android.net.LocalServerSocket
 import android.net.LocalSocket
+import android.os.Build
+import android.os.SystemClock
 import android.os.Looper
 import android.os.Process
 import android.util.Log
@@ -53,12 +55,14 @@ object Main {
     class Server : HostLink.Listener {
         private val screen = ScreenInfo()
         private val injector = Injector(screen)
-        private val capture = Capture(
+        private var negotiated = false
+        @Volatile private var reportedDisplay: DisplayState? = null
+        private val mediaLock = Any()
+        private val capture: Capture = Capture(
             screen,
             onFrame = { token, jpeg, pts ->
-                val source = link
-                if (videoRequest === token) {
-                    source?.offerVideo(Messages.videoFrame(jpeg, pts).encode())
+                synchronized(mediaLock) {
+                    if (videoRequest === token) link?.offerVideo(Messages.videoFrame(jpeg, pts).encode())
                 }
             },
             onGeometry = { token ->
@@ -80,6 +84,7 @@ object Main {
         )
         @Volatile
         private var videoRequest: Any? = null
+        private val supportsAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         private var audioOn = false
         private val audio = AudioCap(
             onConfig = { rate, ch -> link?.sendControl(Messages.audioConfig(rate, ch).encode()) },
@@ -104,9 +109,20 @@ object Main {
 
         init {
             Thread({
+                var nextDisplayPoll = 0L
                 while (true) {
                     try {
-                        events.take()()
+                        val watching = negotiated && videoRequest == null
+                        if (watching && SystemClock.elapsedRealtime() >= nextDisplayPoll) {
+                            nextDisplayPoll = SystemClock.elapsedRealtime() + 500
+                            if (screen.current() != reportedDisplay) sendDisplayInfo()
+                        }
+                        if (watching) {
+                            val delay = (nextDisplayPoll - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                            events.poll(delay, TimeUnit.MILLISECONDS)?.invoke()
+                        } else {
+                            events.take()()
+                        }
                     } catch (e: Throwable) {
                         Log.e(TAG, "Сбой обработчика", e)
                     }
@@ -175,8 +191,9 @@ object Main {
 
         override fun onPacket(source: HostLink, packet: Packet) {
             postInput(source, packet.payload.size, 16 * 1024 + 4) {
+                if (!negotiated && packet.type != Proto.T_HELLO) return@postInput
                 when (packet.type) {
-                    Proto.T_HELLO -> onHello()
+                    Proto.T_HELLO -> onHello(source, packet)
                     Proto.T_PING -> source.sendControl(Messages.pong(packet.payload).encode())
                     Proto.T_SET_STREAM -> Messages.parseSetStream(packet.payload)?.let { onSetStream(it) }
                     Proto.T_REQUEST_FRAME -> capture.resend()
@@ -242,6 +259,7 @@ object Main {
         override fun onHid(source: HostLink, cmd: HidCommand) {
             if (cmd.request != 57) return
             postInput(source, cmd.payload.size, 1024) {
+                if (!negotiated) return@postInput
                 injector.handle(cmd.hidId, cmd.payload)?.let { error ->
                     inputFailed(source, error)
                     if (cmd.payload.size == 14 && cmd.payload[0].toInt() == 1 &&
@@ -266,6 +284,8 @@ object Main {
             if (link !== source) return
             Log.i(TAG, "Канал закрыт: $reason")
             link = null
+            negotiated = false
+            reportedDisplay = null
             requestedStream = null
             audioOn = false
             videoRequest = null
@@ -291,10 +311,12 @@ object Main {
 
         private fun onSetStream(st: com.device.media.SetStream) {
             requestedStream = st
-            capture.setSizeLimit(maxOf(st.maxWidth, st.maxHeight), st.video && videoRequest != null)
+            capture.setSizeLimit(st.maxWidth, st.maxHeight, st.video && videoRequest != null)
             capture.jpegQuality = st.jpegQuality
             capture.maxFps = st.maxFps
-            if (st.audio && !audioOn) {
+            if (st.audio && !supportsAudio) {
+                link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio requires Android 11+").encode())
+            } else if (st.audio && !audioOn) {
                 audioOn = true
                 if (!audio.start()) {
                     audioOn = false
@@ -304,22 +326,32 @@ object Main {
             } else if (!st.audio && audioOn) {
                 audioOn = false
                 audio.stop()
+                link?.discardAudio()
             }
             if (st.video && videoRequest == null) {
                 val token = Any()
                 videoRequest = token
                 capture.start(token)
             } else if (!st.video && videoRequest != null) {
-                videoRequest = null
-                link?.discardVideo()
+                synchronized(mediaLock) {
+                    videoRequest = null
+                    link?.discardVideo()
+                }
                 capture.stop()
             }
             if (!st.video) sendDisplayInfo()
         }
 
-        private fun onHello() {
-            val l = link ?: return
-            l.sendControl(Messages.hello(Proto.CAP_VIDEO_JPEG or Proto.CAP_ROTATION or Proto.CAP_AUDIO_PCM or Proto.CAP_ADB_INPUT_ACK, NAME).encode())
+        private fun onHello(l: HostLink, packet: Packet) {
+            val hello = Messages.parseHello(packet.payload)
+            if (hello == null || hello.role != 0 || Proto.VERSION !in hello.versionMin..hello.versionMax) {
+                l.sendControl(Messages.error(Proto.ERR_UNSUPPORTED_VERSION, "expected host HELLO for version ${Proto.VERSION}").encode())
+                return
+            }
+            negotiated = true
+            var caps = Proto.CAP_VIDEO_JPEG or Proto.CAP_ROTATION or Proto.CAP_ADB_INPUT_ACK
+            if (supportsAudio) caps = caps or Proto.CAP_AUDIO_PCM
+            l.sendControl(Messages.hello(caps, NAME).encode())
             sendDisplayInfo()
         }
 
@@ -328,6 +360,7 @@ object Main {
             val actual = capture.geometry.takeIf { videoRequest != null }
             val d = actual?.display ?: screen.current()
             val (w, h) = if (actual == null) capture.streamSize(d) else Pair(actual.width, actual.height)
+            reportedDisplay = d
             l.sendControl(Messages.displayInfo(w, h, d.width, d.height, d.dpi, d.rotation).encode())
         }
     }

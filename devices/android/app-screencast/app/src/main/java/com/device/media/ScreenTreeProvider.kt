@@ -21,6 +21,7 @@ class ScreenTreeProvider : ContentProvider() {
         val snapshot = ScreenTreeCache.read(args[0].toLongOrNull() ?: -1, args.getOrNull(1)?.toLongOrNull() ?: 0)
         return Bundle().apply {
             putBoolean("pcdock_active", snapshot.active)
+            putLong("pcdock_capture_us", snapshot.capturedUs)
             putLong("pcdock_revision", snapshot.revision)
             if (snapshot.revision != args[0].toLongOrNull()) {
                 snapshot.xml?.let { putString("pcdock_tree", Base64.encodeToString(it.toByteArray(), Base64.NO_WRAP)) }

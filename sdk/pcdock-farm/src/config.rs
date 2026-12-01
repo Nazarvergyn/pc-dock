@@ -245,7 +245,7 @@ impl Farm {
         let mut farm = Farm::new();
         let providers = providers
             .into_iter()
-            .map(|provider| BackgroundDiscovery::start(provider, cfg.every.max(Duration::from_secs(1))).map(|p| Box::new(p) as Box<dyn Discovery>))
+            .map(|provider| BackgroundDiscovery::start(provider).map(|p| Box::new(p) as Box<dyn Discovery>))
             .collect::<Result<Vec<_>, _>>()?;
         farm.enable_discovery(providers, Box::new(factory), discovery);
         Ok((farm, warnings))
@@ -256,12 +256,10 @@ struct BackgroundDiscovery {
     request: mpsc::SyncSender<()>,
     snapshot: Arc<Mutex<Option<Vec<Sighting>>>>,
     last: Vec<Sighting>,
-    updated: Option<std::time::Instant>,
-    max_age: Duration,
 }
 
 impl BackgroundDiscovery {
-    fn start(mut provider: Box<dyn Discovery>, max_age: Duration) -> Result<Self, String> {
+    fn start(mut provider: Box<dyn Discovery>) -> Result<Self, String> {
         let (request, requests) = mpsc::sync_channel(1);
         let snapshot = Arc::new(Mutex::new(None));
         let output = snapshot.clone();
@@ -279,7 +277,7 @@ impl BackgroundDiscovery {
                 }
             })
             .map_err(|e| format!("не встал поток обнаружения: {e}"))?;
-        Ok(Self { request, snapshot, last: Vec::new(), updated: None, max_age })
+        Ok(Self { request, snapshot, last: Vec::new() })
     }
 }
 
@@ -291,15 +289,10 @@ impl Discovery for BackgroundDiscovery {
     fn scan(&mut self) -> Vec<Sighting> {
         if let Some(found) = self.snapshot.lock().unwrap().take() {
             self.last = found;
-            self.updated = Some(std::time::Instant::now());
-        } else {
-            let _ = self.request.try_send(());
+        } else if let Err(mpsc::TrySendError::Disconnected(_)) = self.request.try_send(()) {
+            self.last.clear();
         }
-        if self.updated.is_some_and(|time| time.elapsed() <= self.max_age) {
-            self.last.clone()
-        } else {
-            Vec::new()
-        }
+        self.last.clone()
     }
 }
 

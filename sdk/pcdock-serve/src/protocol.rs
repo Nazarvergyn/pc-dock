@@ -289,6 +289,10 @@ pub enum ClientMsg {
     /// Снимок записи телефона (`RecordState`).
     RecordState {
         phone: u32,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     /// Снимки всех идущих записей (`RecordList`).
     RecordList {},

@@ -56,6 +56,7 @@ struct Env {
     phone_inputs: Arc<Mutex<Vec<String>>>,
     autod: std::net::SocketAddr,
     runs: Arc<Runs>,
+    _hub: pcdock_net::Hub<()>,
     _serve: Serve,
     scheduler: Arc<pcdock_autod::schedule::Scheduler>,
     _dir: std::path::PathBuf,
@@ -133,7 +134,7 @@ fn env(name: &str) -> Env {
     let runs = Runs::new(&dir, store.clone(), backend.clone()).unwrap();
     let (hub, _chains, scheduler) = service::build_with(store, runs.clone(), backend, None).unwrap();
     let autod = hub.run_tcp("127.0.0.1:0").unwrap();
-    Env { phone_events, phone_inputs, autod, runs, _serve: serve, scheduler, _dir: dir }
+    Env { phone_events, phone_inputs, autod, runs, _hub: hub, _serve: serve, scheduler, _dir: dir }
 }
 
 /// Читает события до `RunEnded` этого прогона; возвращает события прогона и итог.

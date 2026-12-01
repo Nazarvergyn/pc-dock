@@ -129,16 +129,23 @@ impl Packet {
 
     /// Записывает пакет (заголовок и данные) в `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
-        debug_assert!(self.payload.len() <= MAX_PAYLOAD);
+        self.try_encode_into(out).expect("превышен предел размера пакета");
+    }
+
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), DecodeError> {
+        if self.payload.len() > MAX_PAYLOAD {
+            return Err(DecodeError::Invalid("превышен предел размера пакета"));
+        }
         out.extend_from_slice(&MAGIC);
         out.push(self.ptype.to_u8());
         out.push(self.flags);
         out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         out.extend_from_slice(&self.payload);
+        Ok(())
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len());
+        let mut out = Vec::new();
         self.encode_into(&mut out);
         out
     }
@@ -338,7 +345,11 @@ pub struct Hello {
 
 impl Hello {
     pub fn to_packet(&self) -> Packet {
-        let name = &self.name.as_bytes()[..self.name.len().min(255)];
+        let mut length = self.name.len().min(255);
+        while !self.name.is_char_boundary(length) {
+            length -= 1;
+        }
+        let name = &self.name.as_bytes()[..length];
         let mut p = Vec::with_capacity(10 + name.len());
         p.extend_from_slice(&self.version_max.to_be_bytes());
         p.extend_from_slice(&self.version_min.to_be_bytes());

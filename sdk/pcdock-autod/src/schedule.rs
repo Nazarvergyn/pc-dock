@@ -208,6 +208,25 @@ impl Scheduler {
         self.items.lock().unwrap().iter().map(Schedule::to_json).collect()
     }
 
+    pub fn page(&self, offset: usize, limit: usize) -> Result<Value, String> {
+        let items = self.items.lock().unwrap();
+        let mut page = Vec::new();
+        let mut bytes = 0;
+        let start = offset.min(items.len());
+        for item in items.iter().skip(start).take(limit) {
+            let value = item.to_json();
+            let size = value.to_string().len() + 1;
+            if bytes + size > pcdock_net::MAX_JSON_PACKET - 1024 {
+                if page.is_empty() { return Err(format!("расписание {} слишком велико для выдачи", item.id)); }
+                break;
+            }
+            bytes += size;
+            page.push(value);
+        }
+        let end = start + page.len();
+        Ok(json!({"ev":"Schedules","schedules":page,"total":items.len(),"next":(end < items.len()).then_some(end)}))
+    }
+
     fn check_stable_phones(target: &Value) -> Result<(), String> {
         let entries: Vec<&Value> = if let Some(steps) = target["chain"]["steps"].as_array() {
             steps.iter().collect()
@@ -253,6 +272,9 @@ impl Scheduler {
             last_status: previous.and_then(|s| s.last_status.clone()),
             running: previous.map(|s| s.running.clone()).unwrap_or_default(),
         };
+        if item.to_json().to_string().len() > pcdock_net::MAX_JSON_PACKET - 2048 {
+            return Err("расписание превышает предел размера ответа".into());
+        }
         let mut updated = items.clone();
         updated.retain(|s| s.id != id);
         updated.push(item);

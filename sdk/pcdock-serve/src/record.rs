@@ -11,19 +11,27 @@ use serde_json::{json, Value};
 /// Пределы координат сенсора (`ABS_MT_POSITION_X/Y`): из них получаются доли экрана.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ranges {
+    pub min_x: f64,
+    pub min_y: f64,
     pub max_x: f64,
     pub max_y: f64,
 }
 
 /// `getevent -pl`: строки `ABS_MT_POSITION_X : value 0, min 0, max 1079, …`.
 pub fn parse_ranges(out: &str) -> Option<Ranges> {
-    let max = |name: &str| {
+    let field = |name: &str, key: &str| {
         out.lines().filter(|l| l.contains(name)).find_map(|l| {
-            let rest = l.split("max ").nth(1)?;
+            let rest = l.split(key).nth(1)?;
             rest.split(|c: char| c == ',' || c.is_whitespace()).next()?.parse::<f64>().ok()
         })
     };
-    Some(Ranges { max_x: max("ABS_MT_POSITION_X")?, max_y: max("ABS_MT_POSITION_Y")? })
+    let ranges = Ranges {
+        min_x: field("ABS_MT_POSITION_X", "min ").unwrap_or(0.0),
+        min_y: field("ABS_MT_POSITION_Y", "min ").unwrap_or(0.0),
+        max_x: field("ABS_MT_POSITION_X", "max ")?,
+        max_y: field("ABS_MT_POSITION_Y", "max ")?,
+    };
+    (ranges.max_x > ranges.min_x && ranges.max_y > ranges.min_y).then_some(ranges)
 }
 
 /// Сенсор из `getevent -pl`. Для записи требуются слоты Linux MT Protocol B.
@@ -66,6 +74,7 @@ pub struct Gesture {
 /// Что вышло из потока `getevent -lt`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
+    Dropped,
     /// Палец лёг (первая точка нового касания): по ней успевают прочитать экран.
     Down {
         slot: u32,
@@ -90,6 +99,7 @@ struct Finger {
     origin: Option<(f64, f64)>,
     last: (Option<f64>, Option<f64>),
     ended: Option<f64>,
+    rotation: u8,
 }
 
 /// Разбирает `getevent -lt` с отдельным состоянием для каждого слота Protocol B.
@@ -98,6 +108,8 @@ pub struct Tracker {
     device: Option<String>,
     slot: u32,
     fingers: BTreeMap<u32, Finger>,
+    syncing: bool,
+    rotation: u8,
 }
 
 impl Tracker {
@@ -106,7 +118,19 @@ impl Tracker {
     }
 
     pub fn for_device(ranges: Ranges, device: Option<String>) -> Self {
-        Self { ranges, device, slot: 0, fingers: BTreeMap::new() }
+        Self { ranges, device, slot: 0, fingers: BTreeMap::new(), syncing: false, rotation: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        for finger in self.fingers.values_mut() {
+            finger.started = None;
+            finger.origin = None;
+            finger.ended = None;
+        }
+    }
+
+    pub fn set_rotation(&mut self, rotation: u8) {
+        self.rotation = rotation;
     }
 
     /// Строка вида `[  123.456789] /dev/input/event3: EV_ABS ABS_MT_POSITION_X 000001f4`.
@@ -121,6 +145,20 @@ impl Tracker {
         if ev != "EV_KEY" && self.device.as_ref().is_some_and(|name| dev.trim_end_matches(':') != name) {
             return out;
         }
+        if code == "SYN_DROPPED" {
+            self.fingers.clear();
+            self.syncing = true;
+            self.slot = u32::MAX;
+            return vec![Input::Dropped];
+        }
+        if self.syncing {
+            if code == "SYN_REPORT" { self.syncing = false; }
+            if code == "ABS_MT_SLOT" {
+                self.slot = u32::from_str_radix(val, 16).unwrap_or(0);
+            }
+            return out;
+        }
+        if self.slot == u32::MAX && ev == "EV_ABS" && code != "ABS_MT_SLOT" { return out; }
         let hex = || u32::from_str_radix(val, 16).ok();
         match (ev, code) {
             ("EV_ABS", "ABS_MT_SLOT") => {
@@ -129,10 +167,10 @@ impl Tracker {
                 }
             }
             ("EV_ABS", "ABS_MT_POSITION_X") => {
-                self.fingers.entry(self.slot).or_default().last.0 = hex().map(f64::from)
+                self.fingers.entry(self.slot).or_default().last.0 = hex().map(|value| f64::from(value as i32))
             }
             ("EV_ABS", "ABS_MT_POSITION_Y") => {
-                self.fingers.entry(self.slot).or_default().last.1 = hex().map(f64::from)
+                self.fingers.entry(self.slot).or_default().last.1 = hex().map(|value| f64::from(value as i32))
             }
             ("EV_ABS", "ABS_MT_TRACKING_ID") => {
                 if let Some(id) = hex() {
@@ -142,6 +180,7 @@ impl Tracker {
                             finger.ended = Some(t);
                         }
                     } else {
+                        finger.rotation = self.rotation;
                         finger.started = Some(t);
                         finger.origin = None;
                         finger.ended = None;
@@ -162,8 +201,11 @@ impl Tracker {
             ("EV_SYN", "SYN_REPORT") => {
                 for (&slot, finger) in &mut self.fingers {
                     if let (Some(t0), (Some(x), Some(y))) = (finger.started, finger.last) {
-                        let x = (x / self.ranges.max_x).clamp(0.0, 1.0);
-                        let y = (y / self.ranges.max_y).clamp(0.0, 1.0);
+                        let x = ((x - self.ranges.min_x) / (self.ranges.max_x - self.ranges.min_x)).clamp(0.0, 1.0);
+                        let y = ((y - self.ranges.min_y) / (self.ranges.max_y - self.ranges.min_y)).clamp(0.0, 1.0);
+                        let (x, y) = match finger.rotation {
+                            1 => (y, 1.0 - x), 2 => (1.0 - x, 1.0 - y), 3 => (1.0 - y, x), _ => (x, y),
+                        };
                         if finger.origin.is_none() {
                             finger.origin = Some((x, y));
                             out.push(Input::Down { slot, t: t0, x, y });
@@ -205,6 +247,71 @@ pub struct Step {
     pub problem: Option<String>,
 }
 
+impl Step {
+    fn duration(&self) -> f64 {
+        match self.kind.as_str() {
+            "swipe" => num(&self.v, "duration").unwrap_or(0.3),
+            "long" => num(&self.v, "hold").unwrap_or(0.8),
+            "tap" => num(&self.v, "contact_duration").unwrap_or(0.05),
+            "wait" => num(&self.v, "seconds").unwrap_or(0.0),
+            _ => 0.0,
+        }.max(0.0)
+    }
+
+    fn captured_touch(&self) -> bool {
+        self.src == "gesture" && self.v["slot"].is_u64() && self.problem.is_none()
+            && matches!(self.kind.as_str(), "tap" | "long" | "swipe")
+    }
+
+    fn json(&self) -> Value {
+        json!({"id": self.id, "t": self.kind, "time": self.t, "v": self.v, "warn": self.warn,
+            "src": self.src, "pkg": self.pkg, "lua": self.lua, "problem": self.problem})
+    }
+}
+
+fn write_contacts(lua: &mut String, group: &[&Step], previous: &mut f64) -> Result<(), String> {
+    let mut events = Vec::new();
+    let mut slots = [f64::NEG_INFINITY; 10];
+    for step in group {
+        if step.kind == "button" {
+            events.push((step.t, step.lua.as_str(), usize::MAX, 0.0, 0.0));
+            continue;
+        }
+        let (finger, free_at) = slots.iter_mut().enumerate().find(|(_, until)| **until <= step.t)
+            .ok_or("одновременно записано больше десяти касаний")?;
+        let duration = step.duration();
+        let end = step.t + duration;
+        *free_at = end;
+        let xy = |key| num(&step.v, key).ok_or_else(|| format!("нет координаты {key} у шага {}", step.id));
+        let (x, y, ex, ey) = if step.kind == "swipe" {
+            (xy("x1")?, xy("y1")?, xy("x2")?, xy("y2")?)
+        } else {
+            (xy("x")?, xy("y")?, xy("x")?, xy("y")?)
+        };
+        events.push((step.t, "down", finger, x, y));
+        if step.kind == "swipe" {
+            for i in 1..=8 {
+                let k = f64::from(i) / 8.0;
+                events.push((step.t + duration * k, "move", finger, x + (ex - x) * k, y + (ey - y) * k));
+            }
+        }
+        events.push((end, "up", finger, ex, ey));
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (time, phase, finger, x, y) in events {
+        if time > *previous {
+            lua.push_str(&format!("  sleep({})\n", n4(time - *previous)));
+        }
+        if finger == usize::MAX {
+            lua.push_str(&format!("  {phase}\n"));
+        } else {
+            lua.push_str(&format!("  p:touch(\"{phase}\", {}, {}, {{finger = {finger}}})\n", n4(x), n4(y)));
+        }
+        *previous = time.max(*previous);
+    }
+    Ok(())
+}
+
 /// Строка Lua в двойных кавычках.
 pub fn lua_str(s: &str) -> String {
     let mut o = String::from("\"");
@@ -234,11 +341,14 @@ fn n4(x: f64) -> String {
 /// Lua для шага: `Err` с причиной, если шаг не перевести.
 pub fn step_lua(kind: &str, v: &Value) -> Result<String, String> {
     let need = |k: &str| num(v, k).ok_or_else(|| format!("нет поля {k}"));
-    let target = v.get("target").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let target = v.get("target").filter(|target| !target.is_null());
     match kind {
         "tap" => match target {
-            Some(t) => Ok(format!("click({})", lua_str(t))),
-            None => Ok(format!("p:tap({}, {})", n4(need("x")?), n4(need("y")?))),
+            Some(t) => Ok(format!("click({})", target_lua(t)?)),
+            None => {
+                let hold = num(v, "contact_duration").map(|d| format!(", {{hold = {}}}", n4(d))).unwrap_or_default();
+                Ok(format!("p:tap({}, {}{hold})", n4(need("x")?), n4(need("y")?)))
+            }
         },
         "long" => Ok(format!(
             "p:tap({}, {}, {{hold = {}}})",
@@ -266,7 +376,7 @@ pub fn step_lua(kind: &str, v: &Value) -> Result<String, String> {
         }
         "check" => {
             let t = target.ok_or("нет поля target")?;
-            Ok(format!("wait({})", lua_str(t)))
+            Ok(format!("wait({})", target_lua(t)?))
         }
         "wait" => Ok(format!("sleep({})", n4(need("seconds")?))),
         other => Err(format!("этот шаг не перевести в Lua: вид {other}")),
@@ -290,15 +400,46 @@ pub fn element_target(e: &Value) -> Option<String> {
     })
 }
 
+pub fn exact_target(element: &Value) -> Option<Value> {
+    for key in ["id", "desc", "text"] {
+        if let Some(value) = element[key].as_str().filter(|v| !v.is_empty()) {
+            if value.contains('|') || value != value.trim() {
+                return Some(json!({(key): value}));
+            }
+            break;
+        }
+    }
+    element_target(element).map(Value::String)
+}
+
+fn target_lua(target: &Value) -> Result<String, String> {
+    if let Some(text) = target.as_str().filter(|s| !s.is_empty()) {
+        return Ok(lua_str(text));
+    }
+    if let Some(object) = target.as_object().filter(|o| o.len() == 1) {
+        for key in ["text", "id", "desc"] {
+            if let Some(value) = object.get(key).and_then(Value::as_str) {
+                return Ok(format!("{{ {key} = {} }}", lua_str(value)));
+            }
+        }
+    }
+    Err("некорректная цель шага".into())
+}
+
 fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
+
+const MAX_RECORD_STEPS: usize = 4096;
+const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STEP_BYTES: usize = 32 * 1024;
 
 /// Запись одного телефона.
 pub struct Recording {
     pub status: &'static str,
     pub steps: Vec<Step>,
     next_id: u32,
+    step_bytes: usize,
     pub busy: u32,
     pub notice: Option<String>,
     pub foreground: Option<String>,
@@ -314,6 +455,7 @@ impl Recording {
             status: "recording",
             steps: Vec::new(),
             next_id: 1,
+            step_bytes: 0,
             busy: 0,
             notice: None,
             foreground: None,
@@ -332,23 +474,30 @@ impl Recording {
         src: &str,
         pkg: Option<String>,
         warn: Option<String>,
-    ) -> u32 {
+    ) -> Result<u32, String> {
         let id = self.next_id;
-        self.next_id += 1;
+        let next = id.checked_add(1).ok_or("закончились идентификаторы шагов")?;
         let (lua, problem) = match step_lua(kind, &v) {
             Ok(l) => (l, None),
             Err(e) => (String::new(), Some(e)),
         };
-        if self.app.is_none() {
-            self.app = pkg.clone();
+        let step = Step { id, t, kind: kind.into(), v, warn, src: src.into(), pkg, lua, problem };
+        let bytes = step.json().to_string().len();
+        if bytes > MAX_STEP_BYTES || self.step_bytes + bytes > MAX_RECORD_BYTES || self.steps.len() >= MAX_RECORD_STEPS {
+            return Err("достигнут предел размера записи".into());
         }
-        self.steps.push(Step { id, t, kind: kind.into(), v, warn, src: src.into(), pkg, lua, problem });
-        id
+        if self.app.is_none() { self.app = step.pkg.clone(); }
+        self.next_id = next;
+        self.step_bytes += bytes;
+        self.steps.push(step);
+        Ok(id)
     }
 
     /// Правка: шаги из `list` заменяют текущие; `id: 0` новый шаг, не названный `id` удалён,
     /// у шага с новыми `t`/`v` Lua строится заново.
     pub fn set_steps(&mut self, list: &[Value]) -> Result<(), String> {
+        if list.len() > MAX_RECORD_STEPS { return Err("слишком много шагов записи".into()); }
+        let mut bytes = 0;
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut next_id = self.next_id;
@@ -382,9 +531,16 @@ impl Recording {
             };
             let t =
                 time.or(old.map(|o| o.t)).unwrap_or_else(|| out.last().map(|s: &Step| s.t).unwrap_or(0.0));
-            out.push(Step { id: new_id, t, kind, v, warn, src, pkg, lua, problem });
+            let step = Step { id: new_id, t, kind, v, warn, src, pkg, lua, problem };
+            let size = step.json().to_string().len();
+            bytes += size;
+            if size > MAX_STEP_BYTES || bytes > MAX_RECORD_BYTES {
+                return Err("достигнут предел размера записи".into());
+            }
+            out.push(step);
         }
         self.next_id = next_id;
+        self.step_bytes = bytes;
         self.steps = out;
         Ok(())
     }
@@ -407,14 +563,18 @@ impl Recording {
     }
 
     pub fn snapshot(&self, phone: u32) -> Value {
+        self.page(phone, 0, self.steps.len())
+    }
+
+    pub fn page(&self, phone: u32, offset: usize, limit: usize) -> Value {
+        let offset = offset.min(self.steps.len());
+        let end = offset.saturating_add(limit).min(self.steps.len());
         let app = self.app.clone();
         json!({
             "phone": phone,
             "status": self.status,
-            "steps": self.steps.iter().map(|s| json!({
-                "id": s.id, "t": s.kind, "time": s.t, "v": s.v, "warn": s.warn, "src": s.src,
-                "pkg": s.pkg, "lua": s.lua, "problem": s.problem,
-            })).collect::<Vec<_>>(),
+            "steps": self.steps[offset..end].iter().map(Step::json).collect::<Vec<_>>(),
+            "offset": offset, "total": self.steps.len(), "next": (end < self.steps.len()).then_some(end),
             "busy": self.busy > 0,
             "notice": self.notice,
             "foreground": self.foreground,
@@ -436,22 +596,48 @@ impl Recording {
         ));
         let mut problem = None;
         let mut prev = 0.0;
-        for s in &self.steps {
+        let mut steps: Vec<_> = self.steps.iter().collect();
+        // Контакты поступают в момент отпускания. Внутри участка записи восстанавливаем порядок нажатий.
+        let mut start = 0;
+        while start < steps.len() {
+            let end = start + steps[start..].iter().take_while(|s| s.src == "gesture").count();
+            steps[start..end].sort_by(|a, b| a.t.total_cmp(&b.t));
+            start = end.saturating_add(1);
+        }
+        let mut index = 0;
+        while index < steps.len() {
+            let s = steps[index];
+            index += 1;
+            if s.captured_touch() {
+                let mut end = s.t + s.duration();
+                let first = index - 1;
+                while index < steps.len() && steps[index].t < end
+                    && (steps[index].captured_touch() || (steps[index].src == "gesture" && steps[index].kind == "button" && steps[index].problem.is_none())) {
+                    end = end.max(steps[index].t + steps[index].duration());
+                    index += 1;
+                }
+                if index > first + 1 {
+                    if let Err(error) = write_contacts(&mut lua, &steps[first..index], &mut prev) {
+                        problem.get_or_insert(error);
+                    }
+                    continue;
+                }
+            }
             if let Some(pr) = &s.problem {
                 problem.get_or_insert_with(|| format!("шаг {}: {pr}", s.id));
                 continue;
             }
             let gap = s.t - prev;
-            let target = (s.kind == "tap").then(|| s.v["target"].as_str()).flatten();
+            let target = (s.kind == "tap").then(|| s.v.get("target").and_then(|v| target_lua(v).ok())).flatten();
             if s.kind != "wait" && s.src == "gesture" && gap >= 0.6 {
                 if let Some(target) = target {
-                    lua.push_str(&format!("  click({}, {})\n", lua_str(target), n4(gap.clamp(5.0, 600.0))));
-                    prev = prev.max(s.t);
+                    lua.push_str(&format!("  click({}, {})\n", target, n4(gap.clamp(5.0, 600.0))));
+                    prev = prev.max(s.t) + s.duration();
                     continue;
                 }
                 lua.push_str(&format!("  sleep({})\n", n4(gap)));
             }
-            prev = prev.max(s.t);
+            prev = prev.max(s.t) + s.duration();
             lua.push_str(&format!("  {}\n", s.lua));
         }
         lua.push_str("end)\n");
@@ -500,13 +686,13 @@ mod tests {
 ";
 
     fn tracker() -> Tracker {
-        Tracker::new(Ranges { max_x: 1000.0, max_y: 2000.0 })
+        Tracker::new(Ranges { min_x: 0.0, min_y: 0.0, max_x: 1000.0, max_y: 2000.0 })
     }
 
     #[test]
     fn ranges_come_from_getevent_pl() {
         let out = "  ABS (0003):\n    ABS_MT_POSITION_X     : value 0, min 0, max 1079, fuzz 0, flat 0, resolution 0\n    ABS_MT_POSITION_Y     : value 0, min 0, max 2411, fuzz 0, flat 0, resolution 0\n";
-        assert_eq!(parse_ranges(out), Some(Ranges { max_x: 1079.0, max_y: 2411.0 }));
+        assert_eq!(parse_ranges(out), Some(Ranges { min_x: 0.0, min_y: 0.0, max_x: 1079.0, max_y: 2411.0 }));
         assert_eq!(parse_ranges("нет"), None);
     }
 
@@ -569,7 +755,7 @@ mod tests {
                 .unwrap();
         assert_eq!(target, "id:com.a:id/ok");
         let mut record = Recording::new();
-        record.add(18.0, "tap", json!({"target": target}), "gesture", None, None);
+        record.add(18.0, "tap", json!({"target": target}), "gesture", None, None).unwrap();
         let (lua, problem) = record.script("demo", "");
         assert!(problem.is_none());
         assert!(lua.contains("click(\"id:com.a:id/ok\", 18)"));
@@ -604,9 +790,9 @@ mod tests {
     #[test]
     fn steps_are_edited_removed_added_and_the_script_is_assembled() {
         let mut r = Recording::new();
-        let a = r.add(1.0, "tap", json!({"x": 0.5, "y": 0.5}), "gesture", Some("com.a".into()), None);
-        let b = r.add(3.0, "button", json!({"name": "back"}), "gesture", None, None);
-        let c = r.add(4.0, "swipe", json!({"x1": 0.5}), "gesture", None, None);
+        let a = r.add(1.0, "tap", json!({"x": 0.5, "y": 0.5}), "gesture", Some("com.a".into()), None).unwrap();
+        let b = r.add(3.0, "button", json!({"name": "back"}), "gesture", None, None).unwrap();
+        let c = r.add(4.0, "swipe", json!({"x1": 0.5}), "gesture", None, None).unwrap();
         assert!(r.steps[2].problem.is_some());
         r.set_steps(&[
             json!({"id": a, "t": "tap", "v": {"x": 0.5, "y": 0.5, "target": "Войти"}, "src": "gesture", "pkg": "com.a"}),

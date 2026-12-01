@@ -68,7 +68,7 @@ class AudioCap(
             record.startRecording()
             check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord не начал запись" }
             if (worker.isInterrupted) return
-            onConfig(RATE, CHANNELS)
+            synchronized(this) { if (!stopping) onConfig(RATE, CHANNELS) }
             val chunk = ByteArray(RATE / 50 * CHANNELS * 2)
             var offset = 0
             while (!worker.isInterrupted) {
@@ -80,7 +80,9 @@ class AudioCap(
                 }
                 offset += n
                 if (offset == chunk.size && !worker.isInterrupted) {
-                    onAudio(chunk.copyOf(), SystemClock.elapsedRealtimeNanos() / 1000)
+                    synchronized(this) {
+                        if (!stopping) onAudio(chunk.copyOf(), SystemClock.elapsedRealtimeNanos() / 1000)
+                    }
                     offset = 0
                 }
             }

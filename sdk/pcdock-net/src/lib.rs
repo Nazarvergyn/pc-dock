@@ -11,7 +11,7 @@
 mod hub;
 mod outbox;
 
-pub use hub::{Client, Handler, Hub};
+pub use hub::{Client, Handler, Hub, WeakHub};
 pub use outbox::{Outbox, MAX_JSON_PACKET};
 
 /// Тип пакета: JSON.

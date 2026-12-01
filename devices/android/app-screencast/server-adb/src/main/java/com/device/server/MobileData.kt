@@ -82,9 +82,15 @@ object MobileData {
                 connection.connectTimeout = 5000
                 connection.readTimeout = 5000
                 val ip = connection.inputStream.bufferedReader().use {
-                    val data = CharArray(128)
-                    val size = it.read(data)
-                    if (size > 0) String(data, 0, size).trim() else ""
+                    val data = CharArray(129)
+                    var size = 0
+                    while (size < data.size) {
+                        val count = it.read(data, size, data.size - size)
+                        if (count < 0) break
+                        size += count
+                    }
+                    require(size <= 128) { "слишком длинный ответ сервиса IP" }
+                    String(data, 0, size).trim()
                 }
                 result.put("public_ip", ip)
             } finally {

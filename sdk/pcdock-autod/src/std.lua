@@ -105,13 +105,13 @@ function wait_online(p, timeout, mobile)
   repeat
     local ok, n = pcall(function()
       if mobile then return p:mobile_network(math.max(0, deadline - now())) end
-      return p:network()
+      return p:network(math.max(0, deadline - now()))
     end)
-    if ok and n and n.online then
+    if now() < deadline and ok and n and n.online then
       if mobile or not check_url then return n end
       -- Свой адрес проверки (check_url прогона): сеть есть, когда по нему отвечает внешний адрес.
-      local ok2, ip = pcall(function() return p:public_ip() end)
-      if ok2 and ip ~= "" then
+      local ok2, ip = pcall(function() return p:public_ip(nil, math.max(0, deadline - now())) end)
+      if now() < deadline and ok2 and ip ~= "" then
         n.public_ip = ip
         return n
       end

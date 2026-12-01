@@ -96,6 +96,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     @Volatile private var mediaProjection: MediaProjection? = null
     @Volatile private var captureStarting = false
     @Volatile private var destroyed = false
+    private val audioLock = Any()
     private var audioRetryPending = false
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -113,12 +114,14 @@ class ScreenCaptureService : Service(), HostLink.Listener {
 
     // Состояние сессии
     @Volatile private var link: HostLink? = null
-    private var sessionActive = false
+    private var negotiated = false
+    @Volatile private var sessionActive = false
     private var lastHostRx = 0L
     private var stream = StreamConfig()
     private var layout: Layout? = null
 
     // Кадры
+    private val pixels = PackedPixels()
     private var frameBitmap: Bitmap? = null
     private val jpegBuffer = ByteArrayOutputStream()
     private var lastJpeg: ByteArray? = null
@@ -244,8 +247,15 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
             displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
-            Log.d(TAG, "getMediaProjection -> $mediaProjection")
+            mediaProjection = try {
+                checkNotNull(projectionManager.getMediaProjection(resultCode, data))
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Требуется новое разрешение на захват экрана", e)
+                stopForeground(STOP_FOREGROUND_DETACH)
+                showReGrantNotification()
+                stopSelf()
+                return START_NOT_STICKY
+            }
             registerUsbReceiver()
             startCapture()
         } else {
@@ -446,6 +456,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         } catch (_: Exception) {
         }
         frameBitmap = null
+        pixels.clear()
         lastJpeg = null
     }
 
@@ -544,37 +555,34 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             TAG, "Новая раскладка ($reason): экран ${fresh.screenW}x${fresh.screenH} rot=${fresh.rotation} " +
                     "-> поток ${fresh.streamW}x${fresh.streamH} (было ${old.streamW}x${old.streamH}, rot=${old.rotation})"
         )
-        if (fresh.streamW != old.streamW || fresh.streamH != old.streamH || fresh.dpi != old.dpi) {
-            val oldReader = imageReader
-            val reader = newReader(fresh)
-            try {
-                vd.resize(fresh.streamW, fresh.streamH, fresh.dpi)
-                vd.surface = reader.surface
-            } catch (e: Exception) {
-                runCatching { vd.resize(old.streamW, old.streamH, old.dpi) }
-                    .exceptionOrNull()?.let(e::addSuppressed)
-                runCatching { vd.surface = oldReader?.surface }
-                    .exceptionOrNull()?.let(e::addSuppressed)
-                reader.close()
-                if (e.suppressed.isNotEmpty()) {
-                    mediaProjection?.let { projection ->
-                        onProjectionStopped(projection)
-                        runCatching { projection.stop() }
-                    }
+        val oldReader = imageReader
+        val reader = newReader(fresh)
+        try {
+            vd.resize(fresh.streamW, fresh.streamH, fresh.dpi)
+            vd.surface = reader.surface
+        } catch (e: Exception) {
+            runCatching { vd.resize(old.streamW, old.streamH, old.dpi) }
+                .exceptionOrNull()?.let(e::addSuppressed)
+            runCatching { vd.surface = oldReader?.surface }
+                .exceptionOrNull()?.let(e::addSuppressed)
+            reader.close()
+            if (e.suppressed.isNotEmpty()) {
+                mediaProjection?.let { projection ->
+                    onProjectionStopped(projection)
+                    runCatching { projection.stop() }
                 }
-                throw e
             }
-            imageReader = reader
-            layout = fresh
-            link?.discardVideo()
-            pendingImage?.close()
-            pendingImage = null
-            oldReader?.setOnImageAvailableListener(null, null)
-            oldReader?.close()
-            frameBitmap?.recycle()
-            frameBitmap = null
-            lastJpeg = null // кадр прежнего размера отправлять нельзя
+            throw e
         }
+        imageReader = reader
+        link?.discardVideo()
+        pendingImage?.close()
+        pendingImage = null
+        oldReader?.setOnImageAvailableListener(null, null)
+        oldReader?.close()
+        frameBitmap?.recycle()
+        frameBitmap = null
+        lastJpeg = null // кадр прежнего размера отправлять нельзя
         layout = fresh
         sendDisplayInfo()
     }
@@ -659,9 +667,11 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         lateinit var cap: AudioCapture
         cap = AudioCapture(projection, object : AudioCapture.Listener {
             override fun onPcm(data: ByteArray, ptsUs: Long) {
-                if (source.isClosed || audioCapture !== cap || !canDeliverAudio()) return
-                source.offerAudio(Messages.audioFrame(data, ptsUs).encode())
-                audioFramesSent++
+                synchronized(audioLock) {
+                    if (source.isClosed || audioCapture !== cap || !canDeliverAudio()) return
+                    source.offerAudio(Messages.audioFrame(data, ptsUs).encode())
+                    audioFramesSent++
+                }
             }
 
             override fun onError(message: String) {
@@ -689,9 +699,14 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     private fun stopAudio() {
-        audioCapture?.stop()
-        audioCapture = null
-        audioActive = false
+        val old = synchronized(audioLock) {
+            val capture = audioCapture
+            audioCapture = null
+            audioActive = false
+            link?.discardAudio()
+            capture
+        }
+        old?.stop()
     }
 
     private fun restoreMusicVolume() {
@@ -755,20 +770,16 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             val height = image.height
             val plane = image.planes[0]
             val pixelStride = plane.pixelStride
-            val rowPadding = plane.rowStride - pixelStride * width
-            val paddedWidth = width + rowPadding / pixelStride
 
             var bitmap = frameBitmap
-            if (bitmap == null || bitmap.width != paddedWidth || bitmap.height != height) {
+            if (bitmap == null || bitmap.width != width || bitmap.height != height) {
                 bitmap?.recycle()
-                bitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 frameBitmap = bitmap
             }
-            bitmap.copyPixelsFromBuffer(plane.buffer)
-            val frame = if (rowPadding == 0) bitmap else Bitmap.createBitmap(bitmap, 0, 0, width, height)
+            bitmap.copyPixelsFromBuffer(pixels.pack(plane.buffer, pixelStride * width, height, plane.rowStride))
             jpegBuffer.reset()
-            frame.compress(Bitmap.CompressFormat.JPEG, stream.jpegQuality.coerceIn(1, 100), jpegBuffer)
-            if (frame !== bitmap) frame.recycle()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, stream.jpegQuality.coerceIn(1, 100), jpegBuffer)
 
             val jpeg = jpegBuffer.toByteArray()
             lastJpeg = jpeg
@@ -841,6 +852,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         connects++
         val l = Link(descriptor, this)
         link = l
+        negotiated = false
         sessionActive = false
         stream = StreamConfig()
         Log.d(TAG, "USB подключён (#$connects): ${accessory.manufacturer} ${accessory.model}, жду HELLO от ПК")
@@ -875,6 +887,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         if (link !== source) return
         Log.w(TAG, "USB отключён: $reason (кадров отправлено=$framesSent)")
         link = null
+        negotiated = false
         sessionActive = false
         stopAudio()
         releaseDockWakeLock()
@@ -900,6 +913,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
 
     private fun handlePacketUnsafe(p: Packet) {
         val l = link ?: return
+        if (!negotiated && p.type != Proto.T_HELLO) return
         lastHostRx = SystemClock.elapsedRealtime()
         when (p.type) {
             Proto.T_HELLO -> onHostHello(l, p)
@@ -916,6 +930,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
                             "качество=${s.jpegQuality} fps=${s.maxFps}"
                 )
                 stream.video = s.video
+                if (!s.video) l.discardVideo()
                 stream.audio = s.audio
                 stream.maxWidth = s.maxWidth
                 stream.maxHeight = s.maxHeight
@@ -970,6 +985,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         Log.d(TAG, "HELLO от ПК: ${hello.name}, версия $versionMax, возможности ${hello.capabilities}")
         // Любой HELLO перезапускает сессию: настройки потока сбрасываются
         stopAudio()
+        negotiated = true
         sessionActive = true
         stream = StreamConfig()
         relayout("HELLO")

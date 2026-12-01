@@ -90,7 +90,7 @@ fn main() {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(args.wait.min(15)) {
         farm.drain();
-        if !farm.phones().is_empty() {
+        if farm.phones_info().iter().any(|phone| opts.only_serial.as_ref().is_none_or(|s| phone.serial.as_ref() == Some(s))) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));

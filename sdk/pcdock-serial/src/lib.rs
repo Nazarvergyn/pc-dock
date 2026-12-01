@@ -228,8 +228,7 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
         let s = &mut self.session;
         let r = match cmd {
             InputCmd::DeviceEnable { kind, on } => {
-                s.device_enable(*kind, *on);
-                Ok(())
+                s.device_enable(*kind, *on).map_err(|e| e.to_string())
             }
             InputCmd::Touch { cid, phase, x, y, width, height, pressure } => {
                 let mut pt = TouchPoint::new(*cid, *phase, *x, *y);
@@ -251,20 +250,16 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
             InputCmd::ScrollH { ticks } => s.scroll_h(*ticks).map_err(|e| e.to_string()),
             InputCmd::Key { usage, down } => s.key(*usage, *down).map_err(|e| e.to_string()),
             InputCmd::ReleaseAll => {
-                s.release_all();
-                Ok(())
+                s.release_all().map_err(|e| e.to_string())
             }
             InputCmd::RequestFrame => {
-                s.request_frame();
-                Ok(())
+                s.request_frame().map_err(|e| e.to_string())
             }
             InputCmd::Wake => {
-                s.wake();
-                Ok(())
+                s.wake().map_err(|e| e.to_string())
             }
             InputCmd::Command { req, body } => {
-                s.command(*req, body);
-                Ok(())
+                s.command(*req, body).map_err(|e| e.to_string())
             }
             InputCmd::SetStream { video, audio, max_fps } => {
                 s.set_stream(SetStream {
@@ -272,8 +267,7 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
                     audio: *audio,
                     max_fps: *max_fps,
                     ..SetStream::default()
-                });
-                Ok(())
+                }).map_err(|e| e.to_string())
             }
         };
         r.map_err(LinkError::Fatal)
@@ -291,7 +285,8 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
 
     fn shutdown(&mut self) {
         if self.stream.is_some() {
-            self.session.release_all();
+            let _ = self.flush();
+            let _ = self.session.release_all();
             let _ = self.flush();
             if let Some(stream) = self.stream.as_mut() {
                 let _ = stream.flush();

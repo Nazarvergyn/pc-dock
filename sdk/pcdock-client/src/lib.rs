@@ -322,50 +322,52 @@ impl Client {
             thread::Builder::new()
                 .name("pcdock-client-read".into())
                 .spawn(move || {
-                    while let Ok((kind, body)) = read_packet(&mut reader) {
-                        if kind != KIND_JSON {
-                            if let Some(handle) = handler() {
-                                handle(Received::Binary(kind, body));
-                            } else if matches!(kind, KIND_ARTIFACT | KIND_FILE) {
-                                if !send_reliable(&bin_tx, (kind, body)) {
-                                    break;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        while let Ok((kind, body)) = read_packet(&mut reader) {
+                            if kind != KIND_JSON {
+                                if let Some(handle) = handler() {
+                                    handle(Received::Binary(kind, body));
+                                } else if matches!(kind, KIND_ARTIFACT | KIND_FILE) {
+                                    if !send_reliable(&bin_tx, (kind, body)) {
+                                        break;
+                                    }
+                                } else {
+                                    // Медленный потребитель кадров пропускает устаревшие данные.
+                                    let _ = bin_tx.try_send((kind, body));
                                 }
-                            } else {
-                                // Медленный потребитель кадров пропускает устаревшие данные.
-                                let _ = bin_tx.try_send((kind, body));
-                            }
-                            continue;
-                        }
-                        if body.len() > pcdock_net::MAX_JSON_PACKET {
-                            break;
-                        }
-                        let Ok(v) = serde_json::from_slice::<Value>(&body) else { continue };
-                        if let Some(id) = v.get("id").and_then(Value::as_u64) {
-                            let waiting = pending.lock().unwrap().remove(&id);
-                            if let Some((tx, on_reply)) = waiting {
-                                if let Some(on_reply) = on_reply {
-                                    on_reply(&v);
-                                }
-                                let _ = tx.send(v);
                                 continue;
                             }
-                        }
-                        if let Some(handle) = handler() {
-                            handle(Received::Event(v));
-                        } else if let Err(mpsc::TrySendError::Full(_)) = events_tx.try_send(v) {
-                            if event_reader.load(Ordering::Acquire) {
+                            if body.len() > pcdock_net::MAX_JSON_PACKET {
                                 break;
                             }
+                            let Ok(v) = serde_json::from_slice::<Value>(&body) else { continue };
+                            if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                                let waiting = pending.lock().unwrap().remove(&id);
+                                if let Some((tx, on_reply)) = waiting {
+                                    if let Some(on_reply) = on_reply {
+                                        on_reply(&v);
+                                    }
+                                    let _ = tx.send(v);
+                                    continue;
+                                }
+                            }
+                            if let Some(handle) = handler() {
+                                handle(Received::Event(v));
+                            } else if let Err(mpsc::TrySendError::Full(_)) = events_tx.try_send(v) {
+                                if event_reader.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
                         }
-                    }
+                    }));
                     closed.store(true, Ordering::SeqCst);
                     // Все ждущие получают отказ: отправитель отпускается.
                     pending.lock().unwrap().clear();
-                    if let Some(handle) = handler() {
-                        handle(Received::Closed);
-                    }
                     if let Some(write) = write.upgrade() {
                         write.lock().unwrap().take();
+                    }
+                    if let Some(handle) = handler() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(Received::Closed)));
                     }
                 })
                 .map_err(|e| Error::Io(e.to_string()))?;
@@ -409,13 +411,17 @@ impl Client {
 
     /// Отправляет бинарный пакет (например, данные файла).
     pub fn send_binary(&self, kind: u8, payload: &[u8]) -> Result<(), Error> {
+        let mut writer = self.inner.write.lock().unwrap();
+        self.write_locked(&mut writer, kind, payload)
+    }
+
+    fn write_locked(&self, writer: &mut Option<Box<dyn Write + Send>>, kind: u8, payload: &[u8]) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
         if payload.len() >= MAX_PACKET_SIZE {
             return Err(Error::Protocol("пакет превышает 32 МиБ".into()));
         }
-        let mut writer = self.inner.write.lock().unwrap();
         let w = writer.as_mut().ok_or(Error::Closed)?;
         if let Err(error) = w.write_all(&envelope(kind, payload)).and_then(|_| w.flush()) {
             self.inner.closed.store(true, Ordering::SeqCst);
@@ -467,19 +473,43 @@ impl Client {
         cancelled: &dyn Fn() -> bool,
         abandon: &dyn Fn(u64),
     ) -> Result<Value, Error> {
-        if cancelled() {
+        let started = Instant::now();
+        let wire_timeout = msg["pcdock_timeout_ms"].as_u64().map(Duration::from_millis);
+        let timeout = wire_timeout.map_or(timeout, |wire| timeout.min(wire));
+        let expired = || cancelled() || started.elapsed() >= timeout;
+        if expired() {
             return Err(Error::Timeout);
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let obj = msg.as_object_mut().ok_or_else(|| Error::Protocol("запрос должен быть объектом".into()))?;
         obj.insert("id".into(), id.into());
         let (tx, rx) = mpsc::sync_channel::<Value>(1);
-        self.inner.pending.lock().unwrap().insert(id, (tx, handler));
-        if let Err(e) = self.write(&msg) {
-            self.inner.pending.lock().unwrap().remove(&id);
-            return Err(e);
+        {
+            let mut writer = loop {
+                if expired() {
+                    return Err(Error::Timeout);
+                }
+                match self.inner.write.try_lock() {
+                    Ok(writer) => break writer,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        thread::sleep(timeout.saturating_sub(started.elapsed()).min(Duration::from_millis(5)));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Closed),
+                }
+            };
+            if wire_timeout.is_some() {
+                msg["pcdock_timeout_ms"] = (timeout.saturating_sub(started.elapsed()).as_millis() as u64).into();
+            }
+            let payload = msg.to_string();
+            if expired() {
+                return Err(Error::Timeout);
+            }
+            self.inner.pending.lock().unwrap().insert(id, (tx, handler));
+            if let Err(error) = self.write_locked(&mut writer, KIND_JSON, payload.as_bytes()) {
+                self.inner.pending.lock().unwrap().remove(&id);
+                return Err(error);
+            }
         }
-        let started = std::time::Instant::now();
         let reply = loop {
             let remaining = timeout.saturating_sub(started.elapsed());
             if cancelled() || remaining.is_zero() {

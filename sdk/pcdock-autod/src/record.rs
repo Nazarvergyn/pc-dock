@@ -19,7 +19,7 @@ const MAX_RECORDING_DURATION: Duration = Duration::from_secs(15 * 60);
 /// Идущая запись одного телефона.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<Vec<PathBuf>, String>>>,
+    thread: Option<JoinHandle<Result<(Vec<PathBuf>, Option<String>), String>>>,
 }
 
 struct FrameWatch<'a>(&'a dyn Backend, u32);
@@ -85,8 +85,8 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
                     if dimensions.is_some_and(|size| size != (width, height)) {
                         let video = avi.take().unwrap();
                         if video.finish()? > 0 {
-                            remaining_bytes = remaining_bytes.saturating_sub(fs::metadata(&path)?.len());
                             paths.push(path.clone());
+                            remaining_bytes = remaining_bytes.saturating_sub(fs::metadata(&path)?.len());
                         } else {
                             let _ = fs::remove_file(&path);
                         }
@@ -128,19 +128,19 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
             match frames {
                 Ok(n) if n > 0 => {
                     paths.push(path);
-                    Ok(paths)
+                    Ok((paths, None))
                 }
                 Ok(_) => {
                     if paths.last() != Some(&path) {
                         let _ = fs::remove_file(&path);
                     }
-                    Ok(paths)
+                    Ok((paths, None))
                 }
                 Err(error) => {
                     if paths.last() != Some(&path) {
                         let _ = fs::remove_file(&path);
                     }
-                    Err(error.to_string())
+                    Ok((paths, Some(error.to_string())))
                 }
             }
         })
@@ -150,10 +150,14 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
 
 impl Recorder {
     pub fn finish(self) -> Result<Option<PathBuf>, String> {
-        self.finish_segments().map(|paths| paths.into_iter().next())
+        let (paths, error) = self.finish_segments()?;
+        match error {
+            Some(error) => Err(format!("{error}; завершённые сегменты: {paths:?}")),
+            None => Ok(paths.into_iter().next()),
+        }
     }
 
-    pub fn finish_segments(mut self) -> Result<Vec<PathBuf>, String> {
+    pub fn finish_segments(mut self) -> Result<(Vec<PathBuf>, Option<String>), String> {
         self.stop.store(true, Ordering::Release);
         let thread = self.thread.take().ok_or("не удалось запустить запись экрана")?;
         thread.join().map_err(|_| "поток записи экрана аварийно завершился")?

@@ -217,11 +217,13 @@ impl Session {
         }
     }
 
-    fn queue_controls(&mut self, requests: Vec<ControlRequest>) {
+    fn queue_controls(&mut self, requests: Vec<ControlRequest>) -> bool {
         if self.tx.len() + requests.len() <= MAX_PENDING_TRANSMITS {
             self.tx.extend(requests.into_iter().map(Transmit::Control));
+            true
         } else {
             self.finish(DisconnectReason::Overloaded);
+            false
         }
     }
 
@@ -497,45 +499,48 @@ impl Session {
     }
 
     /// Просит телефон изменить параметры потока. Телефон ответит новым `DisplayInfo`.
-    pub fn set_stream(&mut self, settings: SetStream) {
-        if self.state == State::Active {
-            self.send_packet(settings.to_packet());
-        }
+    pub fn set_stream(&mut self, settings: SetStream) -> Result<(), InputError> {
+        self.send_active(settings.to_packet())
     }
 
     /// Просит телефон прислать текущее содержимое экрана.
-    pub fn request_frame(&mut self) {
-        if self.state == State::Active {
-            self.send_packet(request_frame_packet());
-        }
+    pub fn request_frame(&mut self) -> Result<(), InputError> {
+        self.send_active(request_frame_packet())
     }
 
     /// Просит телефон включить экран на минуту (разблокировка вручную).
-    pub fn wake(&mut self) {
-        if self.state == State::Active {
-            self.send_packet(wake_packet());
-        }
+    pub fn wake(&mut self) -> Result<(), InputError> {
+        self.send_active(wake_packet())
     }
 
-    /// Отправляет команду компаньону на телефоне; ответ придёт событием `Event::CommandResult` с тем же `req`.
-    pub fn command(&mut self, req: u32, body: &str) {
-        if self.state == State::Active && body.len() <= MAX_COMMAND_BYTES {
-            self.send_packet(command_packet(req, body));
+    /// Отправляет команду компаньону. Ответ содержит тот же req.
+    pub fn command(&mut self, req: u32, body: &str) -> Result<(), InputError> {
+        if body.len() > MAX_COMMAND_BYTES {
+            return Err(InputError::CommandTooLarge);
         }
+        self.send_active(command_packet(req, body))
     }
 
-    // ----- команды ввода (PROTOCOL.md §8) -----
+    fn send_active(&mut self, packet: Packet) -> Result<(), InputError> {
+        if self.state != State::Active {
+            return Err(InputError::SessionInactive);
+        }
+        self.send_packet(packet);
+        if self.state == State::Idle { Err(InputError::QueueFull) } else { Ok(()) }
+    }
 
-    fn with_input<R>(&mut self, f: impl FnOnce(&mut Input, &mut Vec<ControlRequest>) -> R) -> R {
+    fn with_input(&mut self, f: impl FnOnce(&mut Input, &mut Vec<ControlRequest>) -> Result<(), InputError>) -> Result<(), InputError> {
         let mut ctrl = Vec::new();
-        let result = f(&mut self.input, &mut ctrl);
-        self.queue_controls(ctrl);
-        result
+        f(&mut self.input, &mut ctrl)?;
+        if self.queue_controls(ctrl) { Ok(()) } else { Err(InputError::QueueFull) }
     }
 
     /// Включает или отключает устройство ввода (отключение снимает его с телефона).
-    pub fn device_enable(&mut self, kind: DeviceKind, enabled: bool) {
-        self.with_input(|i, out| i.set_enabled(kind, enabled, out));
+    pub fn device_enable(&mut self, kind: DeviceKind, enabled: bool) -> Result<(), InputError> {
+        self.with_input(|i, out| {
+            i.set_enabled(kind, enabled, out);
+            Ok(())
+        })
     }
 
     pub fn touch(&mut self, point: TouchPoint) -> Result<(), InputError> {
@@ -572,7 +577,10 @@ impl Session {
     }
 
     /// Отпускает всё нажатое (например, при потере фокуса окна).
-    pub fn release_all(&mut self) {
-        self.with_input(|i, out| i.release_all(out));
+    pub fn release_all(&mut self) -> Result<(), InputError> {
+        self.with_input(|i, out| {
+            i.release_all(out);
+            Ok(())
+        })
     }
 }

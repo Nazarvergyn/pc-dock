@@ -220,8 +220,7 @@ impl Registry {
     // ----- ввод (маршрутизация в сессию трубки) -----
 
     pub fn device_enable(&mut self, id: PhoneId, kind: DeviceKind, on: bool) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.device_enable(kind, on);
-        Ok(())
+        Ok(self.slot_mut(id)?.session.device_enable(kind, on)?)
     }
 
     pub fn touch(&mut self, id: PhoneId, point: TouchPoint) -> Result<(), FarmError> {
@@ -282,24 +281,20 @@ impl Registry {
     }
 
     pub fn release_all(&mut self, id: PhoneId) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.release_all();
-        Ok(())
+        Ok(self.slot_mut(id)?.session.release_all()?)
     }
 
     pub fn request_frame(&mut self, id: PhoneId) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.request_frame();
-        Ok(())
+        Ok(self.slot_mut(id)?.session.request_frame()?)
     }
 
     pub fn wake(&mut self, id: PhoneId) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.wake();
-        Ok(())
+        Ok(self.slot_mut(id)?.session.wake()?)
     }
 
     pub fn set_stream(&mut self, id: PhoneId, video: bool, audio: bool) -> Result<(), FarmError> {
         let s = SetStream { video, audio, ..SetStream::default() };
-        self.slot_mut(id)?.session.set_stream(s);
-        Ok(())
+        Ok(self.slot_mut(id)?.session.set_stream(s)?)
     }
 }
 

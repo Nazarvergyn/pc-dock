@@ -258,11 +258,14 @@ class Injector(private val screen: ScreenInfo) {
     /** Биты модификаторов HID → usage-коды клавиш (0xE0..0xE7). */
     private fun modifierUsages(mods: Int) = (0..7).filter { mods and (1 shl it) != 0 }.map { 0xE0 + it }.toSet()
 
+    private val keyDownTimes = mutableMapOf<Int, Long>()
+
     private fun key(action: Int, usage: Int, now: Long, meta: Int): Boolean {
         val code = Keymap.androidKey(usage)
         if (code == 0) return false
-        val e = KeyEvent(now, now, action, code, 0, meta, 0, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        val e = KeyEvent(keyDownTimes[usage] ?: now, now, action, code, 0, meta, 0, 0, 0, InputDevice.SOURCE_KEYBOARD)
         injectAccepted(e)
+        if (action == KeyEvent.ACTION_DOWN) keyDownTimes[usage] = now else keyDownTimes.remove(usage)
         return true
     }
 

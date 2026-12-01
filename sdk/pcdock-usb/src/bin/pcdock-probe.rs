@@ -33,7 +33,7 @@ fn jpeg_dims(data: &[u8]) -> Option<(u16, u16)> {
     None
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     let seconds: u64 = args
@@ -50,28 +50,32 @@ fn main() {
         for vid in ANDROID_VIDS {
             println!("SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{vid:04x}\", MODE=\"0660\", TAG+=\"uaccess\"");
         }
-        return;
+        return Ok(());
     }
     if has("--hotplug") {
         // Слушает события подключения указанное число секунд и печатает, когда они приходят.
         use pcdock_core::link::Discovery;
         let mut d = match pcdock_usb::UsbDiscovery::new(ANDROID_VIDS.to_vec()) {
             Ok(d) => d,
-            Err(e) => return eprintln!("USB недоступен: {e}"),
+            Err(e) => return Err(format!("USB недоступен: {e}")),
         };
         println!("события подключения: {}", if d.has_hotplug() { "есть" } else { "нет (только опрос)" });
         let t0 = std::time::Instant::now();
+        let mut previous = None;
+        let mut last_scan = t0;
         while t0.elapsed().as_secs() < seconds {
-            if d.changed() {
-                println!(
-                    "[{:>5.1} с] изменение: {:?}",
-                    t0.elapsed().as_secs_f32(),
-                    d.scan().iter().map(|s| s.address.to_string()).collect::<Vec<_>>()
-                );
+            if previous.is_none() || d.changed() || (!d.has_hotplug() && last_scan.elapsed() >= Duration::from_millis(500)) {
+                last_scan = Instant::now();
+                let mut current: Vec<_> = d.try_scan().map_err(|e| e.to_string())?.into_iter().map(|s| s.address).collect();
+                current.sort();
+                if previous.as_ref() != Some(&current) {
+                    println!("[{:>5.1} с] устройства: {:?}", t0.elapsed().as_secs_f32(), current);
+                    previous = Some(current);
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        return;
+        return Ok(());
     }
     if has("--list") {
         match list_phones(&ANDROID_VIDS, has("--serials")) {
@@ -82,13 +86,13 @@ fn main() {
                     println!("{}\t{:04x}:{:04x}\t{:?}\t{serial}", p.port, p.vid, p.pid, p.mode);
                 }
             }
-            Err(e) => eprintln!("не удалось перечислить USB: {e}"),
+            Err(e) => return Err(format!("не удалось перечислить USB: {e}")),
         }
-        return;
+        return Ok(());
     }
     let port = match value_of("--port").map(|p| p.parse()).transpose() {
         Ok(p) => p,
-        Err(e) => return eprintln!("--port: {e}"),
+        Err(e) => return Err(format!("--port: {e}")),
     };
     let serial = value_of("--serial");
     let target = (port.is_some() || serial.is_some()).then_some(PhoneSelector { port, serial });
@@ -112,16 +116,17 @@ fn main() {
 
     let mut dock = match Dock::new(config, Settings { target, ..Settings::default() }) {
         Ok(d) => d,
-        Err(e) => return eprintln!("не удалось запустить USB: {e}"),
+        Err(e) => return Err(format!("не удалось запустить USB: {e}")),
     };
     log("ищу телефон и перевожу его в режим аксессуара...".into());
     if let Err(e) = dock.connect() {
-        return eprintln!("не удалось подключиться: {e}");
+        return Err(format!("не удалось подключиться: {e}"));
     }
     log("подключён, сессия запущена".into());
     let mut connected_at = Instant::now();
 
     let deadline = t0 + Duration::from_secs(seconds);
+    let mut outcome = Ok(());
     let mut tapped = false;
     let mut last_dims = None;
     let mut frames = 0u32;
@@ -131,7 +136,7 @@ fn main() {
             release_at = None;
             log("связь потеряна, подключаюсь заново".into());
             if let Err(e) = dock.connect() {
-                log(format!("не получилось: {e}"));
+                outcome = Err(format!("не получилось: {e}"));
                 break;
             }
             connected_at = Instant::now();
@@ -170,7 +175,7 @@ fn main() {
                 }
             }
             Err(e) => {
-                log(format!("ошибка: {e}"));
+                outcome = Err(format!("ошибка: {e}"));
                 break;
             }
         }
@@ -187,4 +192,5 @@ fn main() {
     log("завершаю: снимаю устройства ввода, сбрасываю USB".into());
     dock.shutdown();
     log("готово".into());
+    outcome
 }

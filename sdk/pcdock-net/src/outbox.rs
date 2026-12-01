@@ -23,11 +23,14 @@ pub enum Out {
 struct State {
     json: VecDeque<String>,
     json_bytes: usize,
-    bulk: VecDeque<(u8, Vec<u8>)>,
-    latest: VecDeque<(u32, u8, Vec<u8>)>,
+    json_issued: u64,
+    json_sent: u64,
+    json_streak: u8,
+    bulk: VecDeque<(u64, u8, Vec<u8>)>,
+    latest: VecDeque<(u32, u64, u8, Vec<u8>)>,
     latest_bytes: usize,
     frame_sequences: HashMap<u32, u64>,
-    lossy: VecDeque<(u8, Vec<u8>)>,
+    lossy: VecDeque<(u64, u8, Vec<u8>)>,
     lossy_bytes: usize,
     media_turn: usize,
     closed: bool,
@@ -65,6 +68,7 @@ impl Outbox {
             return false;
         }
         st.json_bytes += text.len();
+        st.json_issued += 1;
         st.json.push_back(text);
         self.ready.notify_one();
         true
@@ -81,6 +85,7 @@ impl Outbox {
             return false;
         }
         st.json_bytes += text.len();
+        st.json_issued += 1;
         st.json.push_back(text);
         self.ready.notify_one();
         true
@@ -101,23 +106,29 @@ impl Outbox {
         if st.closed || payload.len() > LATEST_QUEUE_BYTES {
             return false;
         }
+        let barrier = st.json_issued;
         if seq.is_some_and(|seq| st.frame_sequences.get(&phone).is_some_and(|high| seq < *high)) {
             return false;
         }
-        if let Some(i) = st.latest.iter().position(|(id, _, _)| *id == phone) {
-            let old_size = st.latest[i].2.len();
+        if let Some(i) = st.latest.iter().position(|(id, ..)| *id == phone) {
+            // Не переносим ожидающий кадр за каждое новое сообщение JSON.
+            // Клиент повторит публикацию свежего кадра после выдачи предыдущего.
+            if barrier > st.latest[i].1 && st.json_sent < barrier {
+                return false;
+            }
+            let old_size = st.latest[i].3.len();
             let bytes = st.latest_bytes - old_size + payload.len();
             if bytes > LATEST_QUEUE_BYTES {
                 return false;
             }
-            st.latest[i] = (phone, kind, payload);
+            st.latest[i] = (phone, barrier, kind, payload);
             st.latest_bytes = bytes;
         } else {
             if st.latest_bytes + payload.len() > LATEST_QUEUE_BYTES {
                 return false;
             }
             st.latest_bytes += payload.len();
-            st.latest.push_back((phone, kind, payload));
+            st.latest.push_back((phone, barrier, kind, payload));
         }
         if let Some(seq) = seq {
             st.frame_sequences.insert(phone, seq);
@@ -129,8 +140,8 @@ impl Outbox {
     pub fn discard_latest(&self, phone: u32) {
         let mut st = self.state.lock().unwrap();
         st.frame_sequences.remove(&phone);
-        if let Some(i) = st.latest.iter().position(|(id, _, _)| *id == phone) {
-            let (_, _, payload) = st.latest.remove(i).unwrap();
+        if let Some(i) = st.latest.iter().position(|(id, ..)| *id == phone) {
+            let (_, _, _, payload) = st.latest.remove(i).unwrap();
             st.latest_bytes -= payload.len();
         }
     }
@@ -142,11 +153,12 @@ impl Outbox {
             return;
         }
         while st.lossy.len() >= LOSSY_QUEUE_LIMIT || st.lossy_bytes + payload.len() > LOSSY_QUEUE_BYTES {
-            let (_, old) = st.lossy.pop_front().unwrap();
+            let (_, _, old) = st.lossy.pop_front().unwrap();
             st.lossy_bytes -= old.len();
         }
         st.lossy_bytes += payload.len();
-        st.lossy.push_back((kind, payload));
+        let barrier = st.json_issued;
+        st.lossy.push_back((barrier, kind, payload));
         self.ready.notify_one();
     }
 
@@ -178,7 +190,8 @@ impl Outbox {
                 return false;
             }
             if st.bulk.len() < BULK_QUEUE_LIMIT {
-                st.bulk.push_back((kind, payload));
+                let barrier = st.json_issued;
+                st.bulk.push_back((barrier, kind, payload));
                 self.ready.notify_one();
                 return true;
             }
@@ -212,7 +225,7 @@ impl Outbox {
             if st.closed || cancelled() {
                 return false;
             }
-            if !st.bulk.iter().any(|(kind, payload)| matches(*kind, payload)) {
+            if !st.bulk.iter().any(|(_, kind, payload)| matches(*kind, payload)) {
                 return true;
             }
             let left = end.saturating_duration_since(std::time::Instant::now());
@@ -223,8 +236,14 @@ impl Outbox {
         }
     }
 
+    pub fn discard_lossy(&self, matches: impl Fn(u8, &[u8]) -> bool) {
+        let mut st = self.state.lock().unwrap();
+        st.lossy.retain(|(_, kind, payload)| !matches(*kind, payload));
+        st.lossy_bytes = st.lossy.iter().map(|(_, _, bytes)| bytes.len()).sum();
+    }
+
     pub fn discard_bulk(&self, matches: impl Fn(u8, &[u8]) -> bool) {
-        self.state.lock().unwrap().bulk.retain(|(kind, payload)| !matches(*kind, payload));
+        self.state.lock().unwrap().bulk.retain(|(_, kind, payload)| !matches(*kind, payload));
         self.space.notify_all();
     }
 
@@ -239,25 +258,42 @@ impl Outbox {
     }
 
     fn take(&self, st: &mut State) -> Option<Out> {
-        if let Some(j) = st.json.pop_front() {
-            st.json_bytes -= j.len();
-            self.space.notify_all();
-            return Some(Out::Json(j));
-        }
-        for _ in 0..3 {
-            let turn = st.media_turn;
-            st.media_turn = (turn + 1) % 3;
-            let packet = match turn {
-                0 => st.bulk.pop_front().inspect(|_| self.space.notify_all()),
-                1 => st.latest.pop_front().map(|(_, kind, payload)| {
-                    st.latest_bytes -= payload.len();
-                    (kind, payload)
-                }),
-                _ => st.lossy.pop_front().inspect(|(_, payload)| st.lossy_bytes -= payload.len()),
-            };
-            if let Some((kind, payload)) = packet {
-                return Some(Out::Binary { kind, payload });
+        if st.json.is_empty() || st.json_streak >= 8 {
+            // Бинарные данные можно выдать, когда отправлены предшествующие им метаданные.
+            for _ in 0..3 {
+                let turn = st.media_turn;
+                st.media_turn = (turn + 1) % 3;
+                let packet = match turn {
+                    0 if st.bulk.front().is_some_and(|p| p.0 <= st.json_sent) => {
+                        self.space.notify_all();
+                        st.bulk.pop_front().map(|(_, kind, data)| (kind, data))
+                    }
+                    1 if st.latest.front().is_some_and(|p| p.1 <= st.json_sent) => {
+                        st.latest.pop_front().map(|(_, _, kind, data)| {
+                            st.latest_bytes -= data.len();
+                            (kind, data)
+                        })
+                    }
+                    2 if st.lossy.front().is_some_and(|p| p.0 <= st.json_sent) => {
+                        st.lossy.pop_front().map(|(_, kind, data)| {
+                            st.lossy_bytes -= data.len();
+                            (kind, data)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((kind, payload)) = packet {
+                    st.json_streak = 0;
+                    return Some(Out::Binary { kind, payload });
+                }
             }
+        }
+        if let Some(text) = st.json.pop_front() {
+            st.json_bytes -= text.len();
+            st.json_sent += 1;
+            st.json_streak = st.json_streak.saturating_add(1);
+            self.space.notify_all();
+            return Some(Out::Json(text));
         }
         None
     }

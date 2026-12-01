@@ -125,27 +125,23 @@ impl RunLog {
         };
         let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if from < first {
-                if let Some(path) = &self.path {
-                    match replay(path, from, first, &sub) {
-                        Ok(true) => {}
-                        Ok(false) => return false,
-                        Err(e) => log::warn!("не удалось прочитать журнал {}: {e}", path.display()),
-                    }
-                }
+                let path = self.path.as_ref().ok_or_else(|| format!("нет событий с {from} по {}", first - 1))?;
+                replay(path, from, Some(first), &sub).map_err(|e| e.to_string())?;
             }
-            recent.iter().filter(|event| sequence(event).is_some_and(|seq| seq >= from))
+            Ok::<bool, String>(recent.iter().filter(|event| sequence(event).is_some_and(|seq| seq >= from))
                 .all(|event| {
                     let active = !delivery.lock().unwrap().closed;
                     active && sub(event)
-                })
-        })).unwrap_or(false);
-        if replayed {
+                }))
+        })).unwrap_or_else(|_| Err("сбой выдачи истории".to_string()));
+        if matches!(replayed, Ok(true)) {
             deliver(&delivery, sub);
         } else {
             let mut delivery = delivery.lock().unwrap();
             delivery.closed = true;
             delivery.pending.clear();
         }
+        replayed?;
         let closed = delivery.lock().unwrap().closed;
         if closed {
             Err("выдача событий журнала прервана".into())
@@ -164,27 +160,35 @@ fn sequence(value: &Value) -> Option<u64> {
     value["seq"].as_u64()
 }
 
-fn replay(path: &Path, from: u64, until: u64, sub: &Subscriber) -> io::Result<bool> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
-    };
-    for line in BufReader::new(file).lines() {
+fn replay(path: &Path, from: u64, until: Option<u64>, sub: &Subscriber) -> io::Result<()> {
+    let mut expected = from;
+    let mut ended = false;
+    for line in BufReader::new(File::open(path)?).lines() {
         let event: Value = serde_json::from_str(&line?).map_err(io::Error::other)?;
-        let Some(seq) = sequence(&event) else { continue };
-        if seq >= until {
-            break;
+        let seq = sequence(&event).ok_or_else(|| io::Error::other("нет номера события"))?;
+        ended = matches!(event["kind"].as_str(), Some("run_end" | "chain_end"));
+        if seq < from {
+            continue;
         }
-        if seq >= from && !sub(&event) {
-            return Ok(false);
+        if seq != expected {
+            return Err(io::Error::other(format!("ожидалось событие {expected}, получено {seq}")));
+        }
+        if !sub(&event) {
+            return Err(io::Error::other("выдача событий прервана"));
+        }
+        expected += 1;
+        if Some(expected) == until {
+            return Ok(());
         }
     }
-    Ok(true)
+    if until.is_some() || !ended {
+        return Err(io::Error::other(format!("журнал неполон, следующее ожидаемое событие {expected}")));
+    }
+    Ok(())
 }
 
 pub(crate) fn replay_saved(dir: &Path, from: u64, sub: Subscriber) -> io::Result<()> {
-    replay(&dir.join("events.jsonl"), from, u64::MAX, &sub).map(|_| ())
+    replay(&dir.join("events.jsonl"), from, None, &sub)
 }
 
 impl Sink for RunLog {

@@ -136,6 +136,9 @@ struct State {
     fatal: AtomicBool,
     failure_shots: Mutex<u32>,
     artifact_budget: Mutex<(usize, usize)>,
+    frame_budget: Mutex<FrameBudget>,
+    frame_limit: usize,
+    uncertain_device_operation: Mutex<Option<String>>,
     acquired: Mutex<Vec<u32>>,
     held_input: Mutex<HeldInput>,
     network_restore: Mutex<BTreeMap<(u32, String), Json>>,
@@ -312,6 +315,7 @@ impl State {
     fn cleanup(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let held = std::mem::take(&mut *self.held_input.lock().unwrap_or_else(|e| e.into_inner()));
+        errors.extend(self.uncertain_device_operation.lock().unwrap().take());
         self.release_input(held, &mut errors);
         let network = std::mem::take(&mut *self.network_restore.lock().unwrap_or_else(|e| e.into_inner()));
         for ((phone, setting), request) in network {
@@ -391,8 +395,8 @@ fn num(v: &Value) -> Option<f64> {
     }
 }
 
-fn equal(a: &Value, b: &Value, depth: u32) -> bool {
-    match (a, b) {
+fn equal(a: &Value, b: &Value, seen: &mut BTreeSet<(usize, usize)>, depth: usize) -> mlua::Result<bool> {
+    Ok(match (a, b) {
         (Value::Integer(x), Value::Integer(y)) => x == y,
         (Value::Number(x), Value::Number(y)) => x == y,
         (Value::Integer(i), Value::Number(n)) | (Value::Number(n), Value::Integer(i)) => {
@@ -401,22 +405,32 @@ fn equal(a: &Value, b: &Value, depth: u32) -> bool {
         (Value::Nil, Value::Nil) => true,
         (Value::Boolean(x), Value::Boolean(y)) => x == y,
         (Value::String(x), Value::String(y)) => x.as_bytes() == y.as_bytes(),
-        (Value::Table(x), Value::Table(y)) if depth < 8 => {
-            let (mut n, mut m) = (0, 0);
-            for (k, v) in x.clone().pairs::<Value, Value>().flatten() {
-                n += 1;
-                match y.get::<Value>(k) {
-                    Ok(w) if equal(&v, &w, depth + 1) => {}
-                    _ => return false,
+        (Value::Table(x), Value::Table(y)) => {
+            let pair = (x.to_pointer() as usize, y.to_pointer() as usize);
+            if pair.0 == pair.1 || seen.contains(&pair) {
+                return Ok(true);
+            }
+            if depth >= 128 || seen.len() >= 16_384 {
+                return Err(mlua::Error::runtime("превышен предел сравнения таблиц"));
+            }
+            seen.insert(pair);
+            let mut left = 0;
+            for item in x.clone().pairs::<Value, Value>() {
+                let (key, value) = item?;
+                if !equal(&value, &y.raw_get::<Value>(key)?, seen, depth + 1)? {
+                    return Ok(false);
                 }
+                left += 1;
             }
-            for _ in y.clone().pairs::<Value, Value>().flatten() {
-                m += 1;
+            let mut right = 0;
+            for item in y.clone().pairs::<Value, Value>() {
+                item?;
+                right += 1;
             }
-            n == m
+            left == right
         }
-        _ => false,
-    }
+        _ => a == b,
+    })
 }
 
 fn truthy(v: &Value) -> bool {
@@ -521,8 +535,52 @@ struct PhoneHandle {
 
 struct FrameHandle {
     f: Frame,
+    lua: mlua::WeakLua,
     phone: u32,
     st: Arc<State>,
+}
+
+#[derive(Default)]
+struct FrameBudget {
+    bytes: usize,
+    holders: BTreeMap<usize, usize>,
+}
+
+impl FrameHandle {
+    fn new(lua: &Lua, f: Frame, phone: &PhoneHandle) -> mlua::Result<Self> {
+        let mut budget = phone.st.frame_budget.lock().unwrap();
+        let key = Arc::as_ptr(&f.jpeg) as usize;
+        if let Some(refs) = budget.holders.get_mut(&key) {
+            *refs += 1;
+        } else {
+            let size = f.jpeg.capacity();
+            let remaining = phone.st.frame_limit.saturating_sub(budget.bytes).saturating_sub(size);
+            if remaining == 0 || lua.used_memory() >= remaining {
+                return Err(mlua::Error::runtime("превышен лимит памяти кадров"));
+            }
+            lua.set_memory_limit(remaining)?;
+            budget.bytes += size;
+            budget.holders.insert(key, 1);
+        }
+        Ok(Self { f, lua: lua.weak(), phone: phone.id, st: phone.st.clone() })
+    }
+}
+
+impl Drop for FrameHandle {
+    fn drop(&mut self) {
+        let mut budget = self.st.frame_budget.lock().unwrap();
+        let key = Arc::as_ptr(&self.f.jpeg) as usize;
+        if let Some(refs) = budget.holders.get_mut(&key) {
+            *refs -= 1;
+            if *refs == 0 {
+                budget.holders.remove(&key);
+                budget.bytes -= self.f.jpeg.capacity();
+                if let Some(lua) = self.lua.try_upgrade() {
+                    let _ = lua.set_memory_limit(self.st.frame_limit - budget.bytes);
+                }
+            }
+        }
+    }
 }
 
 const MAX_JSON_NODES: usize = 4096;
@@ -653,14 +711,18 @@ fn device_json(t: &PhoneHandle, mut msg: Json) -> mlua::Result<Json> {
         (Some(limit), Some(run)) => Some(limit.min(run)),
         (limit, run) => limit.or(run),
     };
-    let timed = limit.is_some() || matches!(msg["op"].as_str(),
-        Some("SetWifi" | "StayAwake" | "SetMobileData" | "SetMobileDataScoped" | "SetAirplaneMode"));
-    if let Some(end) = deadline.filter(|_| timed) {
+    if let Some(end) = deadline {
         msg["pcdock_timeout_ms"] = json!(end.saturating_duration_since(now).as_millis() as u64);
     }
-    t.st.backend.device_until(t.id, msg, &|| {
+    let result = t.st.backend.device_until(t.id, msg, &|| {
         t.st.check_alive().is_err() || deadline.is_some_and(|end| Instant::now() >= end)
-    }).map_err(mlua::Error::runtime)
+    });
+    if let Err(detail) = &result {
+        if detail.contains("результат не подтверждён") {
+            *t.st.uncertain_device_operation.lock().unwrap() = Some(format!("телефон {}: {detail}", t.id));
+        }
+    }
+    result.map_err(mlua::Error::runtime)
 }
 
 fn device_call(lua: &Lua, t: &PhoneHandle, msg: Json) -> mlua::Result<Value> {
@@ -942,7 +1004,13 @@ impl UserData for PhoneHandle {
             let r = device_json(t, json!({"op": "UiAt", "x": x, "y": y}))?;
             json_to_lua(lua, &r["element"])
         });
-        methods.add_method("network", |lua, t, ()| device_call(lua, t, json!({"op": "NetworkInfo"})));
+        methods.add_method("network", |lua, t, timeout: Option<f64>| {
+            let mut request = json!({"op": "NetworkInfo"});
+            if let Some(secs) = timeout {
+                request["pcdock_timeout_ms"] = json!(duration(secs)?.as_millis() as u64);
+            }
+            device_call(lua, t, request)
+        });
         methods.add_method("mobile_network", |lua, t, timeout: Option<f64>| {
             let saved = t.st.network_restore.lock().unwrap().get(&(t.id, "mobile_data".into())).cloned();
             let subscription = saved.as_ref().and_then(|saved| saved["scope"].as_str())
@@ -1071,9 +1139,13 @@ impl UserData for PhoneHandle {
         });
         methods
             .add_method("wifi", |lua, t, on: bool| device_call(lua, t, json!({"op": "SetWifi", "on": on})));
-        methods.add_method("public_ip", |_, t, url: Option<String>| {
+        methods.add_method("public_ip", |_, t, (url, timeout): (Option<String>, Option<f64>)| {
             let url = url.or_else(|| t.st.check_url.clone());
-            let r = device_json(t, json!({"op": "PublicIp", "url": url}))?;
+            let mut request = json!({"op": "PublicIp", "url": url});
+            if let Some(secs) = timeout {
+                request["pcdock_timeout_ms"] = json!(duration(secs)?.as_millis() as u64);
+            }
+            let r = device_json(t, request)?;
             Ok(r["ip"].as_str().unwrap_or("").to_string())
         });
         methods.add_method("screen", |lua, t, ()| device_call(lua, t, json!({"op": "ScreenState"})));
@@ -1125,7 +1197,7 @@ impl UserData for PhoneHandle {
             t.st.backend.file_delete(t.id, &path).map_err(mlua::Error::runtime)
         });
         // Последний кадр экрана; `{fresh = true}` — дождаться нового, `{timeout = N}` — срок ожидания.
-        methods.add_method("frame", |_, t, o: Option<Table>| {
+        methods.add_method("frame", |lua, t, o: Option<Table>| {
             t.st.acquire(t.id)?;
             let timeout = opt_secs(&o, "timeout", 5.0)?;
             let fresh =
@@ -1136,7 +1208,7 @@ impl UserData for PhoneHandle {
                 t.st.check_alive()?;
                 let slice = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
                 if let Some(f) = t.st.backend.wait_frame(t.id, after, slice) {
-                    return Ok(Some(FrameHandle { f, phone: t.id, st: t.st.clone() }));
+                    return FrameHandle::new(lua, f, t).map(Some);
                 }
                 if Instant::now() >= end {
                     return Ok(None);
@@ -1144,7 +1216,7 @@ impl UserData for PhoneHandle {
             }
         });
         // Ждёт, пока картинка не изменится относительно текущей; возвращает новый кадр или nil по сроку.
-        methods.add_method("wait_change", |_, t, (timeout, region): (Option<f64>, Option<Table>)| {
+        methods.add_method("wait_change", |lua, t, (timeout, region): (Option<f64>, Option<Table>)| {
             let region = match region {
                 Some(region) => Region::new(
                     region.get("x")?,
@@ -1174,7 +1246,7 @@ impl UserData for PhoneHandle {
                 if let Some(f) = t.st.backend.wait_frame(t.id, Some(seq), slice) {
                     seq = f.seq;
                     if Fingerprint::from_jpeg(&f.jpeg, region).changed(&fingerprint) {
-                        return Ok(Some(FrameHandle { f, phone: t.id, st: t.st.clone() }));
+                        return FrameHandle::new(lua, f, t).map(Some);
                     }
                 }
                 if Instant::now() >= end {
@@ -1252,7 +1324,7 @@ fn checks(lua: &Lua, st: &Arc<State>, mode: &'static str) -> mlua::Result<Table>
     t.set(
         "eq",
         lua.create_function(move |_, (a, b, m): (Value, Value, Option<String>)| {
-            let ok = equal(&a, &b, 0);
+            let ok = equal(&a, &b, &mut BTreeSet::new(), 0)?;
             s.record(
                 mode,
                 "eq",
@@ -1267,7 +1339,7 @@ fn checks(lua: &Lua, st: &Arc<State>, mode: &'static str) -> mlua::Result<Table>
     t.set(
         "ne",
         lua.create_function(move |_, (a, b, m): (Value, Value, Option<String>)| {
-            let ok = !equal(&a, &b, 0);
+            let ok = !equal(&a, &b, &mut BTreeSet::new(), 0)?;
             s.record(
                 mode,
                 "ne",
@@ -1398,6 +1470,9 @@ pub(crate) fn run_script_with_cleanup(
         failed: Mutex::new(0),
         fatal: AtomicBool::new(false),
         failure_shots: Mutex::new(0),
+        frame_limit: cfg.lua_memory_limit,
+        uncertain_device_operation: Mutex::default(),
+        frame_budget: Mutex::default(),
         artifact_budget: Mutex::new((0, 0)),
         acquired: Mutex::new(Vec::new()),
         held_input: Mutex::new(HeldInput::default()),
@@ -1694,7 +1769,7 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
                 s.check_alive()?;
                 let v: Value = f.call(())?;
                 if truthy(&v) {
-                    return Ok(true);
+                    return Ok(Instant::now() <= end);
                 }
                 if Instant::now() >= end {
                     return Ok(false);

@@ -185,9 +185,10 @@ object PhoneCommands {
 
     private fun network(ctx: Context): JSONObject {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        val network = cm.activeNetwork
+        val caps = cm.getNetworkCapabilities(network)
         val online = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        val iface = cm.getLinkProperties(cm.activeNetwork)
+        val iface = cm.getLinkProperties(network)
         val ip = iface?.linkAddresses?.map { it.address }?.firstOrNull { !it.isLoopbackAddress && it.address.size == 4 }
         return JSONObject().put("online", online).put("local_ip", ip?.hostAddress ?: JSONObject.NULL)
             .put("interface", iface?.interfaceName ?: JSONObject.NULL)

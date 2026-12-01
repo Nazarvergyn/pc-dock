@@ -175,7 +175,16 @@ pub fn run_phone_checks(farm: &mut Farm, opts: &Options, report: &mut Report) {
     }
     report.add(Check::pass("телефоны", format!("найдено: {}", selected.len())));
     for info in selected {
-        check_phone(farm, info.id, opts, report);
+        let watching = farm.is_watching(info.id).and_then(|old| farm.set_watching(info.id, true).map(|()| old));
+        match watching {
+            Ok(old) => {
+                check_phone(farm, info.id, opts, report);
+                if let Err(error) = farm.set_watching(info.id, old) {
+                    report.add(Check::warn(format!("телефон {}: просмотр", info.id), error));
+                }
+            }
+            Err(error) => report.add(Check::fail(format!("телефон {}: просмотр", info.id), error)),
+        }
     }
 }
 
@@ -194,7 +203,6 @@ fn label(farm: &Farm, id: PhoneId) -> String {
 fn check_phone(farm: &mut Farm, id: PhoneId, opts: &Options, report: &mut Report) {
     let who = label(farm, id);
     // Готовность: ждём `ready`, по дороге запоминаем подсказки.
-    let _ = farm.set_watching(id, true);
     let t0 = Instant::now();
     let mut hint = String::new();
     let mut frames: Vec<(u64, usize)> = Vec::new();
@@ -220,6 +228,12 @@ fn check_phone(farm: &mut Farm, id: PhoneId, opts: &Options, report: &mut Report
                     frames.push((frame.seq, frame.data.len()))
                 }
                 _ => {}
+            }
+        }
+        display = farm.display(id).map(|d| (d.screen_w, d.screen_h, d.stream_w, d.stream_h, d.rotation)).or(display);
+        if frames.is_empty() {
+            if let Ok(Some(frame)) = farm.last_frame(id) {
+                frames.push((frame.seq, frame.data.len()));
             }
         }
         if farm.state(id) == Ok(PhoneState::Ready) && ready_at.is_none() {
@@ -327,21 +341,25 @@ fn check_input(farm: &mut Farm, id: PhoneId, who: &str, report: &mut Report) {
         send_confirmed(touch(TouchPhase::Up, 0.51))
     })();
     if let Err(error) = result {
-        let _ = send_confirmed(InputCmd::ReleaseAll);
-        report.add(Check::fail(format!("{who}: ввод"), error));
+        let detail = match send_confirmed(InputCmd::ReleaseAll) {
+            Ok(()) => error,
+            Err(release) => format!("{error}; не удалось отпустить ввод: {release}"),
+        };
+        report.add(Check::fail(format!("{who}: ввод"), detail));
         return;
     }
     let opened = before == Some(false) && shade_focused() == Some(true);
-    let send = |phase, y| send_confirmed(touch(phase, y));
-    // Закрываем: свайп вверх и Назад.
-    let _ = send(TouchPhase::Down, 0.6);
-    for i in 1..=10 {
-        let _ = send(TouchPhase::Move, 0.6 - 0.55 * i as f32 / 10.0);
-        std::thread::sleep(Duration::from_millis(30));
+    if opened && shade_focused() == Some(true) {
+        let close = send_confirmed(InputCmd::Key { usage: 0x29, down: true })
+            .and_then(|()| send_confirmed(InputCmd::Key { usage: 0x29, down: false }));
+        if let Err(error) = close {
+            let release = send_confirmed(InputCmd::ReleaseAll);
+            report.add(Check::fail(format!("{who}: закрытие шторки"),
+                release.err().map_or_else(|| error.clone(), |e| format!("{error}; отпускание: {e}"))));
+        } else if shade_focused() == Some(true) {
+            report.add(Check::warn(format!("{who}: закрытие шторки"), "шторка осталась открыта"));
+        }
     }
-    let _ = send(TouchPhase::Up, 0.05);
-    let _ = farm.command(id, InputCmd::Key { usage: 0x29, down: true });
-    let _ = farm.command(id, InputCmd::Key { usage: 0x29, down: false });
     report.add(if opened {
         Check::pass(format!("{who}: ввод"), "свайп подтверждён, открылась шторка уведомлений")
     } else {

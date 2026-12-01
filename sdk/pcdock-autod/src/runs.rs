@@ -547,9 +547,12 @@ impl Runs {
         let finalizer: crate::lua::Finalizer = Arc::new(move |sink| {
             for rec in recorders.lock().unwrap().drain(..) {
                 match rec.finish_segments() {
-                    Ok(paths) => {
+                    Ok((paths, error)) => {
                         for path in paths {
                             sink.emit("log", json!({"level": "info", "text": format!("запись: {}", path.display())}));
+                        }
+                        if let Some(error) = error {
+                            sink.emit("log", json!({"level": "warn", "text": format!("запись: {error}")}));
                         }
                     }
                     Err(e) => sink.emit("log", json!({"level": "warn", "text": format!("запись: {e}")})),

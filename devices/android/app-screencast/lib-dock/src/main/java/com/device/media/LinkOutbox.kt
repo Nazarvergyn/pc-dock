@@ -10,6 +10,7 @@ class LinkOutbox {
     private var video: ByteArray? = null
     private var controlBytes = 0
     private var audioBytes = 0
+    private var preferVideo = false
 
     @Volatile var closed = false
         private set
@@ -38,6 +39,11 @@ class LinkOutbox {
         video = null
     }
 
+    fun discardAudio() = synchronized(lock) {
+        audio.clear()
+        audioBytes = 0
+    }
+
     fun offerAudio(bytes: ByteArray) = synchronized(lock) {
         if (closed) return
         if (bytes.size > 64 * 1024) {
@@ -57,7 +63,11 @@ class LinkOutbox {
         while (!closed && control.isEmpty() && audio.isEmpty() && video == null) lock.wait()
         if (closed) return null
         if (control.isNotEmpty()) return control.removeFirst().also { controlBytes -= it.size }
-        if (audio.isNotEmpty()) return audio.removeFirst().also { audioBytes -= it.size }
+        if (audio.isNotEmpty() && (video == null || !preferVideo)) {
+            preferVideo = true
+            return audio.removeFirst().also { audioBytes -= it.size }
+        }
+        preferVideo = false
         video.also { video = null }
     }
 

@@ -12,7 +12,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
+import com.device.media.PackedPixels
 
 /**
  * Захват основного дисплея без диалога MediaProjection: зеркальный виртуальный дисплей через закрытый
@@ -33,7 +33,7 @@ class Capture(
 
     /** Параметры потока от ПК; 0 — по умолчанию. */
     @Volatile
-    private var maxLongSide = 0
+    private var sizeLimits = Pair(0, 0)
 
     internal data class Geometry(val display: DisplayState, val width: Int, val height: Int)
 
@@ -74,16 +74,21 @@ class Capture(
      * запросу `max_width`/`max_height` в SET_STREAM. Размеры чётные.
      */
     fun streamSize(d: DisplayState): Pair<Int, Int> {
-        val limit = maxLongSide
-        val long = maxOf(d.width, d.height).toFloat()
-        val k = if (limit > 0 && long > limit) limit / long else 1f
-        val w = ((d.width * k).toInt() and 1.inv()).coerceAtLeast(2)
-        val h = ((d.height * k).toInt() and 1.inv()).coerceAtLeast(2)
+        val (maxWidth, maxHeight) = sizeLimits
+        val k = minOf(1.0,
+            if (maxWidth > 0) maxWidth.toDouble() / d.width else 1.0,
+            if (maxHeight > 0) maxHeight.toDouble() / d.height else 1.0)
+        fun scaled(size: Int): Int {
+            val pixels = (size * k).toInt()
+            return (pixels and 1.inv()).coerceAtLeast(1)
+        }
+        val w = scaled(d.width)
+        val h = scaled(d.height)
         return Pair(w, h)
     }
 
-    fun setSizeLimit(limit: Int, report: Boolean) {
-        maxLongSide = limit
+    fun setSizeLimit(width: Int, height: Int, report: Boolean) {
+        sizeLimits = Pair(width, height)
         if (report) handler.post { refreshGeometry(report = true) }
     }
 
@@ -206,7 +211,12 @@ class Capture(
         }
     }
 
+    private var trailingFrame: Runnable? = null
+
     private fun release() {
+        trailingFrame?.let { handler.removeCallbacks(it) }
+        trailingFrame = null
+        lastFrameAt = 0L
         try {
             display?.release()
         } catch (_: Throwable) {
@@ -228,15 +238,28 @@ class Capture(
     private fun onImage(r: ImageReader, w: Int, h: Int) {
         val token = request ?: return
         if (r !== reader) return
+        val now = SystemClock.elapsedRealtime()
+        val fps = maxFps
+        if (fps > 0) {
+            val delay = lastFrameAt + 1000L / fps - now
+            if (delay > 0) {
+                if (trailingFrame == null) {
+                    val task = Runnable {
+                        trailingFrame = null
+                        onImage(r, w, h)
+                    }
+                    trailingFrame = task
+                    handler.postDelayed(task, delay)
+                }
+                return
+            }
+        }
         val image = try {
             r.acquireLatestImage()
         } catch (_: Throwable) {
             null
         } ?: return
         try {
-            val now = SystemClock.elapsedRealtime()
-            val fps = maxFps
-            if (fps > 0 && now - lastFrameAt < 1000L / fps) return
             lastFrameAt = now
             val plane = image.planes[0]
             val frame = bitmap ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bitmap = it }
@@ -257,33 +280,5 @@ class Capture(
     companion object {
         const val DEFAULT_QUALITY = 70
         private const val WATCH_MS = 500L
-    }
-}
-
-internal class PackedPixels {
-    private var storage: ByteBuffer? = null
-
-    fun pack(source: ByteBuffer, rowBytes: Int, height: Int, stride: Int): ByteBuffer {
-        if (rowBytes == stride) return source
-        val size = rowBytes * height
-        val packed = storage?.takeIf { it.capacity() == size }
-            ?: ByteBuffer.allocateDirect(size).also { storage = it }
-        val input = source.duplicate()
-        val start = input.position()
-        val end = input.limit()
-        packed.clear()
-        for (row in 0 until height) {
-            val offset = start + row * stride
-            input.limit(end)
-            input.position(offset)
-            input.limit(offset + rowBytes)
-            packed.put(input)
-        }
-        packed.flip()
-        return packed
-    }
-
-    fun clear() {
-        storage = null
     }
 }

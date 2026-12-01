@@ -339,6 +339,9 @@ impl PhoneSpec {
 
 /// Порт USB выглядит как `1-2` или `1-2.3`; всё остальное считаем серийником.
 fn looks_like_port(s: &str) -> bool {
+    if let Some((bus, address)) = s.split_once('@') {
+        return bus.parse::<u8>().is_ok() && address.parse::<u8>().is_ok();
+    }
     let Some((bus, ports)) = s.split_once('-') else { return false };
     !bus.is_empty()
         && bus.chars().all(|c| c.is_ascii_digit())
@@ -727,6 +730,10 @@ impl Farm {
         Ok(chosen)
     }
 
+    pub fn display(&self, phone: PhoneId) -> Option<DisplayMeta> {
+        self.slots.get(&phone)?.meta.display.clone()
+    }
+
     /// Сведения обо всех телефонах (по возрастанию номера).
     pub fn phones_info(&self) -> Vec<PhoneInfo> {
         let mut v: Vec<PhoneInfo> = self.slots.values().map(|s| s.meta.clone()).collect();
@@ -790,7 +797,28 @@ impl Farm {
         for p in auto.providers.iter_mut() {
             for s in p.scan() {
                 if auto.cfg.rules.accepts(&s) {
-                    seen.entry(s.key()).or_default().push(s);
+                    let key = s.key();
+                    if s.serial.is_some() {
+                        let port = format!("{}:{}", s.transport, s.address);
+                        if !auto.tracked.contains_key(&key) {
+                            if let Some(tracked) = auto.tracked.remove(&port) {
+                                let id = tracked.id;
+                                auto.ids.remove(&port);
+                                auto.ids.insert(key.clone(), id);
+                                auto.tracked.insert(key.clone(), tracked);
+                                if let Some(good) = auto.good.remove(&port) {
+                                    auto.good.insert(key.clone(), good);
+                                }
+                                self.note_found(id, s.transport, &s.address, &s.serial);
+                                out.push(FarmEvent::Appeared { phone: id, transport: s.transport,
+                                    address: s.address.clone(), serial: s.serial.clone() });
+                                if let Some(slot) = self.slots.get(&id) {
+                                    out.push(FarmEvent::State { phone: id, state: slot.state, detail: String::new() });
+                                }
+                            }
+                        }
+                    }
+                    seen.entry(key).or_default().push(s);
                 }
             }
         }
@@ -806,6 +834,7 @@ impl Farm {
             )
         };
 
+        auto.tracked.retain(|_, entry| self.slots.contains_key(&entry.id));
         for (key, group) in &seen {
             let best = group.iter().min_by_key(|s| rank(s)).expect("группа не пуста").clone();
             match auto.tracked.get_mut(key) {
@@ -884,7 +913,7 @@ impl Farm {
                             t.failing_since = None;
                             auto.good.insert(key.clone(), t.transport);
                         }
-                        Some(PhoneState::NeedsApp | PhoneState::NeedsAccess) => {
+                        Some(PhoneState::NeedsApp | PhoneState::NeedsAccess | PhoneState::Connecting) => {
                             let since = *t.failing_since.get_or_insert(now);
                             if auto.cfg.fallback_after.is_some_and(|d| now.duration_since(since) >= d) {
                                 let alt = group
@@ -952,12 +981,24 @@ impl Farm {
                             .find(|n| !self.slots.contains_key(n) && !auto.ids.values().any(|v| v == n))
                             .expect("кончились номера"),
                     };
-                    let made: Result<Box<dyn PhoneLink>, String> = match best.issue {
-                        Some(issue) => Ok(Box::new(ParkedLink(issue))),
-                        None => auto.factory.make(&best),
-                    };
+                    let mut candidates: Vec<_> = group.iter().collect();
+                    candidates.sort_by_key(|s| rank(s));
+                    let mut made = Err("нет доступного транспорта".to_string());
+                    for candidate in candidates {
+                        let link: Result<Box<dyn PhoneLink>, String> = match candidate.issue {
+                            Some(issue) => Ok(Box::new(ParkedLink(issue))),
+                            None => auto.factory.make(candidate),
+                        };
+                        match link {
+                            Ok(link) => {
+                                made = Ok((candidate, link));
+                                break;
+                            }
+                            Err(error) => made = Err(error),
+                        }
+                    }
                     match made {
-                        Ok(link) => {
+                        Ok((best, link)) => {
                             if self.add_phone(id, link).is_ok() {
                                 auto.ids.insert(key.clone(), id);
                                 auto.failed.remove(key);

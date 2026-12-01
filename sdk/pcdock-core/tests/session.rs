@@ -306,11 +306,11 @@ fn reconnect_registers_devices_again_and_forgets_old_input_state() {
 #[test]
 fn device_enable_command_unregisters_and_registers() {
     let mut s = active_session();
-    s.device_enable(DeviceKind::Mouse, false);
+    s.device_enable(DeviceKind::Mouse, false).unwrap();
     let (_, controls) = drain(&mut s);
     assert_eq!(controls.last().unwrap().request, AOA_UNREGISTER_HID);
     assert_eq!(s.cursor_move_abs(0.1, 0.1), Err(InputError::DeviceDisabled(DeviceKind::Mouse)));
-    s.device_enable(DeviceKind::Mouse, true);
+    s.device_enable(DeviceKind::Mouse, true).unwrap();
     let (_, controls) = drain(&mut s);
     assert_eq!(controls[0].request, AOA_REGISTER_HID);
     assert!(s.cursor_move_abs(0.1, 0.1).is_ok());
@@ -319,11 +319,11 @@ fn device_enable_command_unregisters_and_registers() {
 #[test]
 fn commands_do_nothing_for_stream_when_not_active() {
     let mut s = Session::new(Config::default());
-    s.request_frame();
-    s.set_stream(SetStream::default());
+    assert!(s.request_frame().is_err());
+    assert!(s.set_stream(SetStream::default()).is_err());
     assert!(drain(&mut s).0.is_empty());
     let mut s = active_session();
-    s.request_frame();
+    s.request_frame().unwrap();
     assert_eq!(drain(&mut s).0.len(), 1);
 }
 

@@ -469,7 +469,7 @@ pub struct ServerSpec {
     pub socket: String,
 }
 
-/// Куда кладётся сервер на телефоне.
+/// Путь APK для ручного запуска сервера. AdbLink создаёт отдельный файл на сессию.
 pub const REMOTE_APK: &str = "/data/local/tmp/pcdock-server.apk";
 /// Главный класс сервера.
 pub const SERVER_MAIN: &str = "com.device.server.Main";
@@ -800,8 +800,7 @@ impl AdbLink {
         let s = &mut self.session;
         let r = match cmd {
             InputCmd::DeviceEnable { kind, on } => {
-                s.device_enable(*kind, *on);
-                Ok(())
+                s.device_enable(*kind, *on).map_err(|e| e.to_string())
             }
             InputCmd::Touch { cid, phase, x, y, width, height, pressure } => {
                 let mut pt = TouchPoint::new(*cid, *phase, *x, *y);
@@ -823,20 +822,16 @@ impl AdbLink {
             InputCmd::ScrollH { ticks } => s.scroll_h(*ticks).map_err(|e| e.to_string()),
             InputCmd::Key { usage, down } => s.key(*usage, *down).map_err(|e| e.to_string()),
             InputCmd::ReleaseAll => {
-                s.release_all();
-                Ok(())
+                s.release_all().map_err(|e| e.to_string())
             }
             InputCmd::RequestFrame => {
-                s.request_frame();
-                Ok(())
+                s.request_frame().map_err(|e| e.to_string())
             }
             InputCmd::Wake => {
-                s.wake();
-                Ok(())
+                s.wake().map_err(|e| e.to_string())
             }
             InputCmd::Command { req, body } => {
-                s.command(*req, body);
-                Ok(())
+                s.command(*req, body).map_err(|e| e.to_string())
             }
             InputCmd::SetStream { video, audio, max_fps } => {
                 s.set_stream(SetStream {
@@ -844,8 +839,7 @@ impl AdbLink {
                     audio: *audio,
                     max_fps: *max_fps,
                     ..SetStream::default()
-                });
-                Ok(())
+                }).map_err(|e| e.to_string())
             }
         };
         r.map_err(LinkError::Fatal)
@@ -1039,7 +1033,7 @@ mod tests {
                         } else if svc.contains(":forward:norebind:tcp:0;") {
                             let _ = s.write_all(b"OKAYOKAY000546531");
                             return;
-                        } else if svc.contains(":forward:") {
+                        } else if svc.contains(":forward:") || svc.contains(":killforward:") {
                             let _ = s.write_all(b"OKAYOKAY");
                             return;
                         } else {

@@ -48,6 +48,7 @@ object Proto {
 
 class Packet(val type: Int, val flags: Int, val payload: ByteArray) {
     fun encode(): ByteArray {
+        require(payload.size <= Proto.MAX_PAYLOAD) { "пакет слишком большой" }
         val buf = ByteBuffer.allocate(Proto.HEADER_LEN + payload.size)
         buf.put(Proto.MAGIC_P).put(Proto.MAGIC_D).put(type.toByte()).put(flags.toByte())
         buf.putInt(payload.size).put(payload)
@@ -145,7 +146,10 @@ class SetStream(
 
 object Messages {
     fun hello(capabilities: Int, name: String): Packet {
-        val nameBytes = name.toByteArray(Charsets.UTF_8).let { if (it.size > 255) it.copyOf(255) else it }
+        val encoded = name.take(255).toByteArray(Charsets.UTF_8)
+        var size = minOf(encoded.size, 255)
+        while (size < encoded.size && encoded[size].toInt() and 0xc0 == 0x80) size--
+        val nameBytes = encoded.copyOf(size)
         val b = ByteBuffer.allocate(10 + nameBytes.size)
         b.putShort(Proto.VERSION.toShort()).putShort(Proto.VERSION.toShort()).putInt(capabilities)
         b.put(1) // роль: телефон

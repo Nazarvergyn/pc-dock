@@ -180,22 +180,30 @@ fn write_bulk_packet(
 /// переподключения виртуальный порт может смениться. На этот случай `Dock` запоминает ещё и
 /// серийник телефона (см. [`PhoneSelector`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct UsbPort {
-    pub bus: u8,
-    pub ports: Vec<u8>,
+pub enum UsbPort {
+    Topology { bus: u8, ports: Vec<u8> },
+    DeviceAddress { bus: u8, address: u8 },
 }
 
 impl UsbPort {
     /// Адрес устройства. Открывать устройство для этого не нужно.
     pub fn of<T: UsbContext>(device: &Device<T>) -> Self {
-        Self { bus: device.bus_number(), ports: device.port_numbers().unwrap_or_default() }
+        let bus = device.bus_number();
+        match device.port_numbers() {
+            Ok(ports) if !ports.is_empty() => Self::Topology { bus, ports },
+            _ => Self::DeviceAddress { bus, address: device.address() },
+        }
     }
 }
 
 impl fmt::Display for UsbPort {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.bus)?;
-        for (i, p) in self.ports.iter().enumerate() {
+        let (bus, ports) = match self {
+            Self::Topology { bus, ports } => (bus, ports),
+            Self::DeviceAddress { bus, address } => return write!(f, "{bus}@{address}"),
+        };
+        write!(f, "{bus}")?;
+        for (i, p) in ports.iter().enumerate() {
             write!(f, "{}{p}", if i == 0 { '-' } else { '.' })?;
         }
         Ok(())
@@ -208,10 +216,13 @@ impl FromStr for UsbPort {
     /// Разбирает `1-2.3` (шина 1, порт 2 корневого хаба, порт 3 следующего хаба).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bad = || format!("ожидался порт вида 1-2.3, а не {s:?}");
+        if let Some((bus, address)) = s.split_once('@') {
+            return Ok(Self::DeviceAddress { bus: bus.parse().map_err(|_| bad())?, address: address.parse().map_err(|_| bad())? });
+        }
         let (bus, path) = s.split_once('-').ok_or_else(bad)?;
         let bus = bus.parse().map_err(|_| bad())?;
         let ports = path.split('.').map(|p| p.parse().map_err(|_| bad())).collect::<Result<Vec<u8>, _>>()?;
-        Ok(Self { bus, ports })
+        Ok(Self::Topology { bus, ports })
     }
 }
 
@@ -882,9 +893,9 @@ impl Dock {
         self.shut_down = true;
         if self.phone.is_some() {
             let configured = self.session.input().clone();
-            self.session.release_all();
+            let _ = self.session.release_all();
             for kind in pcdock_core::input::DeviceKind::ALL {
-                self.session.device_enable(kind, false);
+                let _ = self.session.device_enable(kind, false);
             }
             let _ = self.flush();
             self.session.restore_input(configured);
@@ -1026,7 +1037,7 @@ mod tests {
     #[test]
     fn usb_port_round_trips() {
         let p = port("1-2.3");
-        assert_eq!(p, UsbPort { bus: 1, ports: vec![2, 3] });
+        assert_eq!(p, UsbPort::Topology { bus: 1, ports: vec![2, 3] });
         assert_eq!(p.to_string(), "1-2.3");
         assert_eq!(port("20-1").to_string(), "20-1");
         assert!("1".parse::<UsbPort>().is_err());

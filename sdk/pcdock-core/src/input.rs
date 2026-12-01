@@ -81,6 +81,9 @@ pub enum InputError {
     /// Неизвестный код клавиши (допустимы USB HID usage 0x01..=0x65 и модификаторы 0xE0..=0xE7).
     InvalidKey(u16),
     KeyboardFull,
+    SessionInactive,
+    QueueFull,
+    CommandTooLarge,
     /// Для абсолютного положения курсора нужен размер экрана (его присылает телефон в `DisplayInfo`).
     NoScreenSize,
     /// Поворот должен быть 0..3.
@@ -94,6 +97,9 @@ impl std::fmt::Display for InputError {
         match self {
             Self::DeviceDisabled(k) => write!(f, "устройство ввода {k:?} отключено"),
             Self::InvalidContact(id) => write!(f, "недопустимый номер пальца {id}"),
+            Self::SessionInactive => write!(f, "сессия не активна"),
+            Self::QueueFull => write!(f, "очередь передачи переполнена"),
+            Self::CommandTooLarge => write!(f, "команда превышает предел размера"),
             Self::KeyboardFull => write!(f, "уже зажаты шесть обычных клавиш"),
             Self::InvalidKey(k) => write!(f, "недопустимый код клавиши {k:#x}"),
             Self::NoScreenSize => write!(f, "размер экрана телефона ещё неизвестен"),
