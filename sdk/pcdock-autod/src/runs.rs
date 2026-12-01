@@ -241,6 +241,20 @@ impl Runs {
         }
     }
 
+    /// Одноразовый процесс должен дать фоновому восстановлению завершиться до запуска.
+    pub fn awaiting_recovery(&self, selected: &[u32]) -> bool {
+        let phones = self.backend.phones();
+        let busy = self.busy.lock().unwrap();
+        let pending = self.restores.lock().unwrap();
+        phones.into_iter()
+            .filter(|phone| if selected.is_empty() { phone.state == "ready" } else { selected.contains(&phone.id) })
+            .filter_map(|phone| phone.serial)
+            .any(|serial| {
+                pending.contains_key(&serial)
+                    || busy.get(&PhoneReservation::Serial(serial)).is_some_and(|owner| owner == "восстановление настроек")
+            })
+    }
+
     /// Папка данных демона.
     pub fn data_dir(&self) -> &Path {
         &self.data
@@ -300,8 +314,7 @@ impl Runs {
         if !valid_artifact(id) {
             return None;
         }
-        serde_json::from_str(&fs::read_to_string(self.data.join("runs").join(id).join("report.json")).ok()?)
-            .ok()
+        self.history.report(id)
     }
 
     /// Файлы-вложения прогона.
@@ -479,18 +492,19 @@ impl Runs {
                     let report = Report { status: "error".into(), tests: Vec::new(), top_level: None, error: Some("поток прогона аварийно завершился".into()), duration_ms: started.elapsed().as_millis() as u64 };
                     log::error!("поток прогона {} аварийно завершился", r.id);
                     r.log.emit("log", json!({"level": "error", "text": "поток прогона аварийно завершился"}));
-                    r.log.emit("run_end", report.to_json());
                     report
                 });
                 let finished = now_ms();
-                let doc = json!({
+                let mut doc = json!({
                     "run": r.id, "script": {"id": r.script_id, "name": r.script_name}, "phones": r.phones, "args": args,
                     "started": r.started_ms, "finished": finished, "status": report.status, "report": report.to_json(),
                 });
-                me.history.finish(&r.id, &doc);
+                me.history.finish(&r.id, &mut doc);
+                r.log.emit("run_end", doc["report"].clone());
+                let status = doc["status"].as_str().unwrap_or("error").to_owned();
                 drop(guard);
-                *r.finished.lock().unwrap() = Some((finished, report.status.clone()));
-                me.notify(json!({"ev": "RunEnded", "run": r.id, "status": report.status}));
+                *r.finished.lock().unwrap() = Some((finished, status.clone()));
+                me.notify(json!({"ev": "RunEnded", "run": r.id, "status": status}));
             });
         match spawned {
             Ok(worker) => workers.push(worker),
@@ -582,9 +596,7 @@ impl Runs {
                 let mut pending = restores.lock().unwrap();
                 let mut next = pending.clone();
                 next.entry(serial.clone()).or_default().push_front(request.clone());
-                save_restores(&restore_path, &next)?;
-                *pending = next;
-                Ok(())
+                publish_restores(&restore_path, &mut pending, next)
             }
         });
         let restore: RestoreSetting = Arc::new(move |phone, request| {
@@ -627,8 +639,8 @@ impl Runs {
         cfg.timeout = Some(timeout.saturating_sub(started.elapsed()));
         let stopped_backend = backend.clone();
         run_script_with_cleanup(source, &r.script_name, &cfg, backend, sink, r.stop.clone(), setup, journal, restore,
-            || {
-                let mut errors = settings.finish();
+            |errors| {
+                errors.extend(settings.finish());
                 if r.stop.load(Ordering::SeqCst) {
                     for &phone in &r.phones {
                         if let Err(error) = stopped_backend.prepare_run(phone, r.phone_serials.get(&phone).map(String::as_str)) {
@@ -637,7 +649,6 @@ impl Runs {
                     }
                     r.stop_confirmed.store(errors.is_empty(), Ordering::Release);
                 }
-                errors
             })
     }
 
@@ -683,16 +694,21 @@ impl Runs {
     }
 }
 
-fn save_restores(path: &Path, pending: &HashMap<String, std::collections::VecDeque<Value>>) -> Result<(), String> {
+fn publish_restores(
+    path: &Path,
+    current: &mut HashMap<String, std::collections::VecDeque<Value>>,
+    next: HashMap<String, std::collections::VecDeque<Value>>,
+) -> Result<(), String> {
     use std::io::Write;
     let temp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(&next).map_err(|error| error.to_string())?;
     (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)?;
+        *current = next;
         #[cfg(unix)]
         if let Some(dir) = path.parent() {
             fs::File::open(dir)?.sync_all()?;
@@ -714,9 +730,7 @@ fn remove_restore(
             next.remove(serial);
         }
     }
-    save_restores(path, &next)?;
-    *pending = next;
-    Ok(())
+    publish_restores(path, &mut pending, next)
 }
 
 struct SettingRecovery {

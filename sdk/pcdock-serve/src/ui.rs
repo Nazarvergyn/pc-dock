@@ -213,7 +213,8 @@ impl UiNode {
     pub fn to_json(&self, tree: &UiTree) -> Value {
         let (w, h) = (tree.width.max(1) as f64, tree.height.max(1) as f64);
         let [l, t, r, b] = self.bounds;
-        let frac = |v: i32, d: f64| ((v as f64 / d) * 10000.0).round() / 10000.0;
+        let center = |a: i32, b: i32, limit: i32| (f64::from(a.clamp(0, limit.max(0))) + f64::from(b.clamp(0, limit.max(0)))) / 2.0;
+        let frac = |v: f64, d: f64| ((v / d) * 10000.0).round() / 10000.0;
         json!({
             "text": self.text,
             "desc": self.desc,
@@ -222,10 +223,10 @@ impl UiNode {
             "package": self.package,
             "kind": self.kind(),
             "bounds": [l, t, r, b],
-            "x": frac((l + r) / 2, w),
-            "y": frac((t + b) / 2, h),
-            "w": frac(r - l, w),
-            "h": frac(b - t, h),
+            "x": frac(center(l, r, tree.width), w),
+            "y": frac(center(t, b, tree.height), h),
+            "w": frac(f64::from(r) - f64::from(l), w),
+            "h": frac(f64::from(b) - f64::from(t), h),
             "clickable": self.clickable,
             "enabled": self.enabled,
             "checked": self.checked,
@@ -250,7 +251,7 @@ impl UiTree {
                 let [l, t, r, b] = n.bounds;
                 n.visible(self) && px >= l && px < r && py >= t && py < b
             })
-            .min_by_key(|n| (n.bounds[2] - n.bounds[0]) as i64 * (n.bounds[3] - n.bounds[1]) as i64)
+            .min_by_key(|n| n.bounds[2].abs_diff(n.bounds[0]) as u64 * n.bounds[3].abs_diff(n.bounds[1]) as u64)
     }
 
     /// Самый маленький видимый элемент с текстом, подписью или id, внутри которого лежит точка: для записи
@@ -268,7 +269,7 @@ impl UiTree {
                     && py >= t
                     && py < b
             })
-            .min_by_key(|n| (n.bounds[2] - n.bounds[0]) as i64 * (n.bounds[3] - n.bounds[1]) as i64)
+            .min_by_key(|n| n.bounds[2].abs_diff(n.bounds[0]) as u64 * n.bounds[3].abs_diff(n.bounds[1]) as u64)
     }
 
     /// Готовый список для показа: видимые элементы с текстом, описанием, идентификатором или нажимаемые.

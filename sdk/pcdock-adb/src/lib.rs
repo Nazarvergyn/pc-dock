@@ -77,11 +77,25 @@ impl Adb {
         &self.addr
     }
 
+    fn connect_until(&self, deadline: Instant) -> std::io::Result<TcpStream> {
+        let addresses: Vec<_> = self.addr.to_socket_addrs()?.collect();
+        let mut error = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "нет адреса ADB-сервера");
+        for (index, addr) in addresses.iter().enumerate() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let share = left / (addresses.len() - index) as u32;
+            match TcpStream::connect_timeout(addr, share.max(Duration::from_nanos(1))) {
+                Ok(stream) => return Ok(stream),
+                Err(cause) => error = cause,
+            }
+        }
+        Err(error)
+    }
+
     fn open(&self) -> std::io::Result<TcpStream> {
-        let addr = self.addr.to_socket_addrs()?.next().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "плохой адрес ADB-сервера")
-        })?;
-        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        let s = self.connect_until(Instant::now() + Duration::from_secs(3))?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(s)
@@ -113,15 +127,11 @@ impl Adb {
         read_msg(&mut s).map_err(|e| format!("тело {service}: {e}"))
     }
 
-    /// Запрос без тела, на который сервер отвечает `OKAY`, иногда дважды (проброс портов):
-    /// второй `OKAY` читаем, если он пришёл.
+    /// Проброс ADB подтверждает выбор сервиса и результат операции отдельными статусами.
     fn command(&self, service: &str) -> Result<(), String> {
         let mut s = self.connect()?;
         Self::call(&mut s, service)?;
-        s.set_read_timeout(Some(Duration::from_millis(300))).map_err(|e| e.to_string())?;
-        let mut more = [0u8; 4];
-        let _ = s.read(&mut more); // второй OKAY (если есть) или таймаут: оба нормальные
-        Ok(())
+        Self::read_status(&mut s, service)
     }
 
     /// Серийники и состояния всех устройств ADB (`device`, `unauthorized`, `offline`…).
@@ -182,9 +192,7 @@ impl Adb {
     }
 
     fn open_service_until(&self, serial: &str, service: &str, deadline: Instant) -> Result<TcpStream, String> {
-        let addr = self.addr.to_socket_addrs().map_err(|error| error.to_string())?
-            .next().ok_or("плохой адрес ADB-сервера")?;
-        let mut stream = TcpStream::connect_timeout(&addr, time_left(deadline)?.min(Duration::from_secs(3)))
+        let mut stream = self.connect_until(deadline.min(Instant::now() + Duration::from_secs(3)))
             .map_err(|error| error.to_string())?;
         let transport = format!("host:transport:{serial}");
         for request in [transport.as_str(), service] {
@@ -440,6 +448,7 @@ pub struct AdbLink {
     local_port: u16,
     port_count: u16,
     forwarded_port: Option<u16>,
+    remote_apk: Option<String>,
     /// Серверный процесс на телефоне (решение 32): APK кладётся и запускается с ПК.
     server: Option<ServerSpec>,
     /// Поток процесса сервера: пока открыт, сервер жив.
@@ -475,6 +484,7 @@ impl AdbLink {
             local_port,
             port_count: 1,
             forwarded_port: None,
+            remote_apk: None,
             server: None,
             held: None,
             stream: None,
@@ -503,8 +513,10 @@ impl AdbLink {
         let socket = session_socket(&spec.socket)?;
         let apk = std::fs::read(&spec.apk)
             .map_err(|e| LinkError::Fatal(format!("нет APK сервера {}: {e}", spec.apk.display())))?;
-        self.adb.push(&self.serial, REMOTE_APK, &apk).map_err(LinkError::Gone)?;
-        let cmd = format!("CLASSPATH={REMOTE_APK} app_process / {SERVER_MAIN} {socket}");
+        let remote_apk = format!("/data/local/tmp/pcdock-{socket}.apk");
+        self.remote_apk = Some(remote_apk.clone());
+        self.adb.push(&self.serial, &remote_apk, &apk).map_err(LinkError::Gone)?;
+        let cmd = format!("CLASSPATH={remote_apk} app_process / {SERVER_MAIN} {socket}");
         let held = self.adb.spawn(&self.serial, &cmd).map_err(LinkError::Gone)?;
         let local_adb = held.peer_addr().map_err(|e| LinkError::Gone(e.to_string()))?.ip().is_loopback();
         self.held = Some(held);
@@ -536,6 +548,7 @@ impl AdbLink {
             local_port: 0,
             port_count: 1,
             forwarded_port: None,
+            remote_apk: None,
             server: None,
             held: None,
             stream: Some(stream),
@@ -701,7 +714,6 @@ impl AdbLink {
             return Err(LinkError::Fatal("для подтверждения ввода обновите APK сервера ADB".into()));
         }
         self.flush()?;
-        let checkpoint = self.session.input().clone();
         self.input_inner(cmd)?;
 
         self.next_input = self.next_input.wrapping_add(1);
@@ -727,11 +739,8 @@ impl AdbLink {
                 if reply.ok {
                     return self.wait_rotation_ack();
                 }
-                if self.session.input().rotation() != checkpoint.rotation() {
-                    return Err(LinkError::Gone(reply.body));
-                }
-                self.session.restore_input(checkpoint);
-                return Err(LinkError::Fatal(reply.body));
+                // Телефон мог применить часть отчётов. Закрытие канала инициирует releaseAll.
+                return Err(LinkError::Gone(reply.body));
             }
         }
         Err(LinkError::Gone("ADB-сервер не подтвердил применение ввода".into()))
@@ -848,6 +857,9 @@ impl AdbLink {
         while self.session.poll_event().is_some() {}
         self.stream = None;
         self.held = None; // сервер на телефоне видит закрытый поток и завершается
+        if let Some(apk) = self.remote_apk.take() {
+            let _ = self.adb.exec_text_with_timeout(&self.serial, &format!("rm -f -- {apk}"), Duration::from_secs(2));
+        }
         if let Some(port) = self.forwarded_port.take() {
             let _ = self.adb.kill_forward(&self.serial, port);
         }

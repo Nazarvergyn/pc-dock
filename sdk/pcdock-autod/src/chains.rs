@@ -210,7 +210,7 @@ impl Chains {
         if !crate::runs::valid_artifact(id) {
             return None;
         }
-        serde_json::from_str(&fs::read_to_string(self.dir.join(id).join("chain.json")).ok()?).ok()
+        self.history.report(id)
     }
 
     pub fn stop(&self, id: &str) -> bool {
@@ -286,10 +286,11 @@ impl Chains {
                 ("error".into(), Vec::new())
             });
             let finished = now_ms();
-            let doc = json!({"chain": c.id, "name": c.name, "started": c.started_ms, "finished": finished,
+            let mut doc = json!({"chain": c.id, "name": c.name, "started": c.started_ms, "finished": finished,
                                  "status": status, "rounds": spec.rounds, "steps": steps});
-            c.log.emit("chain_end", json!({"status": status}));
-            me.history.finish(&c.id, &doc);
+            me.history.finish(&c.id, &mut doc);
+            let status = doc["status"].as_str().unwrap_or("error").to_owned();
+            c.log.emit("chain_end", json!({"status": status, "storage_error": doc["storage_error"]}));
             drop(guard);
             *c.finished.lock().unwrap() = Some((finished, status.clone()));
             me.notify(json!({"ev": "ChainEnded", "chain": c.id, "status": status}));

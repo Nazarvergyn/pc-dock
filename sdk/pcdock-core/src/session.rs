@@ -168,6 +168,10 @@ impl Session {
         &self.cfg
     }
 
+    pub fn set_name(&mut self, name: &str) {
+        self.cfg.name = name.to_owned();
+    }
+
     pub fn input(&self) -> &Input {
         &self.input
     }
@@ -443,13 +447,13 @@ impl Session {
         match self.state {
             State::Idle => None,
             State::Connecting => {
-                let retry = self.hello_sent_ms + self.cfg.hello_retry_ms;
-                let silent = (!self.silent_reported).then(|| self.started_ms + self.cfg.peer_timeout_ms);
+                let retry = self.hello_sent_ms.saturating_add(self.cfg.hello_retry_ms);
+                let silent = (!self.silent_reported).then(|| self.started_ms.saturating_add(self.cfg.peer_timeout_ms));
                 Some(silent.map_or(retry, |s| s.min(retry)))
             }
             State::Active => {
-                let ping = self.last_ping_ms + self.cfg.ping_interval_ms;
-                let dead = self.last_rx_ms + self.cfg.peer_timeout_ms;
+                let ping = self.last_ping_ms.saturating_add(self.cfg.ping_interval_ms);
+                let dead = self.last_rx_ms.saturating_add(self.cfg.peer_timeout_ms);
                 Some(ping.min(dead))
             }
         }

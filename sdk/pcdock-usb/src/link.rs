@@ -34,7 +34,7 @@ impl PhoneLink for UsbLink {
     }
 
     fn input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
-        if releases_input(cmd) {
+        if releases_input(cmd) || matches!(cmd, InputCmd::DeviceEnable { on: true, .. }) {
             self.input_confirmed(cmd)
         } else {
             self.queue_input(cmd)
@@ -47,17 +47,22 @@ impl PhoneLink for UsbLink {
         {
             return Err(LinkError::Fatal("сессия телефона ещё не готова".into()));
         }
-        let checkpoint = if releases_input(cmd) {
+        let registration = matches!(cmd, InputCmd::DeviceEnable { on: true, .. });
+        let checkpoint = if releases_input(cmd) || registration {
             self.flush_confirmed(false)?;
             Some(self.dock.session_ref().input().clone())
         } else {
             None
         };
         self.queue_input(cmd)?;
-        let result = self.flush_confirmed(matches!(cmd, InputCmd::DeviceEnable { on: false, .. }));
+        let result = self.flush_confirmed(matches!(cmd, InputCmd::DeviceEnable { .. }));
         if matches!(&result, Err(LinkError::Fatal(_))) && self.dock.is_connected() {
             if let Some(checkpoint) = checkpoint {
                 self.dock.session().restore_input(checkpoint);
+                if registration {
+                    self.dock.reset_partial_write();
+                    self.dock.abandon_phone();
+                }
             }
         }
         result

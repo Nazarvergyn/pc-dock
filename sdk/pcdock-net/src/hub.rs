@@ -339,11 +339,17 @@ impl<D: Send + 'static> Hub<D> {
                 }
             });
             if let Some(role) = role {
-                if let Some(c) = self.0.clients.lock().unwrap().get_mut(&id) {
+                let mut clients = self.0.clients.lock().unwrap();
+                if let Some(c) = clients.get_mut(&id) {
+                    if c.authed && c.role != role {
+                        drop(clients);
+                        return self.error(id, req_id, "для изменения роли откройте новое соединение");
+                    }
                     c.authed = true;
                     c.role = role;
                     connection.authenticated.store(true, Ordering::Relaxed);
                 }
+                drop(clients);
                 let mut response = json!({"ev": "Authed"});
                 if let Some(server) = self.0.handler.hello().get("server") {
                     response["server"] = server.clone();

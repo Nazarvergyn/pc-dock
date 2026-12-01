@@ -68,6 +68,13 @@ fn execute(config: &Args, file: &Path, name: &str, args: &Value, phones: &[u32])
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    let recovery_started = Instant::now();
+    while !interrupted.load(Relaxed) && runs.awaiting_recovery(phones) {
+        if recovery_started.elapsed() >= Duration::from_secs(config.run_timeout_secs) {
+            return Err("истёк срок ожидания восстановления настроек перед прогоном".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     if interrupted.load(Relaxed) {
         return Err("прогон остановлен".into());
     }

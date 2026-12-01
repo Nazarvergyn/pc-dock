@@ -45,7 +45,7 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
             backend.acquire(phone)?;
             let _watch = FrameWatch(backend.as_ref(), phone);
             let deadline = Instant::now() + MAX_RECORDING_DURATION;
-            let (mut last_seq, mut next, mut avi) = (None, Instant::now(), None);
+            let (mut last_seq, mut next, mut avi) = (None, Instant::now(), None::<Avi>);
             let mut previous = None::<Arc<Vec<u8>>>;
             let mut dimensions = None;
             let mut paths = Vec::new();
@@ -72,6 +72,16 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
                     if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
                         continue;
                     }
+                    if let (Some(video), Some(jpeg)) = (&mut avi, &previous) {
+                        while next + period <= now {
+                            if !video.frame(jpeg)? {
+                                return Ok(());
+                            }
+                            next += period;
+                        }
+                    } else {
+                        next = now;
+                    }
                     if dimensions.is_some_and(|size| size != (width, height)) {
                         let video = avi.take().unwrap();
                         if video.finish()? > 0 {
@@ -84,7 +94,6 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
                             return Ok(());
                         }
                         path = dir.join(format!("rec-{phone}-{}.avi", paths.len() + 1));
-                        previous = None;
                     }
                     if avi.is_none() {
                         dimensions = Some((width, height));
@@ -97,16 +106,6 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
                         )?);
                     }
                     let video = avi.as_mut().unwrap();
-                    if let Some(jpeg) = &previous {
-                        while next + period <= now {
-                            if !video.frame(jpeg)? {
-                                return Ok(());
-                            }
-                            next += period;
-                        }
-                    } else {
-                        next = now;
-                    }
                     if !video.frame(&frame.jpeg)? {
                         log::info!("запись телефона {phone} достигла предела размера");
                         break;

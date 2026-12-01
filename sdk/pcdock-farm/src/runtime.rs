@@ -686,35 +686,36 @@ impl Farm {
         }
         // `if_unset`: у телефона уже есть выбор, ничего не меняем.
         let skip = if_unset && serial.is_some_and(|sn| auto.cfg.prefer.contains_key(sn));
-        let mut chosen = None;
-        if !skip {
-            match (serial, prefer) {
-                (Some(sn), Some(Some(t))) => {
-                    auto.cfg.prefer.insert(sn.to_string(), t);
-                    if let Some(tracked) = auto.tracked.get_mut(&format!("serial:{sn}")) {
-                        tracked.tried.retain(|&failed| failed != t);
-                    }
-                }
-                (Some(sn), Some(None)) => {
-                    auto.cfg.prefer.remove(sn);
-                }
-                (None, Some(Some(t))) => {
-                    auto.cfg.order.retain(|x| *x != t);
-                    auto.cfg.order.insert(0, t);
-                }
-                (None, Some(None)) => {
-                    auto.cfg.order = vec![Transport::Usb, Transport::Adb, Transport::Serial];
-                }
-                (_, None) => {}
-            }
-            if let Some(f) = fallback_secs {
-                auto.cfg.fallback_after = (f > 0.0).then(|| Duration::from_secs_f64(f));
-            }
-            if let Some(e) = scan_secs {
-                auto.cfg.every = Duration::from_secs_f64(e);
-            }
-            auto.last_scan = None;
+        if skip {
+            return Ok(Some("unchanged"));
         }
+        let mut chosen = None;
+        match (serial, prefer) {
+            (Some(sn), Some(Some(t))) => {
+                auto.cfg.prefer.insert(sn.to_string(), t);
+                if let Some(tracked) = auto.tracked.get_mut(&format!("serial:{sn}")) {
+                    tracked.tried.retain(|&failed| failed != t);
+                }
+            }
+            (Some(sn), Some(None)) => {
+                auto.cfg.prefer.remove(sn);
+            }
+            (None, Some(Some(t))) => {
+                auto.cfg.order.retain(|x| *x != t);
+                auto.cfg.order.insert(0, t);
+            }
+            (None, Some(None)) => {
+                auto.cfg.order = vec![Transport::Usb, Transport::Adb, Transport::Serial];
+            }
+            (_, None) => {}
+        }
+        if let Some(f) = fallback_secs {
+            auto.cfg.fallback_after = (f > 0.0).then(|| Duration::from_secs_f64(f));
+        }
+        if let Some(e) = scan_secs {
+            auto.cfg.every = Duration::from_secs_f64(e);
+        }
+        auto.last_scan = None;
         if let (Some(sn), Some(Some(want))) = (serial, prefer) {
             let phone = infos.iter().find(|i| i.serial.as_deref() == Some(sn));
             chosen = Some(match phone {

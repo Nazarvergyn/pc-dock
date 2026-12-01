@@ -106,7 +106,8 @@ pub fn next_after(rule: &Rule, after_ms: u64) -> Option<u64> {
             let after = Timestamp::from_millisecond(i64::try_from(after_ms).ok()?).ok()?;
             let day = time_zone.to_datetime(after).date();
             let time = Time::new(i8::try_from(minute / 60).ok()?, (minute % 60) as i8, 0, 0).ok()?;
-            for offset in 0..=7 {
+            // Следующая неделя тоже может попасть в пропущенный местный час.
+            for offset in 0..=14 {
                 let date = day.checked_add(Span::new().days(offset)).ok()?;
                 if !days.contains(&(date.weekday().to_monday_one_offset() as u8)) {
                     continue;

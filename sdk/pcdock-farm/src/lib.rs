@@ -127,11 +127,7 @@ impl Registry {
     }
 
     pub fn set_name(&mut self, id: PhoneId, name: &str) -> Result<(), FarmError> {
-        let slot = self.slot_mut(id)?;
-        let mut cfg = slot.session.config().clone();
-        cfg.name = name.to_owned();
-        slot.session = Session::new(cfg);
-        slot.last_frame = None;
+        self.slot_mut(id)?.session.set_name(name);
         Ok(())
     }
 

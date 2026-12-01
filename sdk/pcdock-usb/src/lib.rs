@@ -521,6 +521,9 @@ fn open_accessory(
     let config = device.active_config_descriptor()?;
     for interface in config.interfaces() {
         for desc in interface.descriptors() {
+            if (desc.class_code(), desc.sub_class_code(), desc.protocol_code()) != (0xff, 0xff, 0) {
+                continue;
+            }
             let (mut ep_in, mut ep_out) = (None, None);
             for ep in desc.endpoint_descriptors() {
                 if ep.transfer_type() != TransferType::Bulk {
@@ -540,6 +543,9 @@ fn open_accessory(
                 let _ = handle.set_auto_detach_kernel_driver(true);
                 let iface = desc.interface_number();
                 handle.claim_interface(iface)?;
+                if desc.setting_number() != 0 {
+                    handle.set_alternate_setting(iface, desc.setting_number())?;
+                }
                 return Ok((Phone { handle, iface, ep_in, ep_out }, serial));
             }
         }
@@ -756,7 +762,10 @@ impl Dock {
         }
         if self.session.take_rotation_release() {
             let warnings = self.warnings.len();
-            self.flush_with_control_ack(true)?;
+            if let Err(error) = self.flush_with_control_ack(true) {
+                self.reset_partial_write();
+                return Err(error);
+            }
             if self.warnings.len() != warnings {
                 self.reset_partial_write();
                 return Err(Error::Usb(rusb::Error::Io));
@@ -872,11 +881,13 @@ impl Dock {
         }
         self.shut_down = true;
         if self.phone.is_some() {
+            let configured = self.session.input().clone();
             self.session.release_all();
             for kind in pcdock_core::input::DeviceKind::ALL {
                 self.session.device_enable(kind, false);
             }
             let _ = self.flush();
+            self.session.restore_input(configured);
         }
         if let Some(p) = self.phone.take() {
             let _ = p.handle.release_interface(p.iface);

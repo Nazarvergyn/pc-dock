@@ -51,6 +51,7 @@ pub(crate) struct History {
     filename: &'static str,
     summarize: Summarize,
     entries: Mutex<HashMap<String, Value>>,
+    unsaved: Mutex<HashMap<String, Value>>,
 }
 
 impl History {
@@ -94,7 +95,7 @@ impl History {
                 remove_entry(&path);
             }
         }
-        let index = Self { dir, filename, summarize, entries: Mutex::new(entries) };
+        let index = Self { dir, filename, summarize, entries: Mutex::new(entries), unsaved: Mutex::default() };
         index.prune(now, KEEP_LATEST);
         Ok(index)
     }
@@ -107,15 +108,43 @@ impl History {
         self.entries.lock().unwrap().values().cloned().collect()
     }
 
-    pub(crate) fn finish(&self, id: &str, report: &Value) {
+    fn write_report(&self, id: &str, report: &Value) -> io::Result<()> {
         let dir = self.dir.join(id);
         let temporary = dir.join("report.tmp");
-        let result = serde_json::to_vec_pretty(report)
-            .map_err(io::Error::other)
-            .and_then(|bytes| fs::write(&temporary, bytes))
-            .and_then(|()| fs::rename(&temporary, dir.join(self.filename)));
-        if let Err(e) = result {
-            log::error!("не удалось сохранить отчёт {}: {e}", dir.display());
+        let bytes = serde_json::to_vec_pretty(report).map_err(io::Error::other)?;
+        fs::write(&temporary, bytes)?;
+        fs::rename(temporary, dir.join(self.filename))
+    }
+
+    pub(crate) fn report(&self, id: &str) -> Option<Value> {
+        let mut unsaved = self.unsaved.lock().unwrap();
+        if let Some(report) = unsaved.get(id) {
+            let report = report.clone();
+            if self.write_report(id, &report).is_ok() {
+                unsaved.remove(id);
+            }
+            return Some(report);
+        }
+        drop(unsaved);
+        serde_json::from_slice(&fs::read(self.dir.join(id).join(self.filename)).ok()?).ok()
+    }
+
+    pub(crate) fn finish(&self, id: &str, report: &mut Value) {
+        if let Err(error) = self.write_report(id, report) {
+            let message = format!("не удалось сохранить отчёт {id}: {error}");
+            log::error!("{message}");
+            report["storage_error"] = Value::String(message.clone());
+            report["status"] = Value::from("error");
+            if let Some(inner) = report.get_mut("report") {
+                let detail = match inner["error"].as_str() {
+                    Some(detail) => format!("{detail}\n{message}"),
+                    None => message,
+                };
+                inner["error"] = Value::String(detail);
+                inner["status"] = Value::from("error");
+                inner["errors"] = Value::from(inner["errors"].as_u64().unwrap_or(0) + 1);
+            }
+            self.unsaved.lock().unwrap().insert(id.into(), report.clone());
         }
         let summary = (self.summarize)(id, report);
         self.entries.lock().unwrap().insert(id.into(), summary);
@@ -138,6 +167,7 @@ impl History {
             stale
         };
         for id in stale {
+            self.unsaved.lock().unwrap().remove(&id);
             remove_entry(&self.dir.join(id));
         }
     }
@@ -166,7 +196,7 @@ mod tests {
         fs::write(path.join("run.json"), json!({"finished": now - 1}).to_string()).unwrap();
         let index = History::open(root.clone(), 'r', "run.json", |_, report| report.clone()).unwrap();
         assert_eq!(index.list().len(), 1);
-        index.finish(&second, &json!({"finished": now}));
+        index.finish(&second, &mut json!({"finished": now}));
         index.prune(now, 1);
         assert_eq!(index.list(), vec![json!({"finished": now})]);
         assert!(!path.exists());

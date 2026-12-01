@@ -80,6 +80,7 @@ pub enum InputError {
     InvalidContact(u8),
     /// Неизвестный код клавиши (допустимы USB HID usage 0x01..=0x65 и модификаторы 0xE0..=0xE7).
     InvalidKey(u16),
+    KeyboardFull,
     /// Для абсолютного положения курсора нужен размер экрана (его присылает телефон в `DisplayInfo`).
     NoScreenSize,
     /// Поворот должен быть 0..3.
@@ -93,6 +94,7 @@ impl std::fmt::Display for InputError {
         match self {
             Self::DeviceDisabled(k) => write!(f, "устройство ввода {k:?} отключено"),
             Self::InvalidContact(id) => write!(f, "недопустимый номер пальца {id}"),
+            Self::KeyboardFull => write!(f, "уже зажаты шесть обычных клавиш"),
             Self::InvalidKey(k) => write!(f, "недопустимый код клавиши {k:#x}"),
             Self::NoScreenSize => write!(f, "размер экрана телефона ещё неизвестен"),
             Self::InvalidRotation(r) => write!(f, "недопустимый поворот {r}"),
@@ -252,6 +254,8 @@ impl Input {
     /// включённые устройства регистрируются заново.
     pub fn start(&mut self, out: &mut Vec<ControlRequest>) {
         self.connected = true;
+        self.rotation = 0;
+        self.screen = (0, 0);
         self.registered = [false; 3];
         self.contacts.clear();
         self.kb_modifiers = 0;
@@ -437,7 +441,10 @@ impl Input {
             0x01..=0x65 => {
                 let code = usage as u8;
                 if down {
-                    if !self.kb_keys.contains(&code) && self.kb_keys.len() < 6 {
+                    if !self.kb_keys.contains(&code) {
+                        if self.kb_keys.len() == 6 {
+                            return Err(InputError::KeyboardFull);
+                        }
                         self.kb_keys.push(code);
                     }
                 } else {
@@ -759,9 +766,10 @@ mod tests {
     #[test]
     fn keyboard_limits_to_six_keys() {
         let (mut input, mut out) = connected();
-        for k in 4..=11u16 {
+        for k in 4..=9u16 {
             input.key(k, true, &mut out).unwrap();
         }
+        assert_eq!(input.key(10, true, &mut out), Err(InputError::KeyboardFull));
         assert_eq!(sent_reports(&out).last().unwrap()[2..], [4, 5, 6, 7, 8, 9]);
     }
 

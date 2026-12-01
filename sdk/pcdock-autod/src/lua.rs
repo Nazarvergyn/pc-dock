@@ -262,9 +262,10 @@ impl State {
         if usage.0 >= MAX_FRAME_WRITES || data.len() > MAX_FRAMES_BYTES - usage.1 {
             return Err(mlua::Error::runtime("исчерпан лимит снимков прогона"));
         }
+        std::fs::write(dir.join(name), data).map_err(|e| mlua::Error::runtime(format!("запись кадра: {e}")))?;
         usage.0 += 1;
         usage.1 += data.len();
-        std::fs::write(dir.join(name), data).map_err(|e| mlua::Error::runtime(format!("запись кадра: {e}")))
+        Ok(())
     }
 
     fn restore_network(&self, phone: u32, setting: &str) -> Result<(), String> {
@@ -455,7 +456,7 @@ fn opt_secs(t: &Option<Table>, key: &str, default: f64) -> mlua::Result<Duration
 /// Код USB HID по имени клавиши или числу.
 fn key_usage(v: &Value) -> Option<u16> {
     if let Some(n) = num(v) {
-        return u16::try_from(n as i64).ok();
+        return (n.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&n)).then_some(n as u16);
     }
     let Value::String(s) = v else { return None };
     usage_for(&s.to_string_lossy())
@@ -826,6 +827,7 @@ impl UserData for PhoneHandle {
                     }
                 },
                 other => num(other)
+                    .filter(|n| n.fract() == 0.0 && (0.0..=3.0).contains(n))
                     .map(|n| n as u32)
                     .ok_or_else(|| mlua::Error::runtime("фаза касания: строка или число"))?,
             };
@@ -1364,7 +1366,9 @@ pub fn run_script(
 ) -> Report {
     let pinned = backend.clone();
     let restore = Arc::new(move |phone, request| pinned.device(phone, request).map(|_| ()));
-    run_script_with_cleanup(source, script_name, cfg, backend, sink, stop, Ok(()), Arc::new(|_, _| Ok(())), restore, Vec::new)
+    let report = run_script_with_cleanup(source, script_name, cfg, backend, sink.clone(), stop, Ok(()), Arc::new(|_, _| Ok(())), restore, |_| {});
+    sink.emit("run_end", report.to_json());
+    report
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1378,7 +1382,7 @@ pub(crate) fn run_script_with_cleanup(
     setup: Result<(), String>,
     journal_setting: JournalSetting,
     restore_setting: RestoreSetting,
-    cleanup: impl FnOnce() -> Vec<String>,
+    cleanup: impl FnOnce(&mut Vec<String>),
 ) -> Report {
     let started = Instant::now();
     let st = Arc::new(State {
@@ -1415,7 +1419,7 @@ pub(crate) fn run_script_with_cleanup(
         Ok(registered)
     })).unwrap_or_else(|_| Err("поток прогона аварийно завершился".into()));
     let mut cleanup_errors = st.cleanup();
-    cleanup_errors.extend(cleanup());
+    cleanup(&mut cleanup_errors);
     for error in &cleanup_errors {
         sink.emit("log", json!({"level": "error", "text": error}));
     }
@@ -1443,7 +1447,6 @@ pub(crate) fn run_script_with_cleanup(
     if let Some(f) = &cfg.finalizer {
         f(&sink);
     }
-    sink.emit("run_end", report.to_json());
     report
 }
 
@@ -1696,7 +1699,10 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
                 if Instant::now() >= end {
                     return Ok(false);
                 }
-                s.sleep(every)?;
+                s.sleep(every.min(end.saturating_duration_since(Instant::now())))?;
+                if Instant::now() >= end {
+                    return Ok(false);
+                }
             }
         })?,
     )?;

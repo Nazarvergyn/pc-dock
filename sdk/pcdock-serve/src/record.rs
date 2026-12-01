@@ -350,8 +350,10 @@ impl Recording {
     /// у шага с новыми `t`/`v` Lua строится заново.
     pub fn set_steps(&mut self, list: &[Value]) -> Result<(), String> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut next_id = self.next_id;
         for s in list {
-            let id = s.get("id").and_then(Value::as_u64).ok_or("шаг без id")? as u32;
+            let id = s.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).ok_or("недопустимый id шага")?;
             let kind = s.get("t").and_then(Value::as_str).ok_or("шаг без t (вид)")?.to_string();
             let v = s.get("v").cloned().unwrap_or(Value::Null);
             let warn = s.get("warn").and_then(Value::as_str).map(str::to_string);
@@ -360,14 +362,17 @@ impl Recording {
             let time = s.get("time").and_then(Value::as_f64);
             let old = self.steps.iter().find(|o| o.id == id && id != 0);
             let new_id = if id == 0 {
-                let n = self.next_id;
-                self.next_id += 1;
+                let n = next_id;
+                next_id = next_id.checked_add(1).ok_or("закончились идентификаторы шагов")?;
                 n
             } else if old.is_some() {
                 id
             } else {
                 return Err(format!("нет шага {id}"));
             };
+            if !seen.insert(new_id) {
+                return Err(format!("повторный id шага {new_id}"));
+            }
             let (lua, problem) = match old {
                 Some(o) if o.kind == kind && o.v == v => (o.lua.clone(), o.problem.clone()),
                 _ => match step_lua(&kind, &v) {
@@ -379,6 +384,7 @@ impl Recording {
                 time.or(old.map(|o| o.t)).unwrap_or_else(|| out.last().map(|s: &Step| s.t).unwrap_or(0.0));
             out.push(Step { id: new_id, t, kind, v, warn, src, pkg, lua, problem });
         }
+        self.next_id = next_id;
         self.steps = out;
         Ok(())
     }

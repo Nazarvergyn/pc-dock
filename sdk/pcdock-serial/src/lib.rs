@@ -290,6 +290,13 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
     }
 
     fn shutdown(&mut self) {
+        if self.stream.is_some() {
+            self.session.release_all();
+            let _ = self.flush();
+            if let Some(stream) = self.stream.as_mut() {
+                let _ = stream.flush();
+            }
+        }
         self.session.close();
         self.stream = None;
     }
