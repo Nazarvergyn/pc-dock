@@ -21,11 +21,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var projectionManager: MediaProjectionManager
     private val TAG = "DeviceMedia"
 
-    private val requestNotificationPermission = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        Log.d(TAG, "POST_NOTIFICATIONS granted=$isGranted")
-        requestProjection()
+    private val requestPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants[android.Manifest.permission.RECORD_AUDIO] == true &&
+            ScreenCaptureService.isRunning && !ScreenCaptureService.needsProjection()
+        ) {
+            startService(Intent(this, ScreenCaptureService::class.java).apply {
+                action = ScreenCaptureService.ACTION_AUDIO_PERMISSION_GRANTED
+            })
+        }
+        continueLaunch()
     }
 
     private val requestMediaProjection = registerForActivityResult(
@@ -52,7 +58,7 @@ class MainActivity : AppCompatActivity() {
                     "device=${Build.MANUFACTURER} ${Build.MODEL} sdk=${Build.VERSION.SDK_INT}"
         )
         projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        handleLaunch()
+        if (savedInstanceState == null) handleLaunch()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -62,25 +68,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleLaunch() {
-        // Сервис жив и проекция жива — делать нечего. Если проекция умерла
-        // (система её остановила), запрашиваем разрешение заново в живой сервис.
+        val permissions = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            permissions.add(android.Manifest.permission.RECORD_AUDIO)
+        }
+        val missing = permissions.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) continueLaunch() else requestPermissions.launch(missing.toTypedArray())
+    }
+
+    private fun continueLaunch() {
         if (ScreenCaptureService.isRunning && !ScreenCaptureService.needsProjection()) {
-            Log.d(TAG, "Сервис уже работает, закрываюсь")
             finish()
-            return
+        } else {
+            requestProjection()
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestNotificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-            return
-        }
-        requestProjection()
     }
 
     private fun requestProjection() {
-        requestMediaProjection.launch(projectionManager.createScreenCaptureIntent())
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            projectionManager.createScreenCaptureIntent(
+                android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+            )
+        } else {
+            projectionManager.createScreenCaptureIntent()
+        }
+        requestMediaProjection.launch(intent)
     }
 
     override fun onDestroy() {

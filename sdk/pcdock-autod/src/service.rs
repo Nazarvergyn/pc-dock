@@ -37,6 +37,8 @@ pub struct Service {
     scheduler: Arc<Scheduler>,
     backend: Arc<dyn Backend>,
     artifact_transfers: Arc<Mutex<HashSet<u64>>>,
+    replays: Arc<Mutex<HashSet<u64>>>,
+    stop_waiters: Arc<Mutex<HashSet<u64>>>,
 }
 
 fn phone_json(p: &PhoneInfo) -> Value {
@@ -74,6 +76,8 @@ pub fn build_with(
             scheduler: scheduler.clone(),
             backend,
             artifact_transfers: Arc::default(),
+            replays: Arc::default(),
+            stop_waiters: Arc::default(),
         },
         token,
     );
@@ -138,22 +142,21 @@ impl Handler<()> for Service {
                 let Some(script) = str_of("script") else {
                     return fail("плохая команда: нужен script".into());
                 };
-                // Номера демона или серийные номера (строки): серийный номер не меняется при переподключении.
-                let phones = msg["phones"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect::<Vec<u32>>());
-                let serials: Vec<String> = msg["phones"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                let phones = if phones.as_ref().is_some_and(|p| p.is_empty()) && !serials.is_empty() {
-                    None
-                } else {
-                    phones
+                let mut serials = Vec::new();
+                let phones = match crate::runs::parse_phones(msg.get("phones"), Some(&mut serials)) {
+                    Ok(phones) => phones,
+                    Err(error) => return fail(error),
                 };
-                let only = msg["tests"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+                let only = if let Some(tests) = msg.get("tests").filter(|value| !value.is_null()) {
+                    let Some(tests) = tests.as_array().and_then(|tests| {
+                        tests.iter().map(|test| test.as_str().map(String::from)).collect::<Option<Vec<_>>>()
+                    }) else {
+                        return fail("tests должен быть массивом строк".into());
+                    };
+                    Some(tests)
+                } else {
+                    None
+                };
                 let timeout = if msg["timeout"].is_null() {
                     None
                 } else {
@@ -190,7 +193,13 @@ impl Handler<()> for Service {
                         );
                         // По умолчанию запустивший сразу смотрит прогон с начала.
                         if msg["follow"].as_bool().unwrap_or(true) {
-                            run.log.subscribe_for(Some(client), 0, event_subscriber(hub, client));
+                            let log = run.log.clone();
+                            if let Err(error) = self.replay_async(hub, client, None, move |subscriber| {
+                                log.subscribe_for(Some(client), 0, subscriber())?;
+                                Ok(true)
+                            }) {
+                                hub.error(client, None, error);
+                            }
                         }
                     }
                     Err(e) => fail(e),
@@ -209,7 +218,13 @@ impl Handler<()> for Service {
                     Ok(c) => {
                         reply(json!({"ev": "ChainStarted", "chain": c.id, "name": c.name}));
                         if msg["follow"].as_bool().unwrap_or(true) {
-                            c.log.subscribe_for(Some(client), 0, event_subscriber(hub, client));
+                            let log = c.log.clone();
+                            if let Err(error) = self.replay_async(hub, client, None, move |subscriber| {
+                                log.subscribe_for(Some(client), 0, subscriber())?;
+                                Ok(true)
+                            }) {
+                                hub.error(client, None, error);
+                            }
                         }
                     }
                     Err(e) => fail(e),
@@ -243,10 +258,34 @@ impl Handler<()> for Service {
                 Err(e) => fail(e),
             },
             "Stop" => {
-                if self.runs.stop(&str_of("run").unwrap_or_default()) {
-                    reply(json!({"ev": "Ok"}))
-                } else {
-                    fail("нет идущего прогона".into())
+                let name = str_of("run").unwrap_or_default();
+                let Some(run) = self.runs.get(&name).filter(|run| !run.is_finished()) else {
+                    return fail("нет идущего прогона".into());
+                };
+                let slot = {
+                    let mut waiters = self.stop_waiters.lock().unwrap();
+                    if !waiters.insert(client) {
+                        return fail("уже ожидается остановка прогона".into());
+                    }
+                    ArtifactSlot(self.stop_waiters.clone(), client)
+                };
+                if !self.runs.stop(&name) {
+                    return fail("прогон уже завершён".into());
+                }
+                let hub = hub.clone();
+                let result = std::thread::Builder::new().name(format!("stop-{client}")).spawn(move || {
+                    let _slot = slot;
+                    while !run.is_finished() && hub.role_of(client).as_ref() != "none" {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if run.stop_confirmed.load(std::sync::atomic::Ordering::Acquire) {
+                        hub.reply(client, id, json!({"ev": "Ok"}));
+                    } else {
+                        hub.error(client, id, "остановка запрошена, завершение команд телефона не подтверждено");
+                    }
+                });
+                if let Err(error) = result {
+                    fail(format!("остановка запрошена, не удалось дождаться ответа: {error}"));
                 }
             }
             "Runs" => reply(json!({"ev": "Runs", "runs": self.runs.list()})),
@@ -262,20 +301,17 @@ impl Handler<()> for Service {
             "Subscribe" => {
                 let run = str_of("run").unwrap_or_default();
                 let from = msg["from"].as_u64().unwrap_or(0);
-                let result = self
-                    .chains
-                    .subscribe(&run, client, from, event_subscriber(hub, client))
-                    .and_then(|found| {
-                        if found {
-                            Ok(true)
-                        } else {
-                            self.runs.subscribe(&run, client, from, event_subscriber(hub, client))
-                        }
-                    });
-                match result {
-                    Ok(true) => reply(json!({"ev": "Ok"})),
-                    Ok(false) => fail(format!("нет прогона {run}")),
-                    Err(e) => fail(e),
+                let (chains, runs) = (self.chains.clone(), self.runs.clone());
+                if let Err(error) = self.replay_async(hub, client, id, move |subscriber| {
+                    if chains.subscribe(&run, client, from, subscriber())?
+                        || runs.subscribe(&run, client, from, subscriber())?
+                    {
+                        Ok(true)
+                    } else {
+                        Err(format!("нет прогона {run}"))
+                    }
+                }) {
+                    fail(error);
                 }
             }
             "Artifacts" => reply(
@@ -386,9 +422,51 @@ fn stream_artifact(
     Ok(())
 }
 
-fn event_subscriber(hub: &Hub<()>, client: u64) -> crate::events::Subscriber {
-    let hub = hub.clone();
-    Box::new(move |event| {
-        hub.with_clients(|clients| clients.get(&client).is_some_and(|c| c.out.json(event.to_string())))
-    })
+impl Service {
+    fn replay_async(
+        &self,
+        hub: &Hub<()>,
+        client: u64,
+        id: Option<u64>,
+        replay: impl FnOnce(&dyn Fn() -> crate::events::Subscriber) -> Result<bool, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let out = hub.with_clients(|clients| clients.get(&client).map(|c| c.out.clone()))
+            .ok_or("клиент отключился")?;
+        let slot = {
+            let mut active = self.replays.lock().unwrap();
+            if active.len() >= MAX_ARTIFACT_TRANSFERS || !active.insert(client) {
+                return Err("busy: выдача истории уже выполняется".into());
+            }
+            ArtifactSlot(self.replays.clone(), client)
+        };
+        let hub = hub.clone();
+        std::thread::Builder::new().name(format!("replay-{client}")).spawn(move || {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let _slot = slot;
+            let replaying = Arc::new(AtomicBool::new(true));
+            let failed = Arc::new(AtomicBool::new(false));
+            let subscriber = || {
+                let (out, replaying, failed) = (out.clone(), replaying.clone(), failed.clone());
+                Box::new(move |event: &Value| {
+                    if !replaying.load(Ordering::Acquire) {
+                        return out.json(event.to_string());
+                    }
+                    let sent = out.json_wait(event.to_string(), Duration::from_secs(5));
+                    if !sent {
+                        failed.store(true, Ordering::Release);
+                    }
+                    sent
+                }) as crate::events::Subscriber
+            };
+            let result = replay(&subscriber);
+            replaying.store(false, Ordering::Release);
+            match result {
+                Ok(true) if failed.load(Ordering::Acquire) => hub.error(client, id, "клиент не успел получить историю"),
+                Ok(true) if id.is_some() => hub.reply(client, id, json!({"ev": "Ok"})),
+                Ok(true) => {}
+                Ok(false) => hub.error(client, id, "история недоступна"),
+                Err(error) => hub.error(client, id, error),
+            }
+        }).map(|_| ()).map_err(|error| format!("не удалось запустить выдачу истории: {error}"))
+    }
 }

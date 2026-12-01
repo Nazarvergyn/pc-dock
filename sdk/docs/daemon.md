@@ -16,14 +16,14 @@ pcdockd --auto --server-apk /opt/pcdock/server-adb-debug.apk
 
 | Параметр | Назначение |
 |---|---|
-| `-a`, `--auto` | принимать всё найденное (USB, ADB) |
+| `-a`, `--auto` | принимать найденные телефоны по включённым транспортам |
 | `--phone <спец>` | закреплённый телефон (можно несколько раз): `usb`, `usb:1-2.3`, `usb:СЕРИЙНИК`, `adb:СЕРИЙНИК`, `serial:ПУТЬ`. Без `--auto` это «только эти» |
 | `--except <спец>` | исключить при `--auto`: семейство, `usb:1-2.3`, `adb:СЕРИЙНИК`, серийник |
 | `--server-apk <файл>` | APK серверного процесса для ADB (`server-adb-debug.apk`); или переменная `PCDOCK_SERVER_APK` |
 | `--vid <0x....>` | добавить производителя USB (VID в шестнадцатеричном виде), можно несколько раз |
 | `--prefer <СЕРИЙНИК=usb\|adb\|serial>` | путь для отдельного телефона, можно несколько раз |
 | `--no-fallback` | не переходить на другой путь, если выбранный не стал рабочим |
-| `--no-usb`, `--no-adb` | выключить семейство при `--auto` |
+| `--no-usb`, `--no-adb` | выключить соответствующий транспорт |
 | `--serial` | искать serial-трубы (по умолчанию выключено) |
 | `--token <пароль>` | токен полного доступа (или `PCDOCK_TOKEN`) |
 | `--role-token РОЛЬ=ТОКЕН` | дополнительный токен с ролью `view`, `input` или `nofiles` |
@@ -63,14 +63,19 @@ WebSocket принимает Origin `null` из локального демо, `
 import json, os, socket, struct
 
 s = socket.create_connection(("127.0.0.1", 9001))
+reader = s.makefile("rb")
 
 def send(msg):
     body = b"\x00" + json.dumps(msg).encode()          # тип 0 = JSON
     s.sendall(struct.pack("<I", len(body)) + body)
 
 def recv():
-    n = struct.unpack("<I", s.recv(4, socket.MSG_WAITALL))[0]
-    data = s.recv(n, socket.MSG_WAITALL)
+    n, = struct.unpack("<I", reader.read(4))
+    if not 0 < n <= 32 * 1024 * 1024:
+        raise ValueError("недопустимая длина пакета")
+    data = reader.read(n)
+    if len(data) != n:
+        raise EOFError("неполный пакет")
     return data[0], data[1:]                            # (тип, тело)
 
 kind, body = recv()

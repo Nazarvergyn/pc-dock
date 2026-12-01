@@ -634,6 +634,7 @@ dependencies = [
  "env_logger",
  "getrandom",
  "jiff",
+ "libc",
  "log",
  "mlua",
  "pcdock-client",

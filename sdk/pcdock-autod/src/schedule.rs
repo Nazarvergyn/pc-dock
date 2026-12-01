@@ -149,8 +149,7 @@ pub struct Schedule {
     pub next_ms: Option<u64>,
     pub last_ms: Option<u64>,
     pub last_status: Option<String>,
-    /// Что запущено последним (`run` или `chain`) и его номер.
-    running: Option<(bool, String)>,
+    running: Vec<Arc<Mutex<Option<(u64, String)>>>>,
 }
 
 impl Schedule {
@@ -162,7 +161,7 @@ impl Schedule {
 
     fn stored(&self) -> Value {
         json!({"id": self.id, "name": self.name, "rule": self.rule_json, "target": self.target,
-               "enabled": self.enabled, "skip_if_running": self.skip_if_running, "last": self.last_ms, "next": self.next_ms})
+               "enabled": self.enabled, "skip_if_running": self.skip_if_running, "last": self.last_ms, "next": self.next_ms, "last_status": self.last_status})
     }
 }
 
@@ -177,8 +176,11 @@ fn check_target(t: &Value) -> Result<(), String> {
     if t.to_string().len() > 256 * 1024 {
         return Err("цель расписания превышает 256 КиБ".into());
     }
+    if t["script"].is_string() && t["chain"].is_object() {
+        return Err("задайте одну цель расписания".into());
+    }
     if t["script"].is_string() {
-        return Ok(());
+        return crate::runs::parse_phones(t.get("phones"), Some(&mut Vec::new())).map(|_| ());
     }
     if t["chain"].is_object() {
         return parse_spec(&t["chain"]).map(|_| ());
@@ -205,10 +207,25 @@ impl Scheduler {
         self.items.lock().unwrap().iter().map(Schedule::to_json).collect()
     }
 
+    fn check_stable_phones(target: &Value) -> Result<(), String> {
+        let entries: Vec<&Value> = if let Some(steps) = target["chain"]["steps"].as_array() {
+            steps.iter().collect()
+        } else {
+            vec![target]
+        };
+        if entries.iter().any(|entry| entry["phones"].as_array()
+            .is_some_and(|phones| phones.iter().any(|phone| !phone.is_string())))
+        {
+            return Err("для расписания задайте телефоны серийными номерами".into());
+        }
+        Ok(())
+    }
+
     /// Создаёт расписание (`id` пуст) или заменяет существующее.
     pub fn put(&self, id: Option<&str>, msg: &Value) -> Result<String, String> {
         let rule = parse_rule(&msg["rule"])?;
         check_target(&msg["target"])?;
+        Self::check_stable_phones(&msg["target"])?;
         let mut items = self.items.lock().unwrap();
         let id = match id {
             Some(i) if items.iter().any(|s| s.id == i) => i.to_string(),
@@ -221,6 +238,7 @@ impl Scheduler {
                 (0..).map(|n| format!("s{now:x}-{n:x}")).find(|id| items.iter().all(|s| s.id != *id)).unwrap()
             }
         };
+        let previous = items.iter().find(|s| s.id == id);
         let item = Schedule {
             id: id.clone(),
             name: msg["name"].as_str().unwrap_or("расписание").to_string(),
@@ -230,9 +248,9 @@ impl Scheduler {
             target: msg["target"].clone(),
             enabled: msg["enabled"].as_bool().unwrap_or(true),
             skip_if_running: msg["skip_if_running"].as_bool().unwrap_or(true),
-            last_ms: None,
-            last_status: None,
-            running: None,
+            last_ms: previous.and_then(|s| s.last_ms),
+            last_status: previous.and_then(|s| s.last_status.clone()),
+            running: previous.map(|s| s.running.clone()).unwrap_or_default(),
         };
         let mut updated = items.clone();
         updated.retain(|s| s.id != id);
@@ -261,13 +279,19 @@ impl Scheduler {
         let mut items = self.items.lock().unwrap();
         for s in items.iter_mut() {
             // Закончившийся запуск запоминаем как последний итог.
-            if let Some((is_chain, id)) = s.running.clone() {
-                let status =
-                    if is_chain { self.chains.saved_status(&id) } else { self.runs.saved_status(&id) };
-                if let Some(st) = status {
-                    s.last_status = st.as_str().map(String::from);
-                    s.running = None;
+            let mut last_status = None;
+            s.running.retain(|finished| {
+                if let Some((_, status)) = finished.lock().unwrap().as_ref() {
+                    last_status = Some(status.clone());
                     changed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(status) = last_status {
+                if s.running.is_empty() {
+                    s.last_status = Some(status);
                 }
             }
             let Some(due) = s.next_ms else { continue };
@@ -277,25 +301,28 @@ impl Scheduler {
             // Пропущенные интервалы не наверстываем, но сохраняем исходное плановое время.
             s.next_ms = advance_due(&s.rule, due, now);
             changed = true;
-            if s.skip_if_running && s.running.is_some() {
+            if s.skip_if_running && !s.running.is_empty() {
                 continue;
             }
-            let launched = if let Some(script) = s.target["script"].as_str() {
-                let phones = s.target["phones"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect::<Vec<u32>>());
+            let launched = if let Err(error) = Self::check_stable_phones(&s.target) {
+                Err(error)
+            } else if let Some(script) = s.target["script"].as_str() {
                 let args = if s.target["args"].is_null() { json!({}) } else { s.target["args"].clone() };
-                self.runs.start(script, phones, args, None, None).map(|r| (false, r.id.clone()))
+                let mut serials = Vec::new();
+                crate::runs::parse_phones(s.target.get("phones"), Some(&mut serials))
+                    .and_then(|phones| self.runs.start_with(script, phones, args, None, None,
+                        crate::runs::RunOptions { serials, ..Default::default() }))
+                    .map(|r| (r.id.clone(), r.finished.clone()))
             } else {
                 parse_spec(&s.target["chain"])
                     .and_then(|spec| self.chains.start(spec))
-                    .map(|c| (true, c.id.clone()))
+                    .map(|c| (c.id.clone(), c.finished.clone()))
             };
             s.last_ms = Some(now);
             match launched {
-                Ok((is_chain, id)) => {
-                    started.push(id.clone());
-                    s.running = Some((is_chain, id));
+                Ok((id, finished)) => {
+                    started.push(id);
+                    s.running.push(finished);
                     s.last_status = Some("running".into());
                 }
                 Err(e) => s.last_status = Some(format!("не запущено: {e}")),
@@ -380,8 +407,10 @@ fn load_items(file: &std::path::Path, now: u64) -> Result<Vec<Schedule>, String>
                 enabled: v["enabled"].as_bool().unwrap_or(true),
                 skip_if_running: v["skip_if_running"].as_bool().unwrap_or(true),
                 last_ms: last,
-                last_status: None,
-                running: None,
+                last_status: v["last_status"].as_str().map(|status| {
+                    if status == "running" { "interrupted".into() } else { status.to_owned() }
+                }),
+                running: Vec::new(),
             })
         })();
         match result {

@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
@@ -58,6 +59,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         /** Проекция мертва (токен одноразовый): нужен новый диалог записи экрана. */
         fun needsProjection() = isRunning && !projectionAlive
         private const val ACTION_USB_PERMISSION = "com.device.media.USB_PERMISSION"
+        const val ACTION_AUDIO_PERMISSION_GRANTED = "com.device.media.AUDIO_PERMISSION_GRANTED"
         private const val ACTION_STOP = "com.device.media.STOP"
         private const val CHANNEL_ID = "dock_channel"
         private const val DEFAULT_JPEG_QUALITY = 70
@@ -91,7 +93,10 @@ class ScreenCaptureService : Service(), HostLink.Listener {
 
     private val TAG = "DeviceMedia"
 
-    private var mediaProjection: MediaProjection? = null
+    @Volatile private var mediaProjection: MediaProjection? = null
+    @Volatile private var captureStarting = false
+    @Volatile private var destroyed = false
+    private var audioRetryPending = false
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private lateinit var usbManager: UsbManager
@@ -123,7 +128,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     private var trailingScheduled = false
 
     // Звук захватывается через ту же проекцию без изменения системной громкости.
-    private var audioCapture: AudioCapture? = null
+    @Volatile private var audioCapture: AudioCapture? = null
     private val musicVolume by lazy {
         val manager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val prefs = getSharedPreferences("audio_capture", Context.MODE_PRIVATE)
@@ -143,7 +148,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
 
     // Статистика для логов
     private var startedAt = 0L
-    private var running = false
+    @Volatile private var running = false
     private var imageCallbacks = 0
     private var framesSent = 0
     private var framesThrottled = 0
@@ -187,6 +192,14 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_AUDIO_PERMISSION_GRANTED) {
+            if (running) {
+                handler?.post { if (sessionActive && stream.audio) startAudio() }
+            } else {
+                stopSelf(startId)
+            }
+            return START_NOT_STICKY
+        }
         createNotificationChannel()
         showRunningNotification()
 
@@ -208,11 +221,18 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             intent?.getParcelableExtra("media_data") as? Intent
         }
 
+        if (captureStarting) return START_NOT_STICKY
         if (running) {
             // Сервис жив (например, проекция умерла и ждёт нового разрешения):
             // новый токен — перезапустить захват, без токена — игнорировать.
             if (resultCode == Activity.RESULT_OK && data != null && !projectionAlive) {
-                restartProjection(resultCode, data)
+                val captureHandler = handler
+                if (captureHandler?.post {
+                        if (running && !projectionAlive) restartProjection(resultCode, data)
+                    } != true
+                ) {
+                    restartProjection(resultCode, data)
+                }
             } else {
                 Log.d(TAG, "Сервис уже работает, повторный старт игнорирую")
             }
@@ -287,11 +307,25 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         val h = Handler(thread.looper)
         handler = h
 
+        captureStarting = true
+        h.post {
+            try {
+                if (!destroyed && captureStarting && mediaProjection === projection) startCaptureOnHandler(projection, h)
+            } catch (error: Exception) {
+                Log.e(TAG, "Не удалось запустить захват", error)
+                stopSelf()
+            } finally {
+                captureStarting = false
+            }
+        }
+    }
+
+    private fun startCaptureOnHandler(projection: MediaProjection, h: Handler) {
         // Android 14+: callback обязателен до createVirtualDisplay
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 Log.w(TAG, "MediaProjection.onStop (трансляция остановлена системой/пользователем)")
-                handler?.post { onProjectionStopped() }
+                onProjectionStopped(projection)
             }
         }, h)
 
@@ -330,12 +364,17 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             stopSelf()
             return
         }
-        isRunning = true
-        running = true
-        projectionAlive = true
+        synchronized(this) {
+            if (destroyed) return
+            isRunning = true
+            running = true
+        }
 
         displayManager.registerDisplayListener(displayListener, h)
         displayListenerRegistered = true
+        h.post {
+            if (!destroyed && running && mediaProjection === projection) reportProjectionStarted()
+        }
 
         h.post(object : Runnable {
             override fun run() {
@@ -364,12 +403,14 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     /** Проекция умерла (система/пользователь): сервис и USB живут, ждём нового разрешения. */
-    private fun onProjectionStopped() {
-        if (!running) return
+    private fun onProjectionStopped(projection: MediaProjection) {
+        if (!running || mediaProjection !== projection) return
+        mediaProjection = null
         Log.w(TAG, "Проекция остановлена: чищу захват, сервис жив, жду нового разрешения")
         projectionAlive = false
         stopAudio()
         stopCaptureResources()
+        link?.discardVideo()
         link?.sendControl(Messages.status(Proto.STATUS_PROJECTION_STOPPED, "projection stopped").encode())
         showReGrantNotification()
     }
@@ -411,12 +452,11 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     /** Новый токен проекции для живого сервиса (перевыдача после onStop): пересоздаём захват. */
     private fun restartProjection(resultCode: Int, data: Intent) {
         Log.d(TAG, "restartProjection: пересоздаю захват на новом токене")
-        try {
-            mediaProjection?.stop()
-        } catch (e: Exception) {
-            Log.w(TAG, "Не удалось остановить старую проекцию: $e")
-        }
+        val old = mediaProjection
         mediaProjection = null
+        runCatching { old?.stop() }.onFailure {
+            Log.w(TAG, "Не удалось остановить старую проекцию", it)
+        }
         stopCaptureResources()
         stopAudio()
         try {
@@ -434,42 +474,33 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         val thread = captureThread
         if (h == null || thread == null || !thread.isAlive) {
             Log.w(TAG, "Поток захвата мёртв, пересоздаю полностью через startCapture")
+            link?.let { oldLink ->
+                oldLink.close("перезапуск потока захвата")
+                clearUsbLink(oldLink, "перезапуск потока захвата")
+            }
             startCapture()
             return
         }
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                Log.w(TAG, "MediaProjection.onStop (после рестарта)")
-                handler?.post { onProjectionStopped() }
-            }
-        }, h)
-        val l = computeLayout()
-        layout = l
-        val reader = newReader(l)
-        imageReader = reader
-        val vd = projection.createVirtualDisplay(
-            "ScreenCapture",
-            l.streamW, l.streamH, l.dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            object : VirtualDisplay.Callback() {
-                override fun onPaused() {
-                    Log.d(TAG, "VirtualDisplay.onPaused")
+        try {
+            projection.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    onProjectionStopped(projection)
                 }
-
-                override fun onResumed() {
-                    Log.d(TAG, "VirtualDisplay.onResumed")
-                }
-
-                override fun onStopped() {
-                    Log.w(TAG, "VirtualDisplay.onStopped")
-                }
-            },
-            h
-        )
-        virtualDisplay = vd
-        if (vd == null) {
-            Log.e(TAG, "VirtualDisplay не создан после рестарта")
+            }, h)
+            val fresh = computeLayout()
+            val reader = newReader(fresh)
+            imageReader = reader
+            virtualDisplay = checkNotNull(projection.createVirtualDisplay(
+                "ScreenCapture",
+                fresh.streamW, fresh.streamH, fresh.dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface, null, h,
+            ))
+            layout = fresh
+        } catch (error: Exception) {
+            Log.e(TAG, "Не удалось восстановить захват", error)
+            onProjectionStopped(projection)
+            runCatching { projection.stop() }
             return
         }
         if (!displayListenerRegistered) {
@@ -480,9 +511,19 @@ class ScreenCaptureService : Service(), HostLink.Listener {
                 Log.w(TAG, "Не удалось подписаться на поворот после рестарта: $e")
             }
         }
-        projectionAlive = true
-        showRunningNotification()
+        reportProjectionStarted()
         Log.d(TAG, "Захват перезапущен после нового разрешения")
+    }
+
+    private fun reportProjectionStarted() {
+        synchronized(this) {
+            if (destroyed) return
+            projectionAlive = true
+        }
+        showRunningNotification()
+        link?.sendControl(Messages.status(Proto.STATUS_PROJECTION_STARTED, "projection started").encode())
+        sendDisplayInfo()
+        if (sessionActive && stream.audio) startAudio()
     }
 
     /** Экран повернулся или изменились параметры потока: меняем размер виртуального экрана. */
@@ -490,7 +531,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         try {
             relayoutUnsafe(reason)
         } catch (e: Throwable) {
-            Log.e(TAG, "Сбой relayout($reason), захват продолжается как был", e)
+            Log.e(TAG, "Сбой relayout($reason)", e)
         }
     }
 
@@ -503,21 +544,38 @@ class ScreenCaptureService : Service(), HostLink.Listener {
             TAG, "Новая раскладка ($reason): экран ${fresh.screenW}x${fresh.screenH} rot=${fresh.rotation} " +
                     "-> поток ${fresh.streamW}x${fresh.streamH} (было ${old.streamW}x${old.streamH}, rot=${old.rotation})"
         )
-        layout = fresh
         if (fresh.streamW != old.streamW || fresh.streamH != old.streamH || fresh.dpi != old.dpi) {
-            pendingImage?.close()
-            pendingImage = null
             val oldReader = imageReader
             val reader = newReader(fresh)
-            vd.resize(fresh.streamW, fresh.streamH, fresh.dpi)
-            vd.surface = reader.surface
+            try {
+                vd.resize(fresh.streamW, fresh.streamH, fresh.dpi)
+                vd.surface = reader.surface
+            } catch (e: Exception) {
+                runCatching { vd.resize(old.streamW, old.streamH, old.dpi) }
+                    .exceptionOrNull()?.let(e::addSuppressed)
+                runCatching { vd.surface = oldReader?.surface }
+                    .exceptionOrNull()?.let(e::addSuppressed)
+                reader.close()
+                if (e.suppressed.isNotEmpty()) {
+                    mediaProjection?.let { projection ->
+                        onProjectionStopped(projection)
+                        runCatching { projection.stop() }
+                    }
+                }
+                throw e
+            }
             imageReader = reader
+            layout = fresh
+            link?.discardVideo()
+            pendingImage?.close()
+            pendingImage = null
             oldReader?.setOnImageAvailableListener(null, null)
             oldReader?.close()
             frameBitmap?.recycle()
             frameBitmap = null
             lastJpeg = null // кадр прежнего размера отправлять нельзя
         }
+        layout = fresh
         sendDisplayInfo()
     }
 
@@ -572,10 +630,25 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     private fun canDeliverAudio(): Boolean =
         link != null && sessionActive && stream.audio && audioActive
 
+    private fun retryAudio() {
+        if (audioRetryPending || destroyed) return
+        val h = handler ?: return
+        audioRetryPending = h.postDelayed({
+            audioRetryPending = false
+            if (running && !destroyed && sessionActive && projectionAlive && stream.audio) startAudio()
+        }, 2000)
+    }
+
     private fun startAudio() {
         if (audioActive) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio requires Android 10+").encode())
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "RECORD_AUDIO permission required").encode())
             return
         }
         val projection = mediaProjection ?: run {
@@ -586,7 +659,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         lateinit var cap: AudioCapture
         cap = AudioCapture(projection, object : AudioCapture.Listener {
             override fun onPcm(data: ByteArray, ptsUs: Long) {
-                if (source.isClosed || !canDeliverAudio()) return
+                if (source.isClosed || audioCapture !== cap || !canDeliverAudio()) return
                 source.offerAudio(Messages.audioFrame(data, ptsUs).encode())
                 audioFramesSent++
             }
@@ -597,13 +670,13 @@ class ScreenCaptureService : Service(), HostLink.Listener {
                     if (audioCapture !== cap) return@post
                     source.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, message).encode())
                     stopAudio()
-                    stream.audio = false
+                    retryAudio()
                 }
             }
         })
         audioCapture = cap
         if (!cap.start()) {
-            stream.audio = false
+            retryAudio()
             return
         }
         if (source.isClosed) {
@@ -632,7 +705,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     // ---------- кадры ----------
 
     private fun canDeliver(): Boolean =
-        link != null && sessionActive && stream.video
+        link != null && sessionActive && projectionAlive && stream.video
 
     private fun onImage(reader: ImageReader) {
         try {
@@ -644,6 +717,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     private fun onImageUnsafe(reader: ImageReader) {
+        if (reader !== imageReader) return
         imageCallbacks++
         val image = reader.acquireLatestImage() ?: return
         val now = SystemClock.elapsedRealtime()
@@ -717,6 +791,8 @@ class ScreenCaptureService : Service(), HostLink.Listener {
 
     private fun tick() {
         val now = SystemClock.elapsedRealtime()
+        val current = link
+        if (current?.isClosed == true) clearUsbLink(current, "канал закрыт")
         if (link == null) {
             tryConnect()
             return
@@ -728,7 +804,7 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     private fun tryConnect() {
-        if (link != null) return
+        if (destroyed || link != null) return
         val accessory = usbManager.accessoryList?.firstOrNull()
         if (accessory == null) {
             permissionRequested = false
@@ -792,15 +868,16 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     override fun onClosed(source: HostLink, reason: String) {
-        handler?.post {
-            if (link === source) {
-                Log.w(TAG, "USB отключён: $reason (кадров отправлено=$framesSent)")
-                stopAudio()
-                releaseDockWakeLock()
-                link = null
-                sessionActive = false
-            }
-        }
+        handler?.post { clearUsbLink(source, reason) }
+    }
+
+    private fun clearUsbLink(source: HostLink, reason: String) {
+        if (link !== source) return
+        Log.w(TAG, "USB отключён: $reason (кадров отправлено=$framesSent)")
+        link = null
+        sessionActive = false
+        stopAudio()
+        releaseDockWakeLock()
     }
 
     private fun handlePacket(p: Packet) {
@@ -899,6 +976,9 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         var caps = Proto.CAP_VIDEO_JPEG or Proto.CAP_ROTATION
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) caps = caps or Proto.CAP_AUDIO_PCM
         l.sendControl(Messages.hello(caps, NAME).encode())
+        if (!projectionAlive) {
+            l.sendControl(Messages.status(Proto.STATUS_PROJECTION_STOPPED, "projection stopped").encode())
+        }
         val lay = layout
         if (lay != null) {
             l.sendControl(
@@ -988,28 +1068,30 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     override fun onDestroy() {
-        Log.d(TAG, "Service onDestroy: кадров отправлено=$framesSent, подключений=$connects")
-        running = false
-        isRunning = false
-        projectionAlive = false
-        link?.close("service destroyed")
-        commandExecutor.shutdownNow()
-        stopAudio()
-        releaseDockWakeLock()
-        if (displayListenerRegistered) displayManager.unregisterDisplayListener(displayListener)
-        if (receiverRegistered) {
-            try {
-                unregisterReceiver(usbReceiver)
-            } catch (_: IllegalArgumentException) {
-            }
+        synchronized(this) {
+            destroyed = true
+            captureStarting = false
+            running = false
+            isRunning = false
+            projectionAlive = false
         }
-        pendingImage?.close()
-        imageReader?.setOnImageAvailableListener(null, null)
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
-        captureThread?.quitSafely()
-        frameBitmap?.recycle()
+        commandExecutor.shutdownNow()
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(usbReceiver) }
+            receiverRegistered = false
+        }
+        val thread = captureThread
+        val cleanup = Runnable {
+            link?.close("service destroyed")
+            stopAudio()
+            releaseDockWakeLock()
+            stopCaptureResources()
+            val projection = mediaProjection
+            mediaProjection = null
+            runCatching { projection?.stop() }
+            thread?.quitSafely()
+        }
+        if (handler?.post(cleanup) != true) cleanup.run()
         super.onDestroy()
     }
 }

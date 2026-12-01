@@ -217,6 +217,7 @@ fn main() {
         ..FarmConfig::default()
     };
     // Ферма стартует пустой: телефоны подхватываются по мере появления (plug&play).
+    let device_apk = cfg.server_apk.clone();
     let daemon = match Farm::from_config(cfg) {
         Ok((farm, warnings)) => {
             for w in warnings {
@@ -240,7 +241,9 @@ fn main() {
         log::info!("передача файлов включена, папки: {}", f.roots.join(", "));
     }
     let device: Option<std::sync::Arc<dyn pcdock_serve::DeviceBackend>> = (!args.no_device_ops)
-        .then(|| std::sync::Arc::new(pcdock_serve::AdbDevice::new(args.adb_server.clone())) as _);
+        .then(|| std::sync::Arc::new(
+            pcdock_serve::AdbDevice::new(args.adb_server.clone()).with_server_apk(device_apk)
+        ) as _);
     let serve = Serve::with_device(daemon, token, files, device);
     if args.allow_dangerous_device_ops {
         serve.allow_dangerous_device_ops();
@@ -261,11 +264,15 @@ fn main() {
             std::process::exit(2);
         }
     }
+    let mut listening = false;
     if !args.no_tcp {
         match args.tcp.as_deref().unwrap_or("") {
             "" => {}
             addr => match serve.run_tcp(addr) {
-                Ok(bound) => log::info!("TCP: {bound}"),
+                Ok(bound) => {
+                    listening = true;
+                    log::info!("TCP: {bound}");
+                }
                 Err(e) => log::error!("TCP {addr} не встал: {e}"),
             },
         }
@@ -274,7 +281,10 @@ fn main() {
         match args.ws.as_deref().unwrap_or("") {
             "" => {}
             addr => match serve.run_ws(addr) {
-                Ok(bound) => log::info!("WS: {bound}"),
+                Ok(bound) => {
+                    listening = true;
+                    log::info!("WS: {bound}");
+                }
                 Err(e) => log::error!("WS {addr} не встал: {e}"),
             },
         }
@@ -283,10 +293,18 @@ fn main() {
         match args.local.as_deref().unwrap_or("") {
             "" => {}
             name => match serve.run_local(name) {
-                Ok(()) => log::info!("local: {name}"),
+                Ok(()) => {
+                    listening = true;
+                    log::info!("local: {name}");
+                }
                 Err(e) => log::error!("local {name} не встал: {e}"),
             },
         }
+    }
+
+    if !listening {
+        log::error!("ни один клиентский интерфейс не запущен");
+        std::process::exit(2);
     }
 
     log::info!("pcdockd работает, трубки: {:?}", serve.daemon().lock().unwrap().phones());

@@ -249,7 +249,7 @@ fn check_phone(farm: &mut Farm, id: PhoneId, opts: &Options, report: &mut Report
             .add(Check::pass(format!("{who}: экран"), format!("{sw}x{sh}, поток {w}x{h}, поворот {rot}"))),
         None => report.add(Check::warn(format!("{who}: экран"), "размер экрана не пришёл")),
     }
-    if frames.len() >= opts.frames {
+    if !frames.is_empty() && frames.len() >= opts.frames.max(1) {
         let total: usize = frames.iter().map(|f| f.1).sum();
         report.add(Check::pass(
             format!("{who}: видео"),
@@ -292,52 +292,61 @@ fn check_phone(farm: &mut Farm, id: PhoneId, opts: &Options, report: &mut Report
     check_input(farm, id, &who, report);
 }
 
-/// Свайп вниз открывает шторку уведомлений, свайп вверх и клавиша Назад закрывают её; смотрим, что картинка менялась.
+/// Проверяет доставку свайпа и, если доступен ADB, переход фокуса к шторке уведомлений.
 fn check_input(farm: &mut Farm, id: PhoneId, who: &str, report: &mut Report) {
-    let before = farm.last_frame(id).ok().flatten().map(|f| (f.seq, f.data.len()));
-    let _ = farm.command(id, InputCmd::DeviceEnable { kind: DeviceKind::Touch, on: true });
-    let send =
-        |farm: &Farm, phase, y: f32| farm.command(id, InputCmd::touch_ex(0, phase, 0.5, y, None, None, None));
-    let mut ok = send(farm, TouchPhase::Down, 0.01).is_ok();
-    for i in 1..=10 {
-        ok &= send(farm, TouchPhase::Move, 0.01 + 0.5 * i as f32 / 10.0).is_ok();
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    ok &= send(farm, TouchPhase::Up, 0.51).is_ok();
-    // Ждём, пока придут кадры анимации.
-    let mut seen = 0;
-    let end = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < end {
-        for ev in farm.drain() {
-            if matches!(ev, FarmEvent::Video { phone, .. } if phone == id) {
-                seen += 1;
-            }
+    let serial = farm.phones_info().into_iter()
+        .find(|info| info.id == id && info.transport == Some(pcdock_core::link::Transport::Adb))
+        .and_then(|info| info.serial);
+    let shade_focused = || {
+        let serial = serial.as_deref()?;
+        let state = pcdock_adb::Adb::local().exec_text_with_timeout(
+            serial, "dumpsys window", Duration::from_secs(2),
+        ).ok()?;
+        let focus = state.lines().find(|line| line.trim_start().starts_with("mCurrentFocus="))?;
+        if focus.contains("mCurrentFocus=null") {
+            return None;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        Some(focus.contains("com.android.systemui") && focus.contains("NotificationShade"))
+    };
+    let before = shade_focused();
+    let send_confirmed = |cmd| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        farm.command_confirmed(id, cmd, deadline)
+            .and_then(|reply| reply.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| "нет подтверждения ввода".to_owned()))
+            .and_then(|result| result)
+    };
+    let touch = |phase, y| InputCmd::touch_ex(0, phase, 0.5, y, None, None, None);
+    let result = (|| {
+        send_confirmed(InputCmd::DeviceEnable { kind: DeviceKind::Touch, on: true })?;
+        send_confirmed(touch(TouchPhase::Down, 0.01))?;
+        for i in 1..=10 {
+            send_confirmed(touch(TouchPhase::Move, 0.01 + 0.5 * i as f32 / 10.0))?;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        send_confirmed(touch(TouchPhase::Up, 0.51))
+    })();
+    if let Err(error) = result {
+        let _ = send_confirmed(InputCmd::ReleaseAll);
+        report.add(Check::fail(format!("{who}: ввод"), error));
+        return;
     }
+    let opened = before == Some(false) && shade_focused() == Some(true);
+    let send = |phase, y| send_confirmed(touch(phase, y));
     // Закрываем: свайп вверх и Назад.
-    let _ = send(farm, TouchPhase::Down, 0.6);
+    let _ = send(TouchPhase::Down, 0.6);
     for i in 1..=10 {
-        let _ = send(farm, TouchPhase::Move, 0.6 - 0.55 * i as f32 / 10.0);
+        let _ = send(TouchPhase::Move, 0.6 - 0.55 * i as f32 / 10.0);
         std::thread::sleep(Duration::from_millis(30));
     }
-    let _ = send(farm, TouchPhase::Up, 0.05);
+    let _ = send(TouchPhase::Up, 0.05);
     let _ = farm.command(id, InputCmd::Key { usage: 0x29, down: true });
     let _ = farm.command(id, InputCmd::Key { usage: 0x29, down: false });
-    let _ = before;
-    if !ok {
-        report.add(Check::fail(format!("{who}: ввод"), "команды ввода отклонены"));
-    } else if seen > 0 {
-        report.add(Check::pass(
-            format!("{who}: ввод"),
-            format!("свайп принят, экран реагировал (кадров анимации: {seen})"),
-        ));
+    report.add(if opened {
+        Check::pass(format!("{who}: ввод"), "свайп подтверждён, открылась шторка уведомлений")
     } else {
-        report.add(Check::warn(
-            format!("{who}: ввод"),
-            "команды приняты, но экран не изменился (экран выключен или заблокирован?)",
-        ));
-    }
+        Check::warn(format!("{who}: ввод"), "отправка свайпа подтверждена, открытие шторки не подтверждено")
+    });
 }
 
 #[cfg(test)]

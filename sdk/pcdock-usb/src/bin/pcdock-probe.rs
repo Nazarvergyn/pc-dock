@@ -93,7 +93,8 @@ fn main() {
     let serial = value_of("--serial");
     let target = (port.is_some() || serial.is_some()).then_some(PhoneSelector { port, serial });
     let mut config = Config::default();
-    if let Some(size) = value_of("--max-size") {
+    if has("--max-size") || has("--quality") || has("--fps") {
+        let size = value_of("--max-size").unwrap_or_else(|| "0x0".into());
         // формат: 1280x720
         let (w, h) = size.split_once('x').unwrap_or(("0", "0"));
         config.stream = Some(pcdock_core::packet::SetStream {
@@ -124,8 +125,10 @@ fn main() {
     let mut tapped = false;
     let mut last_dims = None;
     let mut frames = 0u32;
+    let mut release_at = None;
     while Instant::now() < deadline {
         if !dock.is_connected() {
+            release_at = None;
             log("связь потеряна, подключаюсь заново".into());
             if let Err(e) = dock.connect() {
                 log(format!("не получилось: {e}"));
@@ -139,9 +142,15 @@ fn main() {
             tapped = true;
             let down = TouchPoint { pressure: Some(0.7), ..TouchPoint::new(0, TouchPhase::Down, 0.5, 0.25) };
             let r1 = dock.session().touch(down);
-            std::thread::sleep(Duration::from_millis(80));
-            let r2 = dock.session().touch(TouchPoint::new(0, TouchPhase::Up, 0.5, 0.25));
-            log(format!("тестовый тап (0.5, 0.25): {r1:?} {r2:?}"));
+            if r1.is_ok() {
+                release_at = Some(Instant::now() + Duration::from_millis(80));
+            }
+            log(format!("тестовый тап: нажатие {r1:?}"));
+        }
+        if release_at.is_some_and(|at| Instant::now() >= at) {
+            release_at = None;
+            let result = dock.session().touch(TouchPoint::new(0, TouchPhase::Up, 0.5, 0.25));
+            log(format!("тестовый тап: отпускание {result:?}"));
         }
         match dock.poll() {
             Ok(events) => {

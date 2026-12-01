@@ -36,6 +36,7 @@ pub struct Step {
     pub script: String,
     pub args: Value,
     pub phones: Option<Vec<u32>>,
+    pub serials: Vec<String>,
     pub on_fail: OnFail,
     pub retries: u32,
     pub pause: f64,
@@ -74,17 +75,23 @@ pub fn parse_spec(v: &Value) -> Result<ChainSpec, String> {
         if retries > 20 {
             return Err(at("retries: не больше 20"));
         }
-        let phones = s["phones"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect::<Vec<u32>>());
+        let mut serials = Vec::new();
+        let phones = crate::runs::parse_phones(s.get("phones"), Some(&mut serials)).map_err(|error| at(&error))?;
         steps.push(Step {
             script,
             args: if s["args"].is_null() { json!({}) } else { s["args"].clone() },
             phones,
+            serials,
             on_fail,
             retries: retries as u32,
             pause: s["pause"].as_f64().unwrap_or(0.0).clamp(0.0, 86_400.0),
-            timeout: s["timeout"].as_f64().filter(|t| *t > 0.0),
+            timeout: if s["timeout"].is_null() {
+                None
+            } else {
+                Some(s["timeout"].as_f64()
+                    .filter(|t| *t > 0.0 && *t <= crate::runs::MAX_RUN_TIMEOUT.as_secs_f64())
+                    .ok_or_else(|| at("timeout должен быть больше нуля и не больше суток"))?)
+            },
         });
     }
     let rounds = v["rounds"].as_u64().unwrap_or(1);
@@ -108,7 +115,7 @@ pub struct Chain {
     pub started_ms: u64,
     pub log: Arc<RunLog>,
     stop: AtomicBool,
-    finished: Mutex<Option<(u64, String)>>,
+    pub(crate) finished: Arc<Mutex<Option<(u64, String)>>>,
     current_run: Mutex<Option<String>>,
 }
 
@@ -181,10 +188,6 @@ impl Chains {
         self.get(id).map(|c| c.summary()).or_else(|| self.history.get(id))
     }
 
-    pub(crate) fn saved_status(&self, id: &str) -> Option<Value> {
-        self.history.get(id).map(|s| s["status"].clone())
-    }
-
     pub(crate) fn subscribe(
         &self,
         id: &str,
@@ -193,7 +196,7 @@ impl Chains {
         sub: crate::events::Subscriber,
     ) -> Result<bool, String> {
         if let Some(chain) = self.get(id) {
-            chain.log.subscribe_for(Some(client), from, sub);
+            chain.log.subscribe_for(Some(client), from, sub)?;
             return Ok(true);
         }
         if !crate::runs::valid_artifact(id) || self.history.get(id).is_none() {
@@ -267,7 +270,7 @@ impl Chains {
             started_ms: now_ms(),
             log: Arc::new(RunLog::new(&id, Some(&dir))),
             stop: AtomicBool::new(false),
-            finished: Mutex::new(None),
+            finished: Arc::new(Mutex::new(None)),
             current_run: Mutex::new(None),
         });
         active.insert(id.clone(), chain.clone());
@@ -312,8 +315,15 @@ impl Chains {
 
     /// Один прогон шага: статус (`passed`, `failed`, `error`, `stopped`) и номер прогона.
     fn run_step(&self, c: &Chain, step: &Step) -> (String, Option<String>) {
-        let timeout = step.timeout.map(Duration::from_secs_f64);
-        let run = match self.runs.start(&step.script, step.phones.clone(), step.args.clone(), None, timeout) {
+        let timeout = match step.timeout.map(Duration::try_from_secs_f64).transpose() {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                c.log.emit("log", json!({"level": "error", "text": error.to_string()}));
+                return ("error".into(), None);
+            }
+        };
+        let run = match self.runs.start_with(&step.script, step.phones.clone(), step.args.clone(), None, timeout,
+            crate::runs::RunOptions { serials: step.serials.clone(), ..Default::default() }) {
             Ok(r) => r,
             Err(e) => {
                 c.log.emit("log", json!({"level": "error", "text": e}));

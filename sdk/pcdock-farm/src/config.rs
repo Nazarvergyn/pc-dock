@@ -235,6 +235,7 @@ impl Farm {
         };
         let factory = DefaultFactory {
             session: cfg.session(),
+            vendor_ids: cfg.vendor_ids,
             adb_port_base: cfg.adb_local_port,
             usb_touch_rotation: cfg.usb_touch_rotation,
             adb_server: cfg.adb_server.clone(),
@@ -244,7 +245,7 @@ impl Farm {
         let mut farm = Farm::new();
         let providers = providers
             .into_iter()
-            .map(|provider| BackgroundDiscovery::start(provider).map(|p| Box::new(p) as Box<dyn Discovery>))
+            .map(|provider| BackgroundDiscovery::start(provider, cfg.every.max(Duration::from_secs(1))).map(|p| Box::new(p) as Box<dyn Discovery>))
             .collect::<Result<Vec<_>, _>>()?;
         farm.enable_discovery(providers, Box::new(factory), discovery);
         Ok((farm, warnings))
@@ -255,10 +256,12 @@ struct BackgroundDiscovery {
     request: mpsc::SyncSender<()>,
     snapshot: Arc<Mutex<Option<Vec<Sighting>>>>,
     last: Vec<Sighting>,
+    updated: Option<std::time::Instant>,
+    max_age: Duration,
 }
 
 impl BackgroundDiscovery {
-    fn start(mut provider: Box<dyn Discovery>) -> Result<Self, String> {
+    fn start(mut provider: Box<dyn Discovery>, max_age: Duration) -> Result<Self, String> {
         let (request, requests) = mpsc::sync_channel(1);
         let snapshot = Arc::new(Mutex::new(None));
         let output = snapshot.clone();
@@ -276,7 +279,7 @@ impl BackgroundDiscovery {
                 }
             })
             .map_err(|e| format!("не встал поток обнаружения: {e}"))?;
-        Ok(Self { request, snapshot, last: Vec::new() })
+        Ok(Self { request, snapshot, last: Vec::new(), updated: None, max_age })
     }
 }
 
@@ -288,16 +291,22 @@ impl Discovery for BackgroundDiscovery {
     fn scan(&mut self) -> Vec<Sighting> {
         if let Some(found) = self.snapshot.lock().unwrap().take() {
             self.last = found;
+            self.updated = Some(std::time::Instant::now());
         } else {
             let _ = self.request.try_send(());
         }
-        self.last.clone()
+        if self.updated.is_some_and(|time| time.elapsed() <= self.max_age) {
+            self.last.clone()
+        } else {
+            Vec::new()
+        }
     }
 }
 
 /// Создаёт канал по факту обнаружения: USB-аксессуар или ADB.
 struct DefaultFactory {
     session: Config,
+    vendor_ids: Vec<u16>,
     adb_port_base: u16,
     usb_touch_rotation: std::collections::HashMap<String, u8>,
     adb_server: Option<String>,
@@ -316,7 +325,12 @@ impl LinkFactory for DefaultFactory {
                 {
                     session.hid.touch_rotation_offset = *offset;
                 }
-                let link = UsbLink::new(session, Settings { target: Some(target), ..Settings::default() })?;
+                let settings = Settings {
+                    target: Some(target),
+                    vendor_ids: self.vendor_ids.clone(),
+                    ..Settings::default()
+                };
+                let link = UsbLink::new(session, settings)?;
                 Ok(Box::new(link))
             }
             Transport::Adb => {

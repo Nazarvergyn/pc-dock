@@ -19,7 +19,7 @@ const MAX_RECORDING_DURATION: Duration = Duration::from_secs(15 * 60);
 /// Идущая запись одного телефона.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<Option<PathBuf>, String>>>,
+    thread: Option<JoinHandle<Result<Vec<PathBuf>, String>>>,
 }
 
 struct FrameWatch<'a>(&'a dyn Backend, u32);
@@ -32,17 +32,25 @@ impl Drop for FrameWatch<'_> {
 
 /// Записывает JPEG-кадры сразу в контейнер AVI/MJPEG.
 pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Recorder {
-    let path = dir.join(format!("rec-{phone}.avi"));
+    let dir = dir.to_path_buf();
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
     let thread = std::thread::Builder::new()
         .name(format!("rec-{phone}"))
         .spawn(move || {
             let period = Duration::try_from_secs_f64(1.0 / fps).map_err(|e| e.to_string())?;
+            if period.is_zero() || period > MAX_RECORDING_DURATION {
+                return Err("частота кадров выходит за пределы записи".into());
+            }
             backend.acquire(phone)?;
             let _watch = FrameWatch(backend.as_ref(), phone);
             let deadline = Instant::now() + MAX_RECORDING_DURATION;
             let (mut last_seq, mut next, mut avi) = (None, Instant::now(), None);
+            let mut previous = None::<Arc<Vec<u8>>>;
+            let mut dimensions = None;
+            let mut paths = Vec::new();
+            let mut remaining_bytes = MAX_RECORDING_BYTES;
+            let mut path = dir.join(format!("rec-{phone}.avi"));
             let write_result = (|| -> std::io::Result<()> {
                 while !worker_stop.load(Ordering::Acquire) {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -60,37 +68,80 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
                     if now < next {
                         continue;
                     }
-                    if avi.is_none() {
-                        let Some((width, height)) = crate::jpeg::jpeg_size(&frame.jpeg) else { continue };
-                        if width == 0 || height == 0 {
-                            continue;
+                    let Some((width, height)) = crate::jpeg::jpeg_size(&frame.jpeg) else { continue };
+                    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+                        continue;
+                    }
+                    if dimensions.is_some_and(|size| size != (width, height)) {
+                        let video = avi.take().unwrap();
+                        if video.finish()? > 0 {
+                            remaining_bytes = remaining_bytes.saturating_sub(fs::metadata(&path)?.len());
+                            paths.push(path.clone());
+                        } else {
+                            let _ = fs::remove_file(&path);
                         }
+                        if remaining_bytes < 256 {
+                            return Ok(());
+                        }
+                        path = dir.join(format!("rec-{phone}-{}.avi", paths.len() + 1));
+                        previous = None;
+                    }
+                    if avi.is_none() {
+                        dimensions = Some((width, height));
                         avi = Some(Avi::create(
                             &path,
                             width as u16,
                             height as u16,
                             period,
-                            MAX_RECORDING_BYTES,
+                            remaining_bytes,
                         )?);
                     }
-                    if !avi.as_mut().unwrap().frame(&frame.jpeg)? {
+                    let video = avi.as_mut().unwrap();
+                    if let Some(jpeg) = &previous {
+                        while next + period <= now {
+                            if !video.frame(jpeg)? {
+                                return Ok(());
+                            }
+                            next += period;
+                        }
+                    } else {
+                        next = now;
+                    }
+                    if !video.frame(&frame.jpeg)? {
                         log::info!("запись телефона {phone} достигла предела размера");
                         break;
                     }
-                    next = now + period;
+                    previous = Some(frame.jpeg);
+                    next += period;
+                }
+                if let (Some(video), Some(jpeg)) = (&mut avi, &previous) {
+                    let end = Instant::now().min(deadline);
+                    while next < end {
+                        if !video.frame(jpeg)? {
+                            break;
+                        }
+                        next += period;
+                    }
                 }
                 Ok(())
             })();
             let frames = write_result.and_then(|()| avi.map_or(Ok(0), Avi::finish));
             match frames {
-                Ok(n) if n > 0 => Ok(Some(path)),
-                Ok(_) => {
-                    let _ = fs::remove_file(&path);
-                    Ok(None)
+                Ok(n) if n > 0 => {
+                    paths.push(path);
+                    Ok(paths)
                 }
-                Err(e) => {
-                    let _ = fs::remove_file(&path);
-                    Err(e.to_string())
+                Ok(_) => {
+                    if paths.last() != Some(&path) {
+                        let _ = fs::remove_file(&path);
+                    }
+                    Ok(paths)
+                }
+                Err(error) => {
+                    if paths.last() != Some(&path) {
+                        let _ = fs::remove_file(&path);
+                    }
+                    Err(error.to_string())
                 }
             }
         })
@@ -99,7 +150,11 @@ pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Rec
 }
 
 impl Recorder {
-    pub fn finish(mut self) -> Result<Option<PathBuf>, String> {
+    pub fn finish(self) -> Result<Option<PathBuf>, String> {
+        self.finish_segments().map(|paths| paths.into_iter().next())
+    }
+
+    pub fn finish_segments(mut self) -> Result<Vec<PathBuf>, String> {
         self.stop.store(true, Ordering::Release);
         let thread = self.thread.take().ok_or("не удалось запустить запись экрана")?;
         thread.join().map_err(|_| "поток записи экрана аварийно завершился")?

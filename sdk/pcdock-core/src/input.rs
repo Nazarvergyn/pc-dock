@@ -139,7 +139,7 @@ impl Default for HidConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Input {
     cfg: HidConfig,
     enabled: [bool; 3],
@@ -365,8 +365,12 @@ impl Input {
     }
 
     fn lift_all_contacts(&mut self, out: &mut Vec<ControlRequest>) {
-        while let Some((id, c)) = self.contacts.pop_first() {
-            self.flush_touch(Some((id, c)), out);
+        let contacts = std::mem::take(&mut self.contacts);
+        let count = contacts.len() as u8;
+        // Повтор после частичной отправки не должен снова опускать уже поднятые пальцы.
+        for (index, (id, contact)) in contacts.into_iter().enumerate() {
+            let report = touch_report(false, id, &contact, if index == 0 { count } else { 0 });
+            self.send(DeviceKind::Touch, &report, out);
         }
     }
 

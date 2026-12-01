@@ -15,6 +15,10 @@ use crate::packet::*;
 use std::collections::VecDeque;
 
 const MAX_PENDING_TRANSMITS: usize = 2048;
+const MAX_PENDING_EVENTS: usize = 256;
+const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MEDIA_EVENTS: usize = MAX_PENDING_EVENTS / 2;
+const MAX_MEDIA_BYTES: usize = MAX_EVENT_BYTES / 2;
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
 /// Настройки SDK. Всё, что здесь есть, пользователь библиотеки может менять.
@@ -113,11 +117,15 @@ pub struct Session {
     state: State,
     reader: PacketReader,
     tx: VecDeque<Transmit>,
-    events: VecDeque<Event>,
+    events: VecDeque<(Event, usize, bool)>,
+    event_bytes: usize,
+    media_events: usize,
+    media_bytes: usize,
     input: Input,
     version: u16,
     negotiated_caps: u32,
     display: Option<DisplayInfo>,
+    rotation_release: bool,
     started_ms: u64,
     hello_sent_ms: u64,
     last_rx_ms: u64,
@@ -135,10 +143,14 @@ impl Session {
             reader: PacketReader::new(),
             tx: VecDeque::new(),
             events: VecDeque::new(),
+            event_bytes: 0,
+            media_events: 0,
+            media_bytes: 0,
             input,
             version: 0,
             negotiated_caps: 0,
             display: None,
+            rotation_release: false,
             started_ms: 0,
             hello_sent_ms: 0,
             last_rx_ms: 0,
@@ -158,6 +170,11 @@ impl Session {
 
     pub fn input(&self) -> &Input {
         &self.input
+    }
+
+    /// Возвращает состояние ввода после неудачной отправки, когда транспорт остаётся открытым.
+    pub fn restore_input(&mut self, input: Input) {
+        self.input = input;
     }
 
     /// Последняя полученная информация об экране.
@@ -209,7 +226,9 @@ impl Session {
     pub fn start(&mut self, now_ms: u64) {
         self.reader.clear();
         self.tx.clear();
+        self.clear_events();
         self.display = None;
+        self.rotation_release = false;
         self.version = 0;
         self.negotiated_caps = 0;
         self.state = State::Connecting;
@@ -236,26 +255,68 @@ impl Session {
         self.state = State::Idle;
         self.tx.clear();
         self.input.stop();
-        self.events.push_back(Event::Disconnected(reason));
+        let bytes = match &reason {
+            DisconnectReason::PeerError(error) => error.message.len(),
+            _ => 0,
+        };
+        if self.events.len() >= MAX_PENDING_EVENTS || bytes > MAX_EVENT_BYTES - self.event_bytes {
+            self.clear_events();
+        }
+        self.event_bytes += bytes;
+        self.events.push_back((Event::Disconnected(reason), bytes, false));
     }
 
-    /// Байты, прочитанные из транспорта.
-    pub fn handle_input(&mut self, now_ms: u64, data: &[u8]) {
-        if self.state == State::Idle {
+    fn clear_events(&mut self) {
+        self.events.clear();
+        self.event_bytes = 0;
+        self.media_events = 0;
+        self.media_bytes = 0;
+    }
+
+    fn push_event(&mut self, event: Event) {
+        let (bytes, media) = match &event {
+            Event::Video(frame) => (frame.data.len(), true),
+            Event::Audio(frame) => (frame.data.len(), true),
+            Event::CommandResult(reply) => (reply.body.len(), false),
+            Event::Connected { peer_name, .. } => (peer_name.len(), false),
+            Event::Status(status) => (status.detail.len(), false),
+            Event::Malformed(detail) => (detail.len(), false),
+            _ => (0, false),
+        };
+        let full = self.events.len() >= MAX_PENDING_EVENTS - 1 || bytes > MAX_EVENT_BYTES - self.event_bytes;
+        if media && (full || self.media_events >= MAX_MEDIA_EVENTS || bytes > MAX_MEDIA_BYTES - self.media_bytes) {
             return;
         }
-        self.reader.push(data);
-        while let Some(packet) = self.reader.next_packet() {
+        if full {
+            self.finish(DisconnectReason::Overloaded);
+            return;
+        }
+        if media {
+            self.media_events += 1;
+            self.media_bytes += bytes;
+        }
+        self.event_bytes += bytes;
+        self.events.push_back((event, bytes, media));
+    }
+
+    /// Байты, прочитанные из транспорта. При отставании потребителя медиа пропускаются,
+    /// а переполнение очереди управляющими событиями закрывает сессию с `Overloaded`.
+    pub fn handle_input(&mut self, now_ms: u64, data: &[u8]) {
+        for chunk in data.chunks(64 * 1024) {
             if self.state == State::Idle {
                 break;
             }
-            self.last_rx_ms = now_ms;
-            self.handle_packet(packet);
+            self.reader.push(chunk);
+            while self.state != State::Idle {
+                let Some(packet) = self.reader.next_packet() else { break };
+                self.last_rx_ms = now_ms;
+                self.handle_packet(packet);
+            }
         }
     }
 
     fn malformed(&mut self, what: &str, e: DecodeError) {
-        self.events.push_back(Event::Malformed(format!("{what}: {e}")));
+        self.push_event(Event::Malformed(format!("{what}: {e}")));
     }
 
     fn handle_packet(&mut self, packet: Packet) {
@@ -263,8 +324,10 @@ impl Session {
             PacketType::Hello => self.handle_hello(&packet),
             PacketType::Error => match ErrorMsg::from_payload(&packet.payload) {
                 Ok(e) => {
-                    self.events.push_back(Event::Status(Status { code: e.code, detail: e.message.clone() }));
-                    self.finish(DisconnectReason::PeerError(e));
+                    self.push_event(Event::Status(Status { code: e.code, detail: e.message.clone() }));
+                    if self.state != State::Idle {
+                        self.finish(DisconnectReason::PeerError(e));
+                    }
                 }
                 Err(e) => self.malformed("ERROR", e),
             },
@@ -279,23 +342,23 @@ impl Session {
                 Err(e) => self.malformed("DISPLAY_INFO", e),
             },
             PacketType::VideoFrame => match VideoFrame::from_packet(&packet) {
-                Ok(f) => self.events.push_back(Event::Video(f)),
+                Ok(f) => self.push_event(Event::Video(f)),
                 Err(e) => self.malformed("VIDEO_FRAME", e),
             },
             PacketType::AudioConfig => match AudioConfig::from_payload(&packet.payload) {
-                Ok(c) => self.events.push_back(Event::AudioConfig(c)),
+                Ok(c) => self.push_event(Event::AudioConfig(c)),
                 Err(e) => self.malformed("AUDIO_CONFIG", e),
             },
             PacketType::AudioFrame => match AudioFrame::from_payload(&packet.payload) {
-                Ok(f) => self.events.push_back(Event::Audio(f)),
+                Ok(f) => self.push_event(Event::Audio(f)),
                 Err(e) => self.malformed("AUDIO_FRAME", e),
             },
             PacketType::CommandResult => match CommandResult::from_payload(&packet.payload) {
-                Ok(r) => self.events.push_back(Event::CommandResult(r)),
+                Ok(r) => self.push_event(Event::CommandResult(r)),
                 Err(e) => self.malformed("COMMAND_RESULT", e),
             },
             PacketType::Status => match Status::from_payload(&packet.payload) {
-                Ok(s) => self.events.push_back(Event::Status(s)),
+                Ok(s) => self.push_event(Event::Status(s)),
                 Err(e) => self.malformed("STATUS", e),
             },
             // VideoConfig, RequestFrame, SetStream и неизвестные типы хосту ни к чему: пропускаем.
@@ -323,7 +386,10 @@ impl Session {
                 self.negotiated_caps = capabilities;
                 self.state = State::Active;
                 self.last_ping_ms = self.last_rx_ms;
-                self.events.push_back(Event::Connected { version, capabilities, peer_name: remote.name });
+                self.push_event(Event::Connected { version, capabilities, peer_name: remote.name });
+                if self.state == State::Idle {
+                    return;
+                }
                 if let Some(stream) = self.cfg.stream {
                     self.send_packet(stream.to_packet());
                 }
@@ -337,8 +403,9 @@ impl Session {
         let mut ctrl = Vec::new();
         // rotation уже проверен при разборе (0..3), ошибки быть не может
         let _ = self.input.set_rotation(d.rotation, &mut ctrl);
+        self.rotation_release |= !ctrl.is_empty();
         self.queue_controls(ctrl);
-        self.events.push_back(Event::Display(d));
+        self.push_event(Event::Display(d));
     }
 
     /// Вызывается, когда наступило время из [`Session::next_timeout`].
@@ -354,7 +421,7 @@ impl Session {
                 if !self.silent_reported && now_ms.saturating_sub(self.started_ms) >= self.cfg.peer_timeout_ms
                 {
                     self.silent_reported = true;
-                    self.events.push_back(Event::PeerSilent);
+                    self.push_event(Event::PeerSilent);
                 }
             }
             State::Active => {
@@ -388,12 +455,33 @@ impl Session {
         }
     }
 
+    /// Проверяет, создал ли приём DisplayInfo отчёты для отпускания касаний.
+    pub fn take_rotation_release(&mut self) -> bool {
+        std::mem::take(&mut self.rotation_release)
+    }
+
     pub fn poll_transmit(&mut self) -> Option<Transmit> {
         self.tx.pop_front()
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+        let (event, bytes, media) = self.events.pop_front()?;
+        self.event_bytes -= bytes;
+        if media {
+            self.media_events -= 1;
+            self.media_bytes -= bytes;
+        }
+        Some(event)
+    }
+
+    /// Забирает ответ транспорта, оставляя остальные события в исходном порядке.
+    pub fn take_command_result(&mut self, req: u32) -> Option<CommandResult> {
+        let at = self.events.iter().position(|(event, ..)| {
+            matches!(event, Event::CommandResult(reply) if reply.req == req)
+        })?;
+        let (Event::CommandResult(reply), bytes, _) = self.events.remove(at)? else { return None };
+        self.event_bytes -= bytes;
+        Some(reply)
     }
 
     // ----- команды управления потоком -----

@@ -28,6 +28,9 @@ ctrlc = { version = "3", features = ["termination"] }
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 getrandom = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 pcdock-serve = { path = "../pcdock-serve" }
 pcdock-farm = { path = "../pcdock-farm", default-features = false }

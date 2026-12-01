@@ -27,6 +27,7 @@ pub struct UiNode {
 /// Дерево экрана: элементы в порядке обхода и размеры основного дисплея.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct UiTree {
+    pub truncated: bool,
     pub nodes: Vec<UiNode>,
     pub width: i32,
     pub height: i32,
@@ -99,6 +100,9 @@ pub fn parse_dump_with_screen(xml: &str, screen: Option<(i32, i32)>) -> Result<U
                     }
                 }
                 tree.nodes.push(node);
+            }
+            Event::Start(event) | Event::Empty(event) if in_tree && event.name().as_ref() == b"truncated" => {
+                tree.truncated = true;
             }
             Event::End(event) if in_tree && event.name().as_ref() == b"hierarchy" => break,
             Event::Eof if !in_tree => return Err("в ответе нет дерева экрана (<hierarchy>)".into()),

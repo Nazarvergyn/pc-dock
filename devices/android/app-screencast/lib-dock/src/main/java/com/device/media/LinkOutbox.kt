@@ -34,6 +34,10 @@ class LinkOutbox {
         lock.notifyAll()
     }
 
+    fun discardVideo() = synchronized(lock) {
+        video = null
+    }
+
     fun offerAudio(bytes: ByteArray) = synchronized(lock) {
         if (closed) return
         if (bytes.size > 64 * 1024) {

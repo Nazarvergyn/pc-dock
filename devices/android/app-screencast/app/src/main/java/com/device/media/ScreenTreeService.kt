@@ -88,12 +88,16 @@ class ScreenTreeService : AccessibilityService() {
             xml.attribute(null, "width", metrics.widthPixels.toString())
             xml.attribute(null, "height", metrics.heightPixels.toString())
             var visited = 0
+            var truncated = false
             while (pending.isNotEmpty() && visited < 750 && writer.buffer.length < 96 * 1024) {
                 val node = pending.removeFirst()
                 visited++
                 try {
                     for (index in node.childCount - 1 downTo 0) {
-                        if (visited + pending.size >= 750) break
+                        if (visited + pending.size >= 750) {
+                            truncated = true
+                            break
+                        }
                         node.getChild(index)?.let(pending::addFirst)
                     }
                     if (!node.isVisibleToUser) continue
@@ -117,6 +121,10 @@ class ScreenTreeService : AccessibilityService() {
                 } finally {
                     node.recycle()
                 }
+            }
+            if (truncated || pending.isNotEmpty()) {
+                xml.startTag(null, "truncated")
+                xml.endTag(null, "truncated")
             }
         } finally {
             pending.forEach { it.recycle() }

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use pcdock_adb::{check_remote_path, Adb};
+use pcdock_adb::Adb;
 use serde_json::{json, Value};
 
 use crate::ui::Selector;
@@ -45,6 +45,7 @@ pub enum DeviceOp {
     SetMobileData {
         on: bool,
     },
+    SetMobileDataScoped { subscription: i32, on: bool },
     StayAwake {
         on: bool,
     },
@@ -88,6 +89,7 @@ pub enum DeviceOp {
     },
     /// Есть ли выход в сеть и какой локальный адрес.
     NetworkInfo,
+    MobileNetworkInfo { subscription: i32, url: Option<String>, deadline: Option<Instant> },
     SetAirplane {
         on: bool,
     },
@@ -115,10 +117,13 @@ pub enum DeviceOp {
     SetWifi {
         on: bool,
     },
+    SyncRunSettings,
+    GetRunSetting { setting: String },
     RestoreRunSetting {
         setting: String,
         previous: Option<u8>,
         enabled: Option<bool>,
+        scope: Option<String>,
     },
     /// Выдать компаньону права, которые выдаются по ADB (статистика использования, уведомления).
     CompanionPermissions,
@@ -166,6 +171,7 @@ impl DeviceOp {
             Self::Install { .. } => "InstallApk",
             Self::Logcat { .. } => "Logcat",
             Self::SetMobileData { .. } => "SetMobileData",
+            Self::SetMobileDataScoped { .. } => "SetMobileDataScoped",
             Self::StayAwake { .. } => "StayAwake",
             Self::ScreenState => "ScreenState",
             Self::Button { .. } => "Button",
@@ -181,6 +187,7 @@ impl DeviceOp {
             Self::WaitFor { .. } => "WaitFor",
             Self::TypeText { .. } => "TypeText",
             Self::NetworkInfo => "NetworkInfo",
+            Self::MobileNetworkInfo { .. } => "MobileNetworkInfo",
             Self::SetAirplane { .. } => "SetAirplaneMode",
             Self::SystemDialog { .. } => "SystemDialog",
             Self::ExitInfo { .. } => "ExitInfo",
@@ -189,6 +196,8 @@ impl DeviceOp {
             Self::SetClipboard { .. } => "SetClipboard",
             Self::PublicIp { .. } => "PublicIp",
             Self::SetWifi { .. } => "SetWifi",
+            Self::SyncRunSettings => "SyncRunSettings",
+            Self::GetRunSetting { .. } => "GetRunSetting",
             Self::RestoreRunSetting { .. } => "RestoreRunSetting",
             Self::CompanionPermissions => "CompanionPermissions",
             Self::CompanionRestart => "CompanionRestart",
@@ -228,13 +237,23 @@ pub trait DeviceBackend: Send + Sync {
 /// Исполнитель по ADB.
 pub struct AdbDevice {
     adb: Adb,
+    server_apk: Option<std::path::PathBuf>,
     screen_tree_retry: Mutex<HashMap<String, Instant>>,
 }
 
 impl AdbDevice {
     /// `adb_server`: адрес сервера ADB (`None`: локальный).
     pub fn new(adb_server: Option<String>) -> Self {
-        Self { adb: adb_server.map(Adb::new).unwrap_or_else(Adb::local), screen_tree_retry: Mutex::default() }
+        Self {
+            adb: adb_server.map(Adb::new).unwrap_or_else(Adb::local),
+            server_apk: None,
+            screen_tree_retry: Mutex::default(),
+        }
+    }
+
+    pub fn with_server_apk(mut self, apk: Option<std::path::PathBuf>) -> Self {
+        self.server_apk = apk;
+        self
     }
 }
 
@@ -665,6 +684,92 @@ impl AdbDevice {
         self.adb.exec_text(serial, cmd)
     }
 
+    fn wifi_state(&self, serial: &str) -> Result<(Option<u8>, Option<bool>), String> {
+        let raw = optional_setting(&self.sh(serial, "settings get global wifi_on")?)?;
+        let enabled = raw.map(|value| matches!(value, 1 | 2)).or_else(|| {
+            let status = self.sh(serial, "cmd wifi status").ok()?;
+            match status.lines().next()?.trim() {
+                "Wifi is enabled" => Some(true),
+                "Wifi is disabled" => Some(false),
+                _ => None,
+            }
+        });
+        Ok((raw, enabled))
+    }
+
+    fn mobile_data_subscription(
+        &self,
+        serial: &str,
+        change: Option<(i32, bool)>,
+    ) -> Result<(i32, bool), String> {
+        let args = match change {
+            Some((subscription, on)) if (0..i32::MAX).contains(&subscription) => {
+                format!("set {subscription} {}", u8::from(on))
+            }
+            Some(_) => return Err("недопустимый идентификатор подписки".into()),
+            None => "get".into(),
+        };
+        let output = self.run_mobile_helper(serial, &args, None)?;
+        let line = output.lines().find_map(|line| line.strip_prefix("pcdock-mobile-data "))
+            .ok_or_else(|| format!("команда мобильных данных для SIM не удалась: {}", output.trim()))?;
+        let (subscription, enabled) = line.split_once(' ').ok_or("неверный ответ команды мобильных данных")?;
+        let subscription = subscription.parse::<i32>().ok().filter(|id| (0..i32::MAX).contains(id))
+            .ok_or("команда мобильных данных вернула неверный идентификатор подписки")?;
+        let enabled = match enabled {
+            "0" => false,
+            "1" => true,
+            _ => return Err("команда мобильных данных вернула неверное состояние".into()),
+        };
+        if change.is_some_and(|expected| expected != (subscription, enabled)) {
+            return Err("состояние мобильных данных подписки не подтверждено".into());
+        }
+        Ok((subscription, enabled))
+    }
+
+    fn run_mobile_helper(&self, serial: &str, args: &str, deadline: Option<Instant>) -> Result<String, String> {
+        let apk = self.server_apk.as_ref()
+            .ok_or("для переключения данных конкретной SIM нужен --server-apk или PCDOCK_SERVER_APK")?;
+        let apk = std::fs::read(apk).map_err(|e| format!("APK сервера: {e}"))?;
+        let remaining = || deadline.map_or(Duration::from_secs(30), |end| end.saturating_duration_since(Instant::now()));
+        let stage = self.adb.exec_text_with_timeout(serial, "umask 077; mktemp -d /data/local/tmp/.pcdock-sim-XXXXXXXX", remaining())?;
+        let stage = stage.trim();
+        if !stage.strip_prefix("/data/local/tmp/.pcdock-sim-")
+            .is_some_and(|suffix| suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err("не удалось создать временный каталог для APK сервера".into());
+        }
+        let remote = format!("{stage}/server.apk");
+        let result = (|| {
+            if let Some(deadline) = deadline {
+                self.adb.push_until(serial, &remote, &apk, deadline)?;
+            } else {
+                self.adb.push(serial, &remote, &apk)?;
+            }
+            let left = remaining();
+            if left.is_zero() {
+                return Err("вышло время проверки мобильной сети".into());
+            }
+            self.adb.exec_text_with_timeout(serial,
+                &format!("CLASSPATH={remote} app_process / com.device.server.MobileData {args}"), left)
+        })();
+        let _ = self.adb.exec_text_with_timeout(serial,
+            &format!("rm -f -- {remote}; rmdir -- {stage}"), Duration::from_secs(2));
+        result
+    }
+
+    fn run_checked(&self, serial: &str, command: &str) -> Result<(), String> {
+        let output = self.sh(serial, &format!("{command} && printf '\npcdock-ok\n'"))?;
+        if output.ends_with("
+pcdock-ok
+") {
+            Ok(())
+        } else if output.trim().is_empty() {
+            Err("команда Android завершилась ошибкой".into())
+        } else {
+            Err(output.trim().to_string())
+        }
+    }
+
     fn info(&self, serial: &str) -> Result<Value, String> {
         let props = self.sh(serial, "getprop")?;
         let size = self.sh(serial, "wm size").unwrap_or_default();
@@ -738,42 +843,39 @@ impl AdbDevice {
         screen: Option<(i32, i32)>,
     ) -> Result<Value, String> {
         let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout.clamp(0.0, 120.0));
+        let locate = |tree: &crate::ui::UiTree| -> Vec<Value> {
+            tree.find(sel).iter().map(|n| n.to_json(tree)).collect()
+        };
         if let Some(mut snapshot) = self.cached_tree(serial, None, Duration::ZERO) {
-            let mut found = Vec::new();
+            let mut found = None;
             loop {
                 if let Some(xml) = &snapshot.xml {
-                    let tree = crate::ui::parse_dump_with_screen(xml, screen).ok();
-                    found = tree
-                        .as_ref()
-                        .map(|t| t.find(sel).iter().map(|n| n.to_json(t)).collect())
-                        .unwrap_or_default();
+                    found = crate::ui::parse_dump_with_screen(xml, screen).ok().as_ref().filter(|tree| !gone || !tree.truncated).map(locate);
                 }
-                if found.is_empty() == gone {
+                if found.as_ref().is_some_and(|items| items.is_empty() == gone) {
                     return Ok(json!({"ok": true, "elements": found}));
                 }
                 let remaining = end.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Ok(json!({"ok": false, "elements": found}));
+                    return Ok(json!({"ok": false, "elements": found.unwrap_or_default()}));
                 }
                 let Some(next) = self.cached_tree(serial, Some(snapshot.revision), remaining) else { break };
                 if next.revision != snapshot.revision {
-                    found.clear();
+                    found = None;
                 }
                 snapshot = next;
             }
         }
         loop {
-            // Пустой экран (блокировка, переход) это не ошибка, а «пока ничего нет».
-            let tree = self.tree(serial, screen).ok();
-            let found: Vec<Value> =
-                tree.as_ref().map(|t| t.find(sel).iter().map(|n| n.to_json(t)).collect()).unwrap_or_default();
-            if found.is_empty() == gone {
-                return Ok(json!({ "ok": true, "elements": found }));
+            let found = self.tree(serial, screen).ok().as_ref().filter(|tree| !gone || !tree.truncated).map(locate);
+            if found.as_ref().is_some_and(|items| items.is_empty() == gone) {
+                return Ok(json!({"ok": true, "elements": found}));
             }
-            if std::time::Instant::now() >= end {
-                return Ok(json!({ "ok": false, "elements": found }));
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(json!({"ok": false, "elements": found.unwrap_or_default()}));
             }
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(remaining.min(Duration::from_millis(300)));
         }
     }
 }
@@ -790,7 +892,21 @@ pub(crate) fn tree_result(tree: &crate::ui::UiTree, op: &DeviceOp) -> Result<Val
         DeviceOp::UiAt { x, y } => Ok(json!({ "element": tree.at(*x, *y).map(|n| n.to_json(tree)) })),
         DeviceOp::UiAtLabeled { x, y } => {
             let el = tree.labeled_at(*x, *y).or_else(|| tree.at(*x, *y));
-            Ok(json!({ "element": el.map(|n| n.to_json(tree)) }))
+            let element = el.map(|n| {
+                let mut value = n.to_json(tree);
+                let same_target = |other: &&crate::ui::UiNode| {
+                    other.visible(tree) && if !n.id.is_empty() {
+                        n.id == other.id
+                    } else if !n.desc.is_empty() {
+                        n.desc == other.desc
+                    } else {
+                        n.text == other.text
+                    }
+                };
+                value["ambiguous"] = json!(tree.nodes.iter().filter(same_target).take(2).count() > 1);
+                value
+            });
+            Ok(json!({ "element": element }))
         }
         DeviceOp::UiFocused => {
             let sel = Selector { focused: Some(true), class: Some("EditText".into()), ..Default::default() };
@@ -879,7 +995,7 @@ impl DeviceBackend for AdbDevice {
             }
             DeviceOp::ForceStop { package } => {
                 check_package(package)?;
-                self.sh(serial, &format!("am force-stop {package}"))?;
+                self.run_checked(serial, &format!("am force-stop {package}"))?;
                 Ok(json!({}))
             }
             DeviceOp::ClearAppData { package } => {
@@ -894,24 +1010,28 @@ impl DeviceBackend for AdbDevice {
                 Ok(json!({}))
             }
             DeviceOp::Install { path, allow_downgrade, sha256 } => {
-                check_remote_path(path)?;
-                if !roots.iter().any(|r| path.starts_with(&format!("{}/", r.trim_end_matches('/')))) {
-                    return Err(format!("путь {path} вне разрешённых папок ({})", roots.join(", ")));
-                }
-                if let Some(want) = sha256 {
+                let open = crate::files::open_checked_file(path, roots)?;
+                let verify = if let Some(want) = sha256 {
                     if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
                         return Err("sha256: нужно 64 шестнадцатеричных символа".into());
                     }
-                    let got = self.sh(serial, &format!("sha256sum '{path}'"))?;
-                    let got = got.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                    if got != want.to_ascii_lowercase() {
-                        return Err(format!("контрольная сумма APK не совпала: на телефоне {got}"));
-                    }
-                }
+                    let want = want.to_ascii_lowercase();
+                    format!(
+                        "sum=$(sha256sum \"$stage/app.apk\") || exit 1; \
+                         [ \"${{sum%% *}}\" = '{want}' ] || {{ echo 'контрольная сумма APK не совпала'; exit 1; }}; "
+                    )
+                } else {
+                    String::new()
+                };
                 let d = if *allow_downgrade { " -d" } else { "" };
+                let command = format!(
+                    "{open} umask 077; stage=$(mktemp -d /data/local/tmp/.pcdock-install-XXXXXXXX) || exit 1; \
+                     trap 'rm -f -- \"$stage/app.apk\"; rmdir -- \"$stage\"' EXIT; \
+                     cat <&3 > \"$stage/app.apk\" || exit 1; {verify} size=$(stat -c %s -- \"$stage/app.apk\") || exit 1; pm install -r{d} -S \"$size\" < \"$stage/app.apk\""
+                );
                 let output = self.adb.exec_text_with_timeout(
                     serial,
-                    &format!("pm install -r{d} '{path}'"),
+                    &command,
                     std::time::Duration::from_secs(5 * 60),
                 )?;
                 pm_result(&output)?;
@@ -938,14 +1058,18 @@ impl DeviceBackend for AdbDevice {
                 Ok(json!({ "text": self.sh(serial, &cmd)? }))
             }
             DeviceOp::SetMobileData { on } => {
-                self.sh(serial, if *on { "svc data enable" } else { "svc data disable" })?;
+                self.run_checked(serial, if *on { "svc data enable" } else { "svc data disable" })?;
+                Ok(json!({}))
+            }
+            DeviceOp::SetMobileDataScoped { subscription, on } => {
+                self.mobile_data_subscription(serial, Some((*subscription, *on)))?;
                 Ok(json!({}))
             }
             DeviceOp::StayAwake { on } => {
                 let previous =
                     self.sh(serial, "settings get global stay_on_while_plugged_in")?.trim().to_string();
                 let previous_setting = optional_setting(&previous)?;
-                self.sh(serial, if *on { "svc power stayon true" } else { "svc power stayon false" })?;
+                self.run_checked(serial, if *on { "svc power stayon true" } else { "svc power stayon false" })?;
                 if *on {
                     let _ = self.sh(serial, "input keyevent KEYCODE_WAKEUP");
                 }
@@ -999,7 +1123,7 @@ impl DeviceBackend for AdbDevice {
                 self.wait_for(serial, selector, *timeout, *gone, screen)
             }
             DeviceOp::TypeText { text } => {
-                self.sh(serial, &input_text_command(text)?)?;
+                self.run_checked(serial, &input_text_command(text)?)?;
                 Ok(json!({}))
             }
             DeviceOp::NetworkInfo => {
@@ -1009,18 +1133,32 @@ impl DeviceBackend for AdbDevice {
                 Ok(json!({ "online": ping.contains(" 1 received") || ping.contains("1 packets received"),
                            "local_ip": ip, "interface": iface }))
             }
-            DeviceOp::SetAirplane { on } => {
-                let out = self.sh(
-                    serial,
-                    if *on {
-                        "cmd connectivity airplane-mode enable"
-                    } else {
-                        "cmd connectivity airplane-mode disable"
-                    },
-                )?;
-                if out.contains("Exception") || out.contains("Error") {
-                    return Err(out.trim().to_string());
+            DeviceOp::MobileNetworkInfo { subscription, url, deadline } => {
+                if !(0..i32::MAX).contains(subscription) {
+                    return Err("недопустимый идентификатор подписки".into());
                 }
+                let url = url.as_deref().map(check_url).transpose()?;
+                let mut args = format!("network {subscription}");
+                if let Some(url) = &url {
+                    args.push_str(&format!(" '{url}'"));
+                }
+                let output = self.run_mobile_helper(serial, &args, *deadline)?;
+                let json = output.lines().find_map(|line| line.strip_prefix("pcdock-mobile-network "))
+                    .ok_or_else(|| format!("не удалось проверить мобильную сеть: {}", output.trim()))?;
+                let mut result: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+                if url.is_some() && result["online"] == true {
+                    let ip = result["public_ip"].as_str().and_then(parse_ip);
+                    result["online"] = json!(ip.is_some());
+                }
+                Ok(result)
+            }
+            DeviceOp::SetAirplane { on } => {
+                let command = if *on {
+                    "cmd connectivity airplane-mode enable"
+                } else {
+                    "cmd connectivity airplane-mode disable"
+                };
+                self.run_checked(serial, command)?;
                 Ok(json!({}))
             }
             DeviceOp::SystemDialog { action } => {
@@ -1029,7 +1167,7 @@ impl DeviceBackend for AdbDevice {
                 if let Some(t) = r.get("target").filter(|t| !t.is_null()) {
                     let (x, y) = (t["x"].as_f64().unwrap_or(0.5), t["y"].as_f64().unwrap_or(0.5));
                     let (px, py) = ((x * tree.width as f64) as i32, (y * tree.height as f64) as i32);
-                    self.sh(serial, &format!("input tap {px} {py}"))?;
+                    self.run_checked(serial, &format!("input tap {px} {py}"))?;
                 }
                 Ok(r)
             }
@@ -1091,31 +1229,62 @@ impl DeviceBackend for AdbDevice {
                 Ok(json!({ "accessibility_was_on": accessibility_was_on }))
             }
             DeviceOp::SetWifi { on } => {
-                let raw = optional_setting(&self.sh(serial, "settings get global wifi_on")?)?;
-                let was = raw.map(|value| matches!(value, 1 | 2));
-                let enabled = was.or_else(|| {
-                    let status = self.sh(serial, "cmd wifi status").ok()?;
-                    match status.lines().next()?.trim() {
-                        "Wifi is enabled" => Some(true),
-                        "Wifi is disabled" => Some(false),
-                        _ => None,
-                    }
-                });
-                self.sh(serial, if *on { "svc wifi enable" } else { "svc wifi disable" })?;
-                Ok(json!({ "previous": was, "previous_setting": raw, "previous_enabled": enabled }))
+                let (raw, enabled) = self.wifi_state(serial)?;
+                self.run_checked(serial, if *on { "svc wifi enable" } else { "svc wifi disable" })?;
+                Ok(json!({"previous": raw.map(|value| matches!(value, 1 | 2)),
+                          "previous_setting": raw, "previous_enabled": enabled}))
             }
-            DeviceOp::RestoreRunSetting { setting, previous, enabled } => {
+            DeviceOp::SyncRunSettings => Ok(json!({})),
+            DeviceOp::GetRunSetting { setting } => {
+                if setting == "wifi" {
+                    let (raw, enabled) = self.wifi_state(serial)?;
+                    let enabled = enabled.ok_or("неизвестно исходное состояние Wi-Fi")?;
+                    return Ok(json!({"previous_setting": raw, "previous_enabled": enabled}));
+                }
+                if setting == "stay_awake" {
+                    let raw = optional_setting(&self.sh(serial, "settings get global stay_on_while_plugged_in")?)?;
+                    return Ok(json!({"previous_setting": raw}));
+                }
+                if setting == "mobile_data" {
+                    let (subscription, enabled) = self.mobile_data_subscription(serial, None)?;
+                    return Ok(json!({"previous_setting": u8::from(enabled), "previous_enabled": enabled,
+                                     "scope": subscription.to_string()}));
+                }
+                if setting != "airplane" {
+                    return Err("неизвестная сетевая настройка".into());
+                }
+                let raw = optional_setting(&self.sh(serial, "settings get global airplane_mode_on")?)?;
+                let enabled = match raw {
+                    Some(0) => false,
+                    Some(1) => true,
+                    _ => return Err("неизвестно исходное состояние режима полёта".into()),
+                };
+                Ok(json!({"previous_setting": raw, "previous_enabled": enabled}))
+            }
+            DeviceOp::RestoreRunSetting { setting, previous, enabled, scope } => {
                 let key = match setting.as_str() {
-                    "stay_awake" => "stay_on_while_plugged_in",
+                    "stay_awake" => "stay_on_while_plugged_in".to_owned(),
                     "wifi" => {
                         if let Some(enabled) = enabled {
-                            self.sh(serial, if *enabled { "svc wifi enable" } else { "svc wifi disable" })?;
+                            self.run_checked(serial, if *enabled { "svc wifi enable" } else { "svc wifi disable" })?;
                         }
-                        "wifi_on"
+                        "wifi_on".into()
                     }
-                    _ => return Err("настройка: stay_awake или wifi".into()),
+                    "mobile_data" => {
+                        let subscription = scope.as_deref().and_then(|id| id.parse::<i32>().ok())
+                            .ok_or("не задана исходная SIM-карта для мобильных данных")?;
+                        let on = enabled.ok_or("не задано исходное состояние мобильных данных")?;
+                        self.mobile_data_subscription(serial, Some((subscription, on)))?;
+                        return Ok(json!({}));
+                    }
+                    "airplane" => {
+                        let on = enabled.ok_or("не задано исходное состояние режима полёта")?;
+                        self.run(serial, &DeviceOp::SetAirplane { on }, roots)?;
+                        "airplane_mode_on".into()
+                    }
+                    _ => return Err("неизвестная настройка прогона".into()),
                 };
-                self.sh(serial, &write_setting(key, *previous))?;
+                self.run_checked(serial, &write_setting(&key, *previous))?;
                 Ok(json!({}))
             }
             DeviceOp::PublicIp { url } => {
@@ -1131,7 +1300,7 @@ impl DeviceBackend for AdbDevice {
             }
             DeviceOp::Button { name } => {
                 let code = button_keycode(name).ok_or_else(|| format!("неизвестная кнопка: {name}"))?;
-                self.sh(serial, &format!("input keyevent {code}"))?;
+                self.run_checked(serial, &format!("input keyevent {code}"))?;
                 Ok(json!({}))
             }
         }

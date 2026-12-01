@@ -1,6 +1,6 @@
 //! `UsbLink`: [`Dock`](crate::Dock) как транспорт для фермы.
 
-use pcdock_core::input::TouchPoint;
+use pcdock_core::input::{TouchPhase, TouchPoint};
 use pcdock_core::link::{InputCmd, LinkError, PhoneLink};
 use pcdock_core::packet::SetStream;
 use pcdock_core::session::Event;
@@ -34,6 +34,53 @@ impl PhoneLink for UsbLink {
     }
 
     fn input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        if releases_input(cmd) {
+            self.input_confirmed(cmd)
+        } else {
+            self.queue_input(cmd)
+        }
+    }
+
+    fn input_confirmed(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        if matches!(cmd, InputCmd::RequestFrame | InputCmd::Wake | InputCmd::Command { .. } | InputCmd::SetStream { .. })
+            && self.dock.session_ref().state() != pcdock_core::session::State::Active
+        {
+            return Err(LinkError::Fatal("сессия телефона ещё не готова".into()));
+        }
+        let checkpoint = if releases_input(cmd) {
+            self.flush_confirmed(false)?;
+            Some(self.dock.session_ref().input().clone())
+        } else {
+            None
+        };
+        self.queue_input(cmd)?;
+        let result = self.flush_confirmed(matches!(cmd, InputCmd::DeviceEnable { on: false, .. }));
+        if matches!(&result, Err(LinkError::Fatal(_))) && self.dock.is_connected() {
+            if let Some(checkpoint) = checkpoint {
+                self.dock.session().restore_input(checkpoint);
+            }
+        }
+        result
+    }
+
+    fn shutdown(&mut self) {
+        self.dock.shutdown();
+    }
+}
+
+fn releases_input(cmd: &InputCmd) -> bool {
+    matches!(
+        cmd,
+        InputCmd::Touch { phase: TouchPhase::Up | TouchPhase::Cancel, .. }
+            | InputCmd::Key { down: false, .. }
+            | InputCmd::MouseButton { down: false, .. }
+            | InputCmd::DeviceEnable { on: false, .. }
+            | InputCmd::ReleaseAll
+    )
+}
+
+impl UsbLink {
+    fn queue_input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
         let s = self.dock.session();
         let r = match cmd {
             InputCmd::DeviceEnable { kind, on } => {
@@ -85,9 +132,24 @@ impl PhoneLink for UsbLink {
         r.map_err(|e| LinkError::Fatal(e.to_string()))
     }
 
-    fn shutdown(&mut self) {
-        self.dock.shutdown();
+    fn flush_confirmed(&mut self, stop_on_rejection: bool) -> Result<(), LinkError> {
+        let warnings = self.dock.warnings.len();
+        if let Err(error) = self.dock.flush_with_control_ack(stop_on_rejection) {
+            if matches!(error, crate::Error::IncompleteBulkWrite(_) | crate::Error::Usb(rusb::Error::Io)) {
+                self.dock.reset_partial_write();
+            }
+            let classified = classify_usb(&error);
+            if !matches!(classified, LinkError::Fatal(_)) {
+                self.dock.abandon_phone();
+            }
+            return Err(classified);
+        }
+        if let Some(warning) = self.dock.warnings.get(warnings) {
+            return Err(LinkError::Fatal(warning.clone()));
+        }
+        Ok(())
     }
+
 }
 
 fn classify_usb(e: &crate::Error) -> LinkError {

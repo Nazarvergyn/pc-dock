@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -27,15 +27,46 @@ const MAX_SUBSCRIBERS: usize = 128;
 struct Inner {
     events: VecDeque<Value>,
     next: u64,
-    subs: Vec<(Option<u64>, u64, Subscriber)>,
     file: Option<File>,
     written: usize,
+}
+
+#[derive(Default)]
+struct Delivery {
+    callback: Option<Subscriber>,
+    pending: VecDeque<Value>,
+    closed: bool,
+}
+
+fn deliver(sub: &Mutex<Delivery>, callback: Subscriber) {
+    loop {
+        let event = {
+            let mut delivery = sub.lock().unwrap();
+            if delivery.closed {
+                return;
+            }
+            match delivery.pending.pop_front() {
+                Some(event) => event,
+                None => {
+                    delivery.callback = Some(callback);
+                    return;
+                }
+            }
+        };
+        if !std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&event))).unwrap_or(false) {
+            let mut delivery = sub.lock().unwrap();
+            delivery.closed = true;
+            delivery.pending.clear();
+            return;
+        }
+    }
 }
 
 /// Журнал событий одного прогона. События получают сквозные номера `seq` с нуля.
 pub struct RunLog {
     run: String,
     inner: Mutex<Inner>,
+    subscribers: Mutex<Vec<(Option<u64>, u64, Arc<Mutex<Delivery>>)>>,
     path: Option<PathBuf>,
 }
 
@@ -54,7 +85,7 @@ impl RunLog {
                 None
             }
         });
-        Self { run: run.to_string(), inner: Mutex::new(Inner { file, ..Inner::default() }), path }
+        Self { run: run.to_string(), inner: Mutex::new(Inner { file, ..Inner::default() }), subscribers: Mutex::default(), path }
     }
 
     pub fn run(&self) -> &str {
@@ -68,31 +99,58 @@ impl RunLog {
 
     /// Подписывает на события начиная с номера `from`: сначала приходит история, затем живой поток.
     pub fn subscribe(&self, from: u64, sub: Subscriber) {
-        self.subscribe_for(None, from, sub);
+        if let Err(error) = self.subscribe_for(None, from, sub) {
+            log::warn!("{error}");
+        }
     }
 
-    pub(crate) fn subscribe_for(&self, client: Option<u64>, from: u64, sub: Subscriber) {
-        let mut inner = self.inner.lock().unwrap();
-        let first = inner.events.front().and_then(sequence).unwrap_or(inner.next);
-        if from < first {
-            if let Some(path) = &self.path {
-                match replay(path, from, first, &sub) {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => log::warn!("не удалось прочитать журнал {}: {e}", path.display()),
+    pub(crate) fn subscribe_for(&self, client: Option<u64>, from: u64, sub: Subscriber) -> Result<(), String> {
+        let delivery = Arc::new(Mutex::new(Delivery::default()));
+        let (first, recent) = {
+            let mut subscribers = self.subscribers.lock().unwrap();
+            subscribers.retain(|(existing, _, delivery)| {
+                let mut delivery = delivery.lock().unwrap();
+                if client.is_some() && *existing == client {
+                    delivery.closed = true;
+                    delivery.pending.clear();
+                }
+                !delivery.closed
+            });
+            if subscribers.len() >= MAX_SUBSCRIBERS {
+                return Err("достигнут предел подписчиков журнала".into());
+            }
+            let inner = self.inner.lock().unwrap();
+            subscribers.push((client, from.max(inner.next), delivery.clone()));
+            (inner.events.front().and_then(sequence).unwrap_or(inner.next), inner.events.clone())
+        };
+        let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if from < first {
+                if let Some(path) = &self.path {
+                    match replay(path, from, first, &sub) {
+                        Ok(true) => {}
+                        Ok(false) => return false,
+                        Err(e) => log::warn!("не удалось прочитать журнал {}: {e}", path.display()),
+                    }
                 }
             }
+            recent.iter().filter(|event| sequence(event).is_some_and(|seq| seq >= from))
+                .all(|event| {
+                    let active = !delivery.lock().unwrap().closed;
+                    active && sub(event)
+                })
+        })).unwrap_or(false);
+        if replayed {
+            deliver(&delivery, sub);
+        } else {
+            let mut delivery = delivery.lock().unwrap();
+            delivery.closed = true;
+            delivery.pending.clear();
         }
-        for event in inner.events.iter().filter(|event| sequence(event).is_some_and(|seq| seq >= from)) {
-            if !sub(event) {
-                return;
-            }
-        }
-        if let Some(client) = client {
-            inner.subs.retain(|(existing, ..)| *existing != Some(client));
-        }
-        if inner.subs.len() < MAX_SUBSCRIBERS {
-            inner.subs.push((client, from, sub));
+        let closed = delivery.lock().unwrap().closed;
+        if closed {
+            Err("выдача событий журнала прервана".into())
+        } else {
+            Ok(())
         }
     }
 
@@ -131,6 +189,7 @@ pub(crate) fn replay_saved(dir: &Path, from: u64, sub: Subscriber) -> io::Result
 
 impl Sink for RunLog {
     fn emit(&self, kind: &str, fields: Value) {
+        let mut subscribers = self.subscribers.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let seq = inner.next;
         inner.next += 1;
@@ -160,11 +219,31 @@ impl Sink for RunLog {
                 }
             }
         }
-        inner.subs.retain(|(_, from, subscriber)| seq < *from || subscriber(&ev));
         if inner.events.len() == RECENT_EVENTS {
             inner.events.pop_front();
         }
-        inner.events.push_back(ev);
+        inner.events.push_back(ev.clone());
+        drop(inner);
+        let mut ready = Vec::new();
+        subscribers.retain(|(_, from, delivery)| {
+            let mut state = delivery.lock().unwrap();
+            if !state.closed && seq >= *from {
+                if state.pending.len() == RECENT_EVENTS {
+                    state.closed = true;
+                    state.pending.clear();
+                } else {
+                    state.pending.push_back(ev.clone());
+                    if let Some(callback) = state.callback.take() {
+                        ready.push((delivery.clone(), callback));
+                    }
+                }
+            }
+            !state.closed
+        });
+        drop(subscribers);
+        for (delivery, callback) in ready {
+            deliver(&delivery, callback);
+        }
     }
 }
 

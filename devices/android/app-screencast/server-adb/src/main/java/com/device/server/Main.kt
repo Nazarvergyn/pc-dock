@@ -11,7 +11,10 @@ import com.device.media.Messages
 import com.device.media.Packet
 import com.device.media.Proto
 import com.device.media.TcpLink
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * Сервер экрана и ввода для ADB-режима (решение 32). Запуск с ПК:
@@ -29,6 +32,8 @@ object Main {
     @JvmStatic
     fun main(args: Array<String>) {
         val socketName = args.firstOrNull() ?: "pcdock"
+        Looper.prepareMainLooper()
+        val server = Server()
         // ПК держит поток этого процесса открытым: закрылся (выход, обрыв) — завершаемся, чтобы сервер не висел.
         Thread({
             try {
@@ -38,10 +43,9 @@ object Main {
             } catch (_: Exception) {
             }
             Log.i(TAG, "stdin закрыт, завершаюсь")
+            server.releaseAtExit()
             System.exit(0)
         }, "stdin-watch").apply { isDaemon = true }.start()
-        Looper.prepareMainLooper()
-        val server = Server()
         Thread({ server.listen(socketName) }, "accept").start()
         Looper.loop()
     }
@@ -51,11 +55,31 @@ object Main {
         private val injector = Injector(screen)
         private val capture = Capture(
             screen,
-            onFrame = { jpeg, pts -> link?.offerVideo(Messages.videoFrame(jpeg, pts).encode()) },
-            onGeometry = { events.add { sendDisplayInfo() } },
-            onUnavailable = { why -> link?.sendControl(Messages.status(0, why).encode()) },
+            onFrame = { token, jpeg, pts ->
+                val source = link
+                if (videoRequest === token) {
+                    source?.offerVideo(Messages.videoFrame(jpeg, pts).encode())
+                }
+            },
+            onGeometry = { token ->
+                val source = link
+                if (source != null && videoRequest === token) {
+                    source.discardVideo()
+                    sendDisplayInfo(source)
+                }
+            },
+            onUnavailable = { token, why ->
+                events.add {
+                    if (videoRequest === token) {
+                        videoRequest = null
+                        link?.sendControl(Messages.status(0, why).encode())
+                        scheduleStreamRetry()
+                    }
+                }
+            },
         )
-        private var videoOn = false
+        @Volatile
+        private var videoRequest: Any? = null
         private var audioOn = false
         private val audio = AudioCap(
             onConfig = { rate, ch -> link?.sendControl(Messages.audioConfig(rate, ch).encode()) },
@@ -66,6 +90,7 @@ object Main {
                     if (link === source) {
                         source?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio unavailable: $why").encode())
                         audioOn = false
+                        scheduleStreamRetry()
                     }
                 }
             },
@@ -109,13 +134,14 @@ object Main {
         }
 
         private fun attach(socket: LocalSocket) {
-            val attached = java.util.concurrent.CountDownLatch(1)
+            val attached = CountDownLatch(1)
             events.add {
                 try {
                     link?.let { previous ->
                         previous.close("новое соединение")
                         resetSession(previous, "новое соединение")
                     }
+                    injector.releaseAll()?.let { error(it) }
                     val l = TcpLink(socket, this)
                     link = l
                     Log.i(TAG, "ПК подключён, жду HELLO")
@@ -154,23 +180,82 @@ object Main {
                     Proto.T_PING -> source.sendControl(Messages.pong(packet.payload).encode())
                     Proto.T_SET_STREAM -> Messages.parseSetStream(packet.payload)?.let { onSetStream(it) }
                     Proto.T_REQUEST_FRAME -> capture.resend()
-                    Proto.T_WAKE -> injector.wake()
+                    Proto.T_WAKE -> injector.wake()?.let { inputFailed(source, it) }
+                    Proto.T_ADB_INPUT -> onConfirmedInput(source, packet)
                     else -> {}
                 }
             }
         }
 
+        // u32 req, затем последовательность {u8 HID id, u16 длина, отчёт}.
+        // Флаг 1 отменяет все удерживаемые события независимо от состояния хоста.
+        private fun onConfirmedInput(source: HostLink, packet: Packet) {
+            val data = ByteBuffer.wrap(packet.payload)
+            if (data.remaining() < 4) {
+                source.close("неполный пакет ввода")
+                return
+            }
+            val req = data.int
+            val error = try {
+                when (packet.flags) {
+                    0 -> {
+                        val reports = ArrayList<Pair<Int, ByteArray>>()
+                        while (data.hasRemaining()) {
+                            require(data.remaining() >= 3) { "неполный HID-отчёт" }
+                            val id = data.get().toInt() and 0xFF
+                            val size = data.short.toInt() and 0xFFFF
+                            require(id in 1..3 && size in 1..1024 && size <= data.remaining()) { "неверный HID-отчёт" }
+                            reports.add(id to ByteArray(size).also { data.get(it) })
+                        }
+                        var failure: String? = null
+                        for ((id, report) in reports) {
+                            failure = injector.handle(id, report, confirmed = true)
+                            if (failure != null) break
+                        }
+                        failure
+                    }
+                    1 -> {
+                        require(!data.hasRemaining()) { "лишние данные в ReleaseAll" }
+                        injector.releaseAll()
+                    }
+                    else -> "неизвестный флаг пакета ввода"
+                }
+            } catch (exception: Exception) {
+                exception.message ?: exception.javaClass.simpleName
+            }
+            source.sendControl(Messages.commandResult(req, error == null, error ?: "").encode())
+        }
+
+        fun releaseAtExit() {
+            val released = CountDownLatch(1)
+            events.add {
+                try {
+                    link?.close("завершение ADB-сервера")
+                    injector.releaseAll()
+                } finally {
+                    released.countDown()
+                }
+            }
+            released.await(4, TimeUnit.SECONDS)
+        }
+
         override fun onHid(source: HostLink, cmd: HidCommand) {
             if (cmd.request != 57) return
             postInput(source, cmd.payload.size, 1024) {
-                val unsupported = injector.handle(cmd.hidId, cmd.payload)
-                if (unsupported != null) {
-                    Log.w(TAG, "Ввод не поддержан: $unsupported")
-                    source.sendControl(
-                        Messages.status(Proto.STATUS_INPUT_UNSUPPORTED, "input unsupported: $unsupported").encode(),
-                    )
+                injector.handle(cmd.hidId, cmd.payload)?.let { error ->
+                    inputFailed(source, error)
+                    if (cmd.payload.size == 14 && cmd.payload[0].toInt() == 1 &&
+                        cmd.payload[1].toInt() and 1 == 0
+                    ) {
+                        source.close("не удалось отпустить касание: $error")
+                    }
                 }
             }
+        }
+
+        private fun inputFailed(source: HostLink, error: String) {
+            Log.w(TAG, "Сбой ввода: $error")
+            source.sendControl(Messages.status(Proto.STATUS_INPUT_UNSUPPORTED, error).encode())
         }
 
         override fun onClosed(source: HostLink, reason: String) {
@@ -181,47 +266,68 @@ object Main {
             if (link !== source) return
             Log.i(TAG, "Канал закрыт: $reason")
             link = null
+            requestedStream = null
             audioOn = false
-            videoOn = false
+            videoRequest = null
             capture.stop()
             audio.stop()
             injector.releaseAll()
         }
 
+        private var requestedStream: com.device.media.SetStream? = null
+        private var retryPending = false
+
+        private fun scheduleStreamRetry() {
+            if (retryPending || requestedStream == null) return
+            retryPending = true
+            Thread({
+                Thread.sleep(2000)
+                events.add {
+                    retryPending = false
+                    requestedStream?.let(::onSetStream)
+                }
+            }, "capture-retry").apply { isDaemon = true }.start()
+        }
+
         private fun onSetStream(st: com.device.media.SetStream) {
-            capture.maxLongSide = maxOf(st.maxWidth, st.maxHeight)
+            requestedStream = st
+            capture.setSizeLimit(maxOf(st.maxWidth, st.maxHeight), st.video && videoRequest != null)
             capture.jpegQuality = st.jpegQuality
             capture.maxFps = st.maxFps
             if (st.audio && !audioOn) {
                 audioOn = true
                 if (!audio.start()) {
                     audioOn = false
+                    scheduleStreamRetry()
                     link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio is stopping").encode())
                 }
             } else if (!st.audio && audioOn) {
                 audioOn = false
                 audio.stop()
             }
-            if (st.video && !videoOn) {
-                videoOn = true
-                capture.start()
-            } else if (!st.video && videoOn) {
-                videoOn = false
+            if (st.video && videoRequest == null) {
+                val token = Any()
+                videoRequest = token
+                capture.start(token)
+            } else if (!st.video && videoRequest != null) {
+                videoRequest = null
+                link?.discardVideo()
                 capture.stop()
             }
-            sendDisplayInfo()
+            if (!st.video) sendDisplayInfo()
         }
 
         private fun onHello() {
             val l = link ?: return
-            l.sendControl(Messages.hello(Proto.CAP_VIDEO_JPEG or Proto.CAP_ROTATION or Proto.CAP_AUDIO_PCM, NAME).encode())
+            l.sendControl(Messages.hello(Proto.CAP_VIDEO_JPEG or Proto.CAP_ROTATION or Proto.CAP_AUDIO_PCM or Proto.CAP_ADB_INPUT_ACK, NAME).encode())
             sendDisplayInfo()
         }
 
-        private fun sendDisplayInfo() {
-            val l = link ?: return
-            val d = screen.current()
-            val (w, h) = capture.streamSize(d)
+        private fun sendDisplayInfo(source: HostLink? = link) {
+            val l = source ?: return
+            val actual = capture.geometry.takeIf { videoRequest != null }
+            val d = actual?.display ?: screen.current()
+            val (w, h) = if (actual == null) capture.streamSize(d) else Pair(actual.width, actual.height)
             l.sendControl(Messages.displayInfo(w, h, d.width, d.height, d.dpi, d.rotation).encode())
         }
     }

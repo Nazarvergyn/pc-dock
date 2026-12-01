@@ -22,9 +22,9 @@ import java.nio.ByteBuffer
  */
 class Capture(
     private val screen: ScreenInfo,
-    private val onFrame: (jpeg: ByteArray, ptsUs: Long) -> Unit,
-    private val onGeometry: () -> Unit,
-    private val onUnavailable: (String) -> Unit,
+    private val onFrame: (token: Any, jpeg: ByteArray, ptsUs: Long) -> Unit,
+    private val onGeometry: (Any) -> Unit,
+    private val onUnavailable: (Any, String) -> Unit,
 ) {
     private val tag = "PcDockServer"
 
@@ -33,7 +33,13 @@ class Capture(
 
     /** Параметры потока от ПК; 0 — по умолчанию. */
     @Volatile
-    var maxLongSide = 0
+    private var maxLongSide = 0
+
+    internal data class Geometry(val display: DisplayState, val width: Int, val height: Int)
+
+    @Volatile
+    internal var geometry: Geometry? = null
+        private set
 
     @Volatile
     var jpegQuality = 0
@@ -44,7 +50,6 @@ class Capture(
     private var manager: DisplayManager? = null
     private var reader: ImageReader? = null
     private var display: VirtualDisplay? = null
-    private var shown: DisplayState? = null
     private var running = false
     private var lastFrameAt = 0L
     private var lastJpeg: ByteArray? = null
@@ -77,12 +82,21 @@ class Capture(
         return Pair(w, h)
     }
 
-    fun start() {
+    fun setSizeLimit(limit: Int, report: Boolean) {
+        maxLongSide = limit
+        if (report) handler.post { refreshGeometry(report = true) }
+    }
+
+    private var request: Any? = null
+
+    fun start(token: Any) {
         handler.post {
             if (running) return@post
+            request = token
             running = true
             try {
                 create()
+                onGeometry(token)
                 listenerRegistered = runCatching {
                     manager!!.registerDisplayListener(listener, handler)
                 }.isSuccess
@@ -91,29 +105,44 @@ class Capture(
                     handler.postDelayed(watch, WATCH_MS)
                 }
             } catch (e: Throwable) {
-                Log.e(tag, "Захват не запустился", e)
-                onUnavailable(e.toString())
-                running = false
-                release()
+                captureFailed(e)
             }
         }
     }
 
     fun stop() {
-        handler.post {
-            running = false
-            handler.removeCallbacks(watch)
-            if (listenerRegistered) {
-                manager?.unregisterDisplayListener(listener)
-                listenerRegistered = false
-            }
+        handler.post { stopCapture() }
+    }
+
+    private fun stopCapture() {
+        request = null
+        running = false
+        handler.removeCallbacks(watch)
+        try {
+            if (listenerRegistered) manager?.unregisterDisplayListener(listener)
+        } finally {
+            listenerRegistered = false
             release()
+        }
+    }
+
+    private fun captureFailed(error: Throwable) {
+        Log.e(tag, "Сбой захвата", error)
+        val token = request
+        try {
+            stopCapture()
+        } finally {
+            if (token != null) onUnavailable(token, error.toString())
         }
     }
 
     /** Повторно отдать последний кадр (ПК мог пропустить его). */
     fun resend() {
-        handler.post { lastJpeg?.let { onFrame(it, lastPts) } }
+        handler.post {
+            val token = request ?: return@post
+            val jpeg = lastJpeg ?: return@post
+            onFrame(token, jpeg, lastPts)
+        }
     }
 
     fun shutdown() {
@@ -129,19 +158,20 @@ class Capture(
         }
     }
 
-    private fun refreshGeometry() {
+    private fun refreshGeometry(report: Boolean = false) {
         if (!running) return
         try {
             val now = screen.current()
-            if (now != shown) {
-                Log.i(tag, "Экран изменился: $shown -> $now, пересоздаю захват")
+            val (width, height) = streamSize(now)
+            val changed = geometry != Geometry(now, width, height)
+            if (changed) {
+                Log.i(tag, "Пересоздаю захват для ${width}x${height}")
                 release()
                 create()
-                onGeometry()
             }
+            if (changed || report) request?.let(onGeometry)
         } catch (e: Throwable) {
-            Log.e(tag, "Сбой пересоздания захвата", e)
-            onUnavailable(e.toString())
+            captureFailed(e)
         }
     }
 
@@ -153,7 +183,7 @@ class Capture(
         r.setOnImageAvailableListener({ onImage(it, w, h) }, handler)
         reader = r
         display = mirrorDisplay(dm, d, w, h, r.surface)
-        shown = d
+        geometry = Geometry(d, w, h)
         Log.i(tag, "Захват: ${d.width}x${d.height} rot=${d.rotation} -> поток ${w}x$h")
     }
 
@@ -192,10 +222,12 @@ class Capture(
         bitmap = null
         pixels.clear()
         lastJpeg = null
-        shown = null
+        geometry = null
     }
 
     private fun onImage(r: ImageReader, w: Int, h: Int) {
+        val token = request ?: return
+        if (r !== reader) return
         val image = try {
             r.acquireLatestImage()
         } catch (_: Throwable) {
@@ -214,7 +246,7 @@ class Capture(
             val jpeg = jpegBuffer.toByteArray()
             lastJpeg = jpeg
             lastPts = now * 1000
-            onFrame(jpeg, lastPts)
+            onFrame(token, jpeg, lastPts)
         } catch (e: Exception) {
             Log.e(tag, "Не удалось обработать кадр", e)
         } finally {

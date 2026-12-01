@@ -456,7 +456,9 @@ impl<D: Send + 'static> Hub<D> {
         }
         let id = self.add_client(&connection);
         while connection.active() {
-            while let Some(msg) = connection.out.pop_now() {
+            // При постоянном потоке файлов и видео входящие команды тоже должны обслуживаться.
+            for _ in 0..8 {
+                let Some(msg) = connection.out.pop_now() else { break };
                 let frame = match msg {
                     Out::Json(text) => Message::Text(text),
                     Out::Binary { kind, mut payload } => {
@@ -510,12 +512,19 @@ impl<D: Send + 'static> Hub<D> {
         thread::Builder::new().name("local".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
                 let Some(connection) = me.reserve(None) else { continue };
-                if stream.set_recv_timeout(Some(READ_POLL)).is_ok()
-                    && stream.set_send_timeout(Some(WRITE_TIMEOUT)).is_ok()
-                {
-                    if let Ok(reader) = stream.try_clone() {
-                        me.serve_stream(connection, reader, stream);
-                    }
+                #[cfg(not(windows))]
+                let configured = stream.set_recv_timeout(Some(READ_POLL))
+                    .and_then(|_| stream.set_send_timeout(Some(WRITE_TIMEOUT)));
+                #[cfg(windows)]
+                let configured = stream.set_nonblocking(true);
+                if configured.is_err() {
+                    continue;
+                }
+                if let Ok(reader) = stream.try_clone() {
+                    #[cfg(windows)]
+                    me.serve_stream(connection, NonblockingPipe(reader), NonblockingPipe(stream));
+                    #[cfg(not(windows))]
+                    me.serve_stream(connection, reader, stream);
                 }
             }
         })?;
@@ -541,7 +550,7 @@ impl<D: Send + 'static> Hub<D> {
         let me = self.clone();
         let writer = thread::Builder::new().name(format!("write-{id}")).spawn(move || {
             while let Some(msg) = connection.out.pop_blocking() {
-                if wr.write_all(&encode(&msg)).is_err() {
+                if !write_all_live(&mut wr, &connection, &encode(&msg)) {
                     break;
                 }
                 connection.touch();
@@ -552,6 +561,51 @@ impl<D: Send + 'static> Hub<D> {
             self.remove_client(id);
         }
     }
+}
+
+#[cfg(windows)]
+struct NonblockingPipe(local_socket::Stream);
+
+#[cfg(windows)]
+impl Read for NonblockingPipe {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        const ERROR_NO_DATA: i32 = 232;
+        match self.0.read(dst) {
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA) || e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Write for NonblockingPipe {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self.0.write(data) {
+            Ok(0) => Err(io::ErrorKind::WouldBlock.into()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_all_live(wr: &mut impl Write, c: &Connection, mut data: &[u8]) -> bool {
+    let end = Instant::now() + WRITE_TIMEOUT;
+    while !data.is_empty() && c.active() && Instant::now() < end {
+        match wr.write(data) {
+            Ok(0) => return false,
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+            Err(_) => return false,
+        }
+    }
+    data.is_empty()
 }
 
 fn read_exact_live(rd: &mut impl Read, c: &Connection, mut dst: &mut [u8]) -> bool {

@@ -4,11 +4,11 @@
 
 | Способ | Что нужно | Когда выбрать |
 |---|---|---|
-| [Скрипт](#1-скрипт-curl--sh) | `curl`, `tar` | обычная установка готовых бинарников, Rust не нужен |
+| [Скрипт](#1-скрипт-curl--sh) | Linux/macOS: `curl`, `tar`, Python 3 для выбора версии. Windows: PowerShell. | обычная установка готовых бинарников, Rust не нужен |
 | [`cargo install`](#2-cargo-install) | Rust 1.82+, libusb | уже есть Rust; хочется собрать под свою систему |
 | [Из исходников](#3-из-исходников) | Rust, libusb, при желании JDK 17 | разработка, правки кода |
 
-Результат везде одинаков: четыре исполняемых файла. `pcdockd` держит телефоны, `pcdock-autod` запускает сценарии, `pcdock-check` проверяет
+Сборка и установка дают четыре исполняемых файла. `pcdockd` держит телефоны, `pcdock-autod` запускает сценарии, `pcdock-check` проверяет
 вашу машину и телефон, `pcdock-probe` показывает USB-устройства.
 
 ## 1. Скрипт (curl | sh)
@@ -46,7 +46,7 @@ export PATH="$HOME/.pcdock/bin:$PATH"
 
 | Что | Как |
 |---|---|
-| конкретная версия | `sh install.sh v0.1.0-alpha.3` (PowerShell: `.\install.ps1 -Version v0.1.0-alpha.3`) |
+| конкретная версия | `sh install.sh "$TAG"` (PowerShell: `.\install.ps1 -Version $Tag`), где переменная содержит тег релиза |
 | другой каталог | переменная `PCDOCK_HOME` |
 | версия через переменную | `PCDOCK_VERSION` |
 
@@ -71,7 +71,7 @@ cargo install --locked --git https://github.com/toxic-sunflower/pc-dock \
 ```
 
 `pcdock-usb` даёт `pcdock-probe`. Бинарники окажутся в `~/.cargo/bin` (он уже в PATH, если Rust ставили через rustup).
-Выбрать версию: добавьте `--tag v0.1.0-alpha.3`. Обновить: повторите команду с `--force`.
+Для конкретного релиза добавьте `--tag "$TAG"`. Для переустановки добавьте `--force`.
 
 Крейты на crates.io не опубликованы, команда `cargo install pcdockd` пока не работает.
 
@@ -79,7 +79,7 @@ cargo install --locked --git https://github.com/toxic-sunflower/pc-dock \
 
 ```bash
 git clone https://github.com/toxic-sunflower/pc-dock && cd pc-dock/sdk
-cargo build --release                  # sdk/target/release/: pcdockd, pcdock-autod, pcdock-check, pcdock-probe
+cargo build --release --locked         # sdk/target/release/: pcdockd, pcdock-autod, pcdock-check, pcdock-probe
 ```
 
 Сервер для ADB-режима и приложение для AOA-режима (нужны JDK 17 и Android SDK):

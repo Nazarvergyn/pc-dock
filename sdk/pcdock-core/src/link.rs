@@ -112,6 +112,11 @@ pub trait PhoneLink: Send {
     fn poll(&mut self) -> Result<Vec<Event>, LinkError>;
     /// Применить команду ввода (уйдёт при следующем `poll`).
     fn input(&mut self, cmd: &InputCmd) -> Result<(), LinkError>;
+    /// Применить ввод и подтвердить передачу. Асинхронный транспорт также сбрасывает свой буфер.
+    fn input_confirmed(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        self.input(cmd)
+    }
+
     /// Аккуратно отпустить устройство.
     fn shutdown(&mut self);
 }

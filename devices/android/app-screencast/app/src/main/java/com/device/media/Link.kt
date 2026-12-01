@@ -52,6 +52,7 @@ class Link(
     }
 
     override fun offerVideo(bytes: ByteArray) = outbox.offerVideo(bytes)
+    override fun discardVideo() = outbox.discardVideo()
     override fun offerAudio(bytes: ByteArray) = outbox.offerAudio(bytes)
 
     override fun close(reason: String) {

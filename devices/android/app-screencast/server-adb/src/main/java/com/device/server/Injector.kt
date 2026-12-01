@@ -20,6 +20,7 @@ class Injector(private val screen: ScreenInfo) {
 
     private val manager: Any
     private val inject: java.lang.reflect.Method
+    private var waitForResult = false
 
     init {
         // Основной путь — сама служба ввода (`IInputManager`): её интерфейс стабилен с давних версий,
@@ -59,17 +60,30 @@ class Injector(private val screen: ScreenInfo) {
     private var keyboardPressed = emptySet<Int>()
     private var keyboardModifiers = 0
 
-    /** Возвращает текст для STATUS, если репорт не поддержан. */
-    fun handle(hidId: Int, payload: ByteArray): String? = try {
-        when (hidId) {
-            1 -> touch(payload)
-            2 -> keyboard(payload)
-            3 -> mouse(payload)
-            else -> "hid id $hidId"
+    /** Возвращает текст ошибки, если Android отклонил отчёт. */
+    fun handle(hidId: Int, payload: ByteArray, confirmed: Boolean = false): String? =
+        withConfirmation(confirmed) {
+            try {
+                when (hidId) {
+                    1 -> touch(payload)
+                    2 -> keyboard(payload)
+                    3 -> mouse(payload)
+                    else -> "hid id $hidId"
+                }
+            } catch (e: Throwable) {
+                Log.e(tag, "Сбой инъекции", e)
+                "injection failed: $e"
+            }
         }
-    } catch (e: Throwable) {
-        Log.e(tag, "Сбой инъекции", e)
-        "injection failed: $e"
+
+    private inline fun <T> withConfirmation(confirmed: Boolean, action: () -> T): T {
+        val previous = waitForResult
+        waitForResult = confirmed
+        return try {
+            action()
+        } finally {
+            waitForResult = previous
+        }
     }
 
     // ----- тач -----
@@ -91,7 +105,12 @@ class Injector(private val screen: ScreenInfo) {
                 if (contacts.size == 1) touchDownTime = now
                 val action = if (contacts.size == 1) MotionEvent.ACTION_DOWN
                 else MotionEvent.ACTION_POINTER_DOWN or ((contacts.size - 1) shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                send(action, now, s)
+                try {
+                    send(action, now, s)
+                } catch (error: Throwable) {
+                    contacts.removeAt(contacts.lastIndex)
+                    throw error
+                }
             } else {
                 contacts[known].apply {
                     this.x = x
@@ -136,7 +155,7 @@ class Injector(private val screen: ScreenInfo) {
             InputDevice.SOURCE_TOUCHSCREEN, 0,
         )
         try {
-            inject.invoke(manager, e, 0) // 0 = INJECT_INPUT_EVENT_MODE_ASYNC
+            injectAccepted(e)
         } finally {
             e.recycle()
         }
@@ -199,7 +218,7 @@ class Injector(private val screen: ScreenInfo) {
             InputDevice.SOURCE_MOUSE, 0,
         )
         try {
-            inject.invoke(manager, e, 0)
+            injectAccepted(e)
         } finally {
             e.recycle()
         }
@@ -216,14 +235,23 @@ class Injector(private val screen: ScreenInfo) {
         val meta = keyboardMetaState(k.modifiers)
         val previousMeta = keyboardMetaState(keyboardModifiers)
         var unsupported: String? = null
-        for (u in keyboardPressed - pressed) key(KeyEvent.ACTION_UP, u, now, previousMeta)
-        for (u in previousModifiers - modifiers) key(KeyEvent.ACTION_UP, u, now, meta)
-        for (u in modifiers - previousModifiers) key(KeyEvent.ACTION_DOWN, u, now, meta)
-        for (u in pressed - keyboardPressed) {
-            if (!key(KeyEvent.ACTION_DOWN, u, now, meta)) unsupported = "клавиша $u"
+        for (u in keyboardPressed - pressed) {
+            if (key(KeyEvent.ACTION_UP, u, now, previousMeta)) keyboardPressed -= u
         }
-        keyboardPressed = pressed
-        keyboardModifiers = k.modifiers
+        for (u in previousModifiers - modifiers) {
+            if (key(KeyEvent.ACTION_UP, u, now, meta)) {
+                keyboardModifiers = keyboardModifiers and (1 shl (u - 0xE0)).inv()
+            }
+        }
+        for (u in modifiers - previousModifiers) {
+            if (key(KeyEvent.ACTION_DOWN, u, now, meta)) {
+                keyboardModifiers = keyboardModifiers or (1 shl (u - 0xE0))
+            }
+        }
+        for (u in pressed - keyboardPressed) {
+            if (key(KeyEvent.ACTION_DOWN, u, now, meta)) keyboardPressed += u
+            else unsupported = "клавиша $u"
+        }
         return unsupported
     }
 
@@ -234,48 +262,71 @@ class Injector(private val screen: ScreenInfo) {
         val code = Keymap.androidKey(usage)
         if (code == 0) return false
         val e = KeyEvent(now, now, action, code, 0, meta, 0, 0, 0, InputDevice.SOURCE_KEYBOARD)
-        inject.invoke(manager, e, 0)
+        injectAccepted(e)
         return true
     }
 
-    /** Побудка: нажатие и отпускание KEYCODE_WAKEUP (экран включается, не переключаясь, если уже включён). */
-    fun wake() {
-        try {
-            val now = SystemClock.uptimeMillis()
-            for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-                inject.invoke(manager, KeyEvent(now, now, action, KeyEvent.KEYCODE_WAKEUP, 0, 0, 0, 0, 0, InputDevice.SOURCE_KEYBOARD), 0)
-            }
-        } catch (e: Throwable) {
-            Log.w(tag, "wake: $e")
+    private fun injectAccepted(event: InputEvent) {
+        // InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1.
+        val mode = if (waitForResult) 1 else 0
+        check(inject.invoke(manager, event, mode) == true) { "Android отклонил событие ввода" }
+    }
+
+    /** Побудка: нажатие и отпускание KEYCODE_WAKEUP. */
+    fun wake(): String? = try {
+        val now = SystemClock.uptimeMillis()
+        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            injectAccepted(KeyEvent(now, now, action, KeyEvent.KEYCODE_WAKEUP, 0, 0, 0, 0, 0, InputDevice.SOURCE_KEYBOARD))
         }
+        null
+    } catch (e: Throwable) {
+        Log.w(tag, "wake: $e")
+        "wake failed: $e"
     }
 
     /** Отпускает всё удержанное: вызывается при закрытии канала, чтобы не залипли кнопки. */
-    fun releaseAll() {
-        try {
-            if (contacts.isNotEmpty()) {
-                val now = SystemClock.uptimeMillis()
-                val geometry = screen.current()
-                while (contacts.isNotEmpty()) {
-                    val action = if (contacts.size == 1) MotionEvent.ACTION_UP
-                    else MotionEvent.ACTION_POINTER_UP or ((contacts.size - 1) shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                    send(action, now, geometry)
-                    contacts.removeAt(contacts.size - 1)
-                }
+    fun releaseAll(): String? = withConfirmation(true, ::releaseHeldInput)
+
+    private fun releaseHeldInput(): String? {
+        val now = SystemClock.uptimeMillis()
+        var failure: String? = null
+        fun release(device: String, action: () -> Unit) {
+            try {
+                action()
+            } catch (error: Throwable) {
+                val message = "Не удалось отпустить $device"
+                if (failure == null) failure = "$message: ${error.message}"
+                Log.w(tag, message, error)
             }
-            if (mouseButtons != 0) {
-                mouseEvent(MotionEvent.ACTION_UP, SystemClock.uptimeMillis(), 0, 0f, 0f)
+        }
+        if (contacts.isNotEmpty()) {
+            release("touch") {
+                send(MotionEvent.ACTION_CANCEL, now, screen.current())
+                contacts.clear()
+            }
+        }
+        if (mouseButtons != 0) {
+            release("mouse") {
+                mouseEvent(MotionEvent.ACTION_UP, now, 0, 0f, 0f)
                 mouseButtons = 0
             }
-            val now = SystemClock.uptimeMillis()
-            for (u in keyboardPressed) key(KeyEvent.ACTION_UP, u, now, keyboardMetaState(keyboardModifiers))
-            for (u in modifierUsages(keyboardModifiers)) key(KeyEvent.ACTION_UP, u, now, 0)
-            keyboardPressed = emptySet()
-            keyboardModifiers = 0
-            mouseScreen = null
-        } catch (e: Throwable) {
-            Log.w(tag, "releaseAll: $e")
         }
+        for (usage in keyboardPressed) {
+            release("key $usage") {
+                if (key(KeyEvent.ACTION_UP, usage, now, keyboardMetaState(keyboardModifiers))) {
+                    keyboardPressed -= usage
+                }
+            }
+        }
+        for (usage in modifierUsages(keyboardModifiers)) {
+            release("modifier $usage") {
+                if (key(KeyEvent.ACTION_UP, usage, now, 0)) {
+                    keyboardModifiers = keyboardModifiers and (1 shl (usage - 0xE0)).inv()
+                }
+            }
+        }
+        mouseScreen = null
+        return failure
     }
 }
 

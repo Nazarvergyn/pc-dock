@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::backend::Backend;
 use crate::events::{RunLog, Sink};
 use crate::history::{create_entry, now_ms, History};
-use crate::lua::{run_script, Report, RunConfig};
+use crate::lua::{run_script_with_cleanup, try_cleanup, JournalSetting, Report, RestoreSetting, RunConfig};
 use crate::store::ScriptStore;
 
 const MAX_ACTIVE_RUNS: usize = 16;
@@ -61,11 +61,13 @@ pub struct Run {
     pub script_id: String,
     pub script_name: String,
     pub phones: Vec<u32>,
+    phone_serials: HashMap<u32, String>,
     pub started_ms: u64,
     pub dir: PathBuf,
     pub log: Arc<RunLog>,
     stop: Arc<AtomicBool>,
-    finished: Mutex<Option<(u64, String)>>,
+    pub(crate) stop_confirmed: AtomicBool,
+    pub(crate) finished: Arc<Mutex<Option<(u64, String)>>>,
 }
 
 impl Run {
@@ -87,13 +89,20 @@ impl Run {
 
 type Notify = Box<dyn Fn(&Value) + Send + Sync>;
 
+#[derive(PartialEq, Eq, Hash)]
+enum PhoneReservation {
+    Serial(String),
+    Number(u32),
+}
+
 pub struct Runs {
     data: PathBuf,
     store: Arc<ScriptStore>,
     backend: Arc<dyn Backend>,
     runs: Mutex<HashMap<String, Arc<Run>>>,
     /// Телефон → прогон, который им владеет.
-    busy: Mutex<HashMap<u32, String>>,
+    busy: Mutex<HashMap<PhoneReservation, String>>,
+    restores: Arc<Mutex<HashMap<String, std::collections::VecDeque<Value>>>>,
     notify: Mutex<Option<Notify>>,
     lua_memory_limit: usize,
     run_timeout: Duration,
@@ -107,6 +116,35 @@ pub fn valid_artifact(name: &str) -> bool {
         && name.len() <= 120
         && !name.starts_with('.')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+/// Отсутствие поля разрешает автоматический выбор. Явный список проверяется целиком.
+pub(crate) fn parse_phones(
+    field: Option<&Value>,
+    mut serials: Option<&mut Vec<String>>,
+) -> Result<Option<Vec<u32>>, String> {
+    let Some(field) = field else { return Ok(None) };
+    let list = field.as_array().ok_or("phones: нужен список телефонов")?;
+    let mut ids = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_serials = std::collections::HashSet::new();
+    for (index, phone) in list.iter().enumerate() {
+        if let Some(id) = phone.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            if seen_ids.insert(id) {
+                ids.push(id);
+            }
+        } else if let (Some(serial), Some(out)) = (phone.as_str(), serials.as_deref_mut()) {
+            if serial.trim().is_empty() {
+                return Err(format!("phones: пустой серийник на позиции {}", index + 1));
+            }
+            if seen_serials.insert(serial) {
+                out.push(serial.to_owned());
+            }
+        } else {
+            return Err(format!("phones: недопустимый телефон на позиции {}", index + 1));
+        }
+    }
+    Ok(Some(ids))
 }
 
 impl Runs {
@@ -139,18 +177,68 @@ impl Runs {
         let dir = data.join("runs");
         let history = History::open(dir.clone(), 'r', "report.json", summarize_run)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Arc::new(Self {
+        let restore_path = data.join("pending-settings.json");
+        let restored = match fs::read(&restore_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let runs = Arc::new(Self {
             data: data.to_path_buf(),
             store,
             backend,
             runs: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
+            restores: Arc::new(Mutex::new(restored)),
             notify: Mutex::new(None),
             lua_memory_limit,
             run_timeout,
             history,
             workers: Mutex::new(Some(Vec::new())),
-        }))
+        });
+        let weak = Arc::downgrade(&runs);
+        std::thread::Builder::new().name("setting-recovery".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let Some(runs) = weak.upgrade() else { break };
+                runs.retry_restores();
+            }
+        }).map_err(|error| error.to_string())?;
+        Ok(runs)
+    }
+
+    fn retry_restores(&self) {
+        let serials: Vec<_> = self.restores.lock().unwrap().keys().cloned().collect();
+        if serials.is_empty() {
+            return;
+        }
+        let Ok(pinned) = self.backend.pin_for_run() else { return };
+        let backend = pinned.as_deref().unwrap_or(self.backend.as_ref());
+        if !backend.is_available() {
+            return;
+        }
+        let phones = backend.phones();
+        for serial in serials {
+            let mut candidates = phones.iter().filter(|info| info.serial.as_ref() == Some(&serial) && info.state == "ready");
+            let (Some(phone), None) = (candidates.next(), candidates.next()) else { continue };
+            let key = PhoneReservation::Serial(serial.clone());
+            {
+                let mut busy = self.busy.lock().unwrap();
+                if busy.contains_key(&key) {
+                    continue;
+                }
+                busy.insert(PhoneReservation::Serial(serial.clone()), "восстановление настроек".into());
+            }
+            let request = self.restores.lock().unwrap().get(&serial).and_then(|queue| queue.front()).cloned();
+            if let Some(request) = request {
+                if try_cleanup(|| backend.device(phone.id, request).map(|_| ())).is_ok() {
+                    if let Err(error) = remove_restore(&self.data.join("pending-settings.json"), &self.restores, &serial) {
+                        log::error!("{error}");
+                    }
+                }
+            }
+            self.busy.lock().unwrap().remove(&key);
+        }
     }
 
     /// Папка данных демона.
@@ -188,10 +276,6 @@ impl Runs {
         self.get(id).map(|r| r.summary()).or_else(|| self.history.get(id))
     }
 
-    pub(crate) fn saved_status(&self, id: &str) -> Option<Value> {
-        self.history.get(id).map(|s| s["status"].clone())
-    }
-
     pub(crate) fn subscribe(
         &self,
         id: &str,
@@ -200,7 +284,7 @@ impl Runs {
         sub: crate::events::Subscriber,
     ) -> Result<bool, String> {
         if let Some(run) = self.get(id) {
-            run.log.subscribe_for(Some(client), from, sub);
+            run.log.subscribe_for(Some(client), from, sub)?;
             return Ok(true);
         }
         if !valid_artifact(id) || self.history.get(id).is_none() {
@@ -294,23 +378,25 @@ impl Runs {
             return Err(format!("exit_info: не больше {MAX_EXIT_INFO_PACKAGES} пакетов"));
         }
         let args = crate::params::apply(&crate::params::parse_schema(&source)?, &args)?;
-        let known = self.backend.phones();
+        let backend = self.backend.pin_for_run()?.unwrap_or_else(|| self.backend.clone());
+        let known = backend.phones();
         let phones = if opts.serials.is_empty() {
             phones
         } else {
             let mut ids = phones.unwrap_or_default();
             for sn in &opts.serials {
-                let p = known
-                    .iter()
-                    .find(|k| k.serial.as_deref() == Some(sn))
-                    .ok_or_else(|| format!("нет телефона с серийным номером {sn}"))?;
+                let mut candidates = known.iter().filter(|p| p.serial.as_deref() == Some(sn));
+                let p = candidates.next().ok_or_else(|| format!("нет телефона с серийным номером {sn}"))?;
+                if candidates.next().is_some() {
+                    return Err(format!("несколько телефонов с серийным номером {sn}"));
+                }
                 if !ids.contains(&p.id) {
                     ids.push(p.id);
                 }
             }
             Some(ids)
         };
-        let wanted: Vec<u32> = match phones {
+        let mut wanted: Vec<u32> = match phones {
             Some(p) => {
                 for id in &p {
                     if !known.iter().any(|k| k.id == *id) {
@@ -321,6 +407,8 @@ impl Runs {
             }
             None => known.iter().filter(|p| p.state == "ready").map(|p| p.id).collect(),
         };
+        let mut unique = std::collections::HashSet::new();
+        wanted.retain(|id| unique.insert(*id));
         let timeout = timeout.unwrap_or(self.run_timeout);
         if timeout.is_zero() || timeout > MAX_RUN_TIMEOUT {
             return Err("таймаут прогона должен быть больше нуля и не больше суток".into());
@@ -332,14 +420,30 @@ impl Runs {
         if active.len() >= MAX_ACTIVE_RUNS {
             return Err("busy: достигнут предел одновременных прогонов".into());
         }
+        let phone_serials: HashMap<_, _> = known.iter()
+            .filter(|p| unique.contains(&p.id))
+            .filter_map(|p| p.serial.clone().map(|serial| (p.id, serial)))
+            .collect();
+        let reservations: Vec<_> = wanted
+            .iter()
+            .map(|&phone| {
+                let serial = phone_serials.get(&phone).cloned();
+                (phone, serial.map_or(PhoneReservation::Number(phone), PhoneReservation::Serial))
+            })
+            .collect();
         let mut busy = self.busy.lock().unwrap();
-        if let Some((p, r)) = wanted.iter().find_map(|p| busy.get(p).map(|r| (*p, r.clone()))) {
+        if let Some((p, r)) = reservations.iter().find_map(|(phone, key)| busy.get(key).map(|r| (*phone, r))) {
             return Err(format!("телефон {p} занят прогоном {r}"));
+        }
+        if reservations.iter().any(|(_, key)| matches!(key, PhoneReservation::Serial(serial)
+            if self.restores.lock().unwrap().contains_key(serial)))
+        {
+            return Err("ожидается восстановление настроек телефона после предыдущего прогона".into());
         }
         let root = self.data.join("runs");
         let (id, dir) = create_entry(&root, 'r').map_err(|e| format!("{}: {e}", root.display()))?;
-        for p in &wanted {
-            busy.insert(*p, id.clone());
+        for (_, key) in reservations {
+            busy.insert(key, id.clone());
         }
         drop(busy);
         let run = Arc::new(Run {
@@ -347,11 +451,13 @@ impl Runs {
             script_id: meta.id.clone(),
             script_name: meta.name.clone(),
             phones: wanted.clone(),
+            phone_serials,
             started_ms: now_ms(),
             dir: dir.clone(),
             log: Arc::new(RunLog::new(&id, Some(&dir))),
             stop: Arc::new(AtomicBool::new(false)),
-            finished: Mutex::new(None),
+            stop_confirmed: AtomicBool::new(false),
+            finished: Arc::new(Mutex::new(None)),
         });
         active.insert(id.clone(), run.clone());
         drop(active);
@@ -367,7 +473,7 @@ impl Runs {
                 let guard = guard;
                 let started = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    me.execute_run(&r, &source, &args, only, timeout, &opts, started)
+                    me.execute_run(&r, &source, &args, only, timeout, &opts, started, backend)
                 }));
                 let report = result.unwrap_or_else(|_| {
                     let report = Report { status: "error".into(), tests: Vec::new(), top_level: None, error: Some("поток прогона аварийно завершился".into()), duration_ms: started.elapsed().as_millis() as u64 };
@@ -407,22 +513,31 @@ impl Runs {
         timeout: Duration,
         opts: &RunOptions,
         started: Instant,
+        backend: Arc<dyn Backend>,
     ) -> Report {
-        let recorders: Vec<_> = match opts.record_fps {
-            Some(fps) => {
-                r.phones.iter().map(|p| crate::record::start(self.backend.clone(), *p, fps, &r.dir)).collect()
+        let readiness = r.phones.iter().try_for_each(|&phone| {
+            if r.stop.load(Ordering::SeqCst) || started.elapsed() >= timeout {
+                return Err("прогон остановлен до настройки телефона".into());
             }
-            None => Vec::new(),
+            backend.prepare_run(phone, r.phone_serials.get(&phone).map(String::as_str))
+        });
+        let recorders: Vec<_> = match (&readiness, opts.record_fps) {
+            (Ok(()), Some(fps)) => {
+                r.phones.iter().map(|p| crate::record::start(backend.clone(), *p, fps, &r.dir)).collect()
+            }
+            _ => Vec::new(),
         };
         let recorders = Mutex::new(recorders);
         let (fin_backend, fin_dir, fin_phones, fin_opts) =
-            (self.backend.clone(), r.dir.clone(), r.phones.clone(), opts.clone());
+            (backend.clone(), r.dir.clone(), r.phones.clone(), opts.clone());
         let finalizer: crate::lua::Finalizer = Arc::new(move |sink| {
             for rec in recorders.lock().unwrap().drain(..) {
-                match rec.finish() {
-                    Ok(Some(path)) => sink
-                        .emit("log", json!({"level": "info", "text": format!("запись: {}", path.display())})),
-                    Ok(None) => {}
+                match rec.finish_segments() {
+                    Ok(paths) => {
+                        for path in paths {
+                            sink.emit("log", json!({"level": "info", "text": format!("запись: {}", path.display())}));
+                        }
+                    }
                     Err(e) => sink.emit("log", json!({"level": "warn", "text": format!("запись: {e}")})),
                 }
             }
@@ -449,29 +564,81 @@ impl Runs {
             check_url: opts.check_url.clone(),
         };
         let sink: Arc<dyn Sink> = r.log.clone();
-        let mut settings =
-            TemporarySettings { backend: self.backend.as_ref(), sink: r.log.as_ref(), restore: Vec::new() };
-        if opts.stay_awake {
+        let recovery = SettingRecovery {
+            farm: self.backend.clone(),
+            pinned: backend.clone(),
+            serials: r.phone_serials.clone(),
+            reconnect_until: Mutex::new(None),
+        };
+        let restores = self.restores.clone();
+        let restore_path = self.data.join("pending-settings.json");
+        let serials = r.phone_serials.clone();
+        let journal: JournalSetting = Arc::new({
+            let (restores, restore_path) = (restores.clone(), restore_path.clone());
+            move |phone, request| {
+                let Some(serial) = serials.get(&phone) else {
+                    return Err("для временной настройки нужен серийный номер телефона".into());
+                };
+                let mut pending = restores.lock().unwrap();
+                let mut next = pending.clone();
+                next.entry(serial.clone()).or_default().push_front(request.clone());
+                save_restores(&restore_path, &next)?;
+                *pending = next;
+                Ok(())
+            }
+        });
+        let restore: RestoreSetting = Arc::new(move |phone, request| {
+            let serial = recovery.serials.get(&phone).ok_or("нет серийного номера для восстановления")?;
+            if restores.lock().unwrap().get(serial).and_then(|queue| queue.front()) != Some(&request) {
+                return Err("ожидается восстановление более поздней настройки".into());
+            }
+            recovery.restore(phone, request)?;
+            remove_restore(&restore_path, &restores, serial)
+        });
+        let mut settings = TemporarySettings { restore: restore.clone(), pending: Vec::new() };
+        let check_running = || {
+            if r.stop.load(Ordering::SeqCst) {
+                Err("прогон остановлен".to_owned())
+            } else if started.elapsed() >= timeout {
+                Err("вышло время прогона".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let setup = readiness.and_then(|()| {
             for &phone in &r.phones {
-                settings.set(phone, "StayAwake", "stay_awake");
+                if opts.stay_awake {
+                    settings.set(backend.as_ref(), phone, "StayAwake", "stay_awake", &journal, started + timeout, &check_running)?;
+                }
+                let wanted = match &opts.wifi_during_run {
+                    WifiRun::Off => false,
+                    WifiRun::All => true,
+                    WifiRun::Serials(serials) => backend
+                        .phone(phone)
+                        .and_then(|p| p.serial)
+                        .is_some_and(|serial| serials.contains(&serial)),
+                };
+                if wanted {
+                    settings.set(backend.as_ref(), phone, "SetWifi", "wifi", &journal, started + timeout, &check_running)?;
+                }
             }
-        }
-        for &phone in &r.phones {
-            let wanted = match &opts.wifi_during_run {
-                WifiRun::Off => false,
-                WifiRun::All => true,
-                WifiRun::Serials(serials) => self
-                    .backend
-                    .phone(phone)
-                    .and_then(|p| p.serial)
-                    .is_some_and(|serial| serials.contains(&serial)),
-            };
-            if wanted {
-                settings.set(phone, "SetWifi", "wifi");
-            }
-        }
+            Ok(())
+        });
         cfg.timeout = Some(timeout.saturating_sub(started.elapsed()));
-        run_script(source, &r.script_name, &cfg, self.backend.clone(), sink, r.stop.clone())
+        let stopped_backend = backend.clone();
+        run_script_with_cleanup(source, &r.script_name, &cfg, backend, sink, r.stop.clone(), setup, journal, restore,
+            || {
+                let mut errors = settings.finish();
+                if r.stop.load(Ordering::SeqCst) {
+                    for &phone in &r.phones {
+                        if let Err(error) = stopped_backend.prepare_run(phone, r.phone_serials.get(&phone).map(String::as_str)) {
+                            errors.push(format!("не подтверждена остановка команд телефона {phone}: {error}"));
+                        }
+                    }
+                    r.stop_confirmed.store(errors.is_empty(), Ordering::Release);
+                }
+                errors
+            })
     }
 
     /// Просит остановить прогон. `false`, если такого нет или он закончился.
@@ -516,45 +683,138 @@ impl Runs {
     }
 }
 
-struct TemporarySettings<'a> {
-    backend: &'a dyn Backend,
-    sink: &'a dyn Sink,
-    restore: Vec<(u32, Value)>,
+fn save_restores(path: &Path, pending: &HashMap<String, std::collections::VecDeque<Value>>) -> Result<(), String> {
+    use std::io::Write;
+    let temp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
+    (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    })().map_err(|error| format!("не удалось сохранить очередь восстановления: {error}"))
 }
 
-impl TemporarySettings<'_> {
-    fn set(&mut self, phone: u32, op: &str, setting: &str) {
-        match self.backend.device(phone, json!({"op": op, "on": true})) {
-            Ok(result) => {
-                let request = if let Some(previous) = result.get("previous_setting") {
-                    Some(json!({"op": "RestoreRunSetting", "setting": setting, "previous": previous,
-                                "enabled": result["previous_enabled"]}))
-                } else if result["previous"] == "0" || result["previous"] == false {
-                    // Совместимость с фермой v1 без RestoreRunSetting.
-                    Some(json!({"op": op, "on": false}))
-                } else {
-                    None
-                };
-                if let Some(request) = request {
-                    self.restore.push((phone, request));
+fn remove_restore(
+    path: &Path,
+    restores: &Mutex<HashMap<String, std::collections::VecDeque<Value>>>,
+    serial: &str,
+) -> Result<(), String> {
+    let mut pending = restores.lock().unwrap();
+    let mut next = pending.clone();
+    if let Some(queue) = next.get_mut(serial) {
+        queue.pop_front();
+        if queue.is_empty() {
+            next.remove(serial);
+        }
+    }
+    save_restores(path, &next)?;
+    *pending = next;
+    Ok(())
+}
+
+struct SettingRecovery {
+    farm: Arc<dyn Backend>,
+    pinned: Arc<dyn Backend>,
+    serials: HashMap<u32, String>,
+    reconnect_until: Mutex<Option<Instant>>,
+}
+
+impl SettingRecovery {
+    fn restore(&self, phone: u32, request: Value) -> Result<(), String> {
+        let serial = self.serials.get(&phone);
+        let same_phone = serial.is_none_or(|serial| {
+            self.pinned.phone(phone).and_then(|info| info.serial).as_ref() == Some(serial)
+        });
+        let mut last_error = "исходное соединение с телефоном недоступно".to_string();
+        if self.pinned.is_available() && same_phone {
+            match self.pinned.device(phone, request.clone()) {
+                Ok(_) => return Ok(()),
+                Err(error) => last_error = error,
+            }
+        }
+        let Some(serial) = serial else { return Err(last_error) };
+        let end = *self.reconnect_until.lock().unwrap()
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(last_error);
+            }
+            std::thread::sleep(left.min(Duration::from_millis(250)));
+            if Instant::now() >= end {
+                return Err(last_error);
+            }
+            if let Ok(connection) = self.farm.pin_for_run() {
+                let backend = connection.as_ref().unwrap_or(&self.pinned);
+                if !backend.is_available() {
+                    continue;
+                }
+                let phones = backend.phones();
+                let mut matching = phones.iter().filter(|info| info.serial.as_ref() == Some(serial));
+                if let (Some(info), None) = (matching.next(), matching.next()) {
+                    match backend.device(info.id, request.clone()) {
+                        Ok(_) => return Ok(()),
+                        Err(error) => last_error = error,
+                    }
                 }
             }
-            Err(e) => self
-                .sink
-                .emit("log", json!({"level": "warn", "text": format!("телефон {phone}: {setting}: {e}")})),
         }
     }
 }
 
-impl Drop for TemporarySettings<'_> {
+struct TemporarySettings {
+    restore: RestoreSetting,
+    pending: Vec<(u32, &'static str, Value)>,
+}
+
+impl TemporarySettings {
+    fn set(
+        &mut self,
+        backend: &dyn Backend,
+        phone: u32,
+        op: &str,
+        setting: &'static str,
+        journal: &JournalSetting,
+        deadline: Instant,
+        check_running: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        check_running()?;
+        let snapshot = backend.device(phone, json!({"op": "GetRunSetting", "setting": setting}))
+            .map_err(|e| format!("телефон {phone}: {setting}: {e}"))?;
+        let previous = snapshot.get("previous_setting").ok_or("демон не вернул исходную настройку")?;
+        check_running()?;
+        let request = json!({
+            "op": "RestoreRunSetting", "setting": setting, "previous": previous,
+            "enabled": snapshot["previous_enabled"], "scope": snapshot["scope"],
+        });
+        journal(phone, &request)?;
+        self.pending.push((phone, setting, request));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        backend.device_until(phone, json!({"op": op, "on": true, "pcdock_timeout_ms": remaining.as_millis() as u64}),
+            &|| check_running().is_err())
+            .map(|_| ()).map_err(|e| format!("телефон {phone}: {setting}: {e}"))
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        let restore = &self.restore;
+        self.pending.drain(..).rev().filter_map(|(phone, setting, request)| {
+            try_cleanup(|| restore(phone, request)).err()
+                .map(|error| format!("не удалось восстановить {setting} на телефоне {phone}: {error}"))
+        }).collect()
+    }
+}
+
+impl Drop for TemporarySettings {
     fn drop(&mut self) {
-        for (phone, request) in self.restore.drain(..).rev() {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.backend.device(phone, request)
-            }));
-            if let Ok(Err(e)) = result {
-                log::warn!("не удалось восстановить настройку телефона {phone}: {e}");
-            }
+        for error in self.finish() {
+            log::warn!("{error}");
         }
     }
 }

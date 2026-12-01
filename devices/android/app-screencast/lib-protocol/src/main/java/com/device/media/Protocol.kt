@@ -24,6 +24,7 @@ object Proto {
     const val T_SET_STREAM = 0x41
     const val T_WAKE = 0x42
     const val T_COMMAND = 0x43
+    const val T_ADB_INPUT = 0x44
     const val T_STATUS = 0x50
     const val T_COMMAND_RESULT = 0x51
     const val T_ERROR = 0x7F
@@ -31,6 +32,7 @@ object Proto {
     const val CAP_VIDEO_JPEG = 1 shl 0
     const val CAP_AUDIO_PCM = 1 shl 2
     const val CAP_ROTATION = 1 shl 4
+    const val CAP_ADB_INPUT_ACK = 1 shl 6
 
     const val CODEC_VIDEO_JPEG = 1
     const val CODEC_AUDIO_PCM_S16LE = 1
@@ -41,6 +43,7 @@ object Proto {
     const val STATUS_PROJECTION_STOPPED = 1
     const val STATUS_AUDIO_UNAVAILABLE = 2
     const val STATUS_INPUT_UNSUPPORTED = 3
+    const val STATUS_PROJECTION_STARTED = 4
 }
 
 class Packet(val type: Int, val flags: Int, val payload: ByteArray) {

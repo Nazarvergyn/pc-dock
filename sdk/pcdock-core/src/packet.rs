@@ -20,6 +20,7 @@ pub mod caps {
     pub const AUDIO_OPUS: u32 = 1 << 3;
     pub const ROTATION: u32 = 1 << 4;
     pub const INPUT_OVER_STREAM: u32 = 1 << 5;
+    pub const ADB_INPUT_ACK: u32 = 1 << 6;
 }
 
 /// Коды кодеков.
@@ -53,6 +54,8 @@ pub enum PacketType {
     Wake,
     /// Команда компаньону (хост → телефон): `u32 req`, затем JSON.
     Command,
+    /// Пакет HID-отчётов с подтверждением от ADB-сервера Android.
+    AdbInput,
     Status,
     /// Результат команды (телефон → хост): `u32 req`, `u8 ok`, JSON.
     CommandResult,
@@ -76,6 +79,7 @@ impl PacketType {
             0x41 => Self::SetStream,
             0x42 => Self::Wake,
             0x43 => Self::Command,
+            0x44 => Self::AdbInput,
             0x51 => Self::CommandResult,
             0x50 => Self::Status,
             0x7F => Self::Error,
@@ -97,6 +101,7 @@ impl PacketType {
             Self::SetStream => 0x41,
             Self::Wake => 0x42,
             Self::Command => 0x43,
+            Self::AdbInput => 0x44,
             Self::CommandResult => 0x51,
             Self::Status => 0x50,
             Self::Error => 0x7F,

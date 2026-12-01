@@ -33,6 +33,7 @@ interface HostLink {
     fun start()
     fun sendControl(bytes: ByteArray)
     fun offerVideo(bytes: ByteArray)
+    fun discardVideo()
     fun offerAudio(bytes: ByteArray)
     fun close(reason: String)
 }
@@ -97,6 +98,7 @@ class TcpLink private constructor(
     }
 
     override fun offerVideo(bytes: ByteArray) = outbox.offerVideo(bytes)
+    override fun discardVideo() = outbox.discardVideo()
     override fun offerAudio(bytes: ByteArray) = outbox.offerAudio(bytes)
 
     override fun close(reason: String) {

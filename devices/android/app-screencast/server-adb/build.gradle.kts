@@ -17,14 +17,6 @@ android {
         versionName = (findProperty("pcdockVersion") as String?) ?: "0.1.0-alpha.4"
     }
 
-    buildTypes {
-        release {
-            isMinifyEnabled = false
-            if (!System.getenv("PCDOCK_KEYSTORE").isNullOrEmpty()) signingConfig = signingConfigs.getByName("release")
-        }
-    }
-
-
     // Подпись релиза: ключ берётся из переменных окружения (в репозитории ключей нет). Без них release собирается
     // без подписи, а debug подписывается отладочным ключом.
     val keystore = System.getenv("PCDOCK_KEYSTORE")?.takeIf { it.isNotEmpty() }
@@ -38,6 +30,14 @@ android {
             }
         }
     }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            if (!System.getenv("PCDOCK_KEYSTORE").isNullOrEmpty()) signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -100,12 +100,15 @@ end
 
 -- Ждать выход в сеть (до `timeout` секунд). Возвращает сведения о сети или nil. Если у прогона задан `check_url`,
 -- сеть считается рабочей, когда по нему получен внешний адрес (`public_ip` в ответе).
-function wait_online(p, timeout)
+function wait_online(p, timeout, mobile)
   local deadline = now() + (timeout or 30)
   repeat
-    local ok, n = pcall(function() return p:network() end)
+    local ok, n = pcall(function()
+      if mobile then return p:mobile_network(math.max(0, deadline - now())) end
+      return p:network()
+    end)
     if ok and n and n.online then
-      if not check_url then return n end
+      if mobile or not check_url then return n end
       -- Свой адрес проверки (check_url прогона): сеть есть, когда по нему отвечает внешний адрес.
       local ok2, ip = pcall(function() return p:public_ip() end)
       if ok2 and ip ~= "" then
@@ -113,7 +116,7 @@ function wait_online(p, timeout)
         return n
       end
     end
-    sleep(1)
+    sleep(math.max(0, math.min(1, deadline - now())))
   until now() >= deadline
   return nil
 end
@@ -123,20 +126,23 @@ end
 function net_restart(p, opts)
   opts = opts or {}
   local method = opts.method or "mobile_data"
-  local before = wait_online(p, 5)
-  local old_ip = before and before.local_ip
-  local result = {attempts = 0, old_ip = old_ip}
-  for i = 1, opts.attempts or 3 do
-    result.attempts = i
-    if method == "airplane" then p:airplane(true) else p:mobile_data(false) end
-    sleep(opts.off_time or 3)
-    if method == "airplane" then p:airplane(false) else p:mobile_data(true) end
-    local n = wait_online(p, opts.online_timeout or 45)
-    if n then
-      result.new_ip = n.local_ip
-      result.changed = (old_ip ~= nil and n.local_ip ~= old_ip)
-      if result.changed or not opts.require_new_ip then return result end
+  local mobile = method == "mobile_data"
+  return p:with_network_setting(method, function()
+    local before = wait_online(p, 5, mobile)
+    local old_ip = before and before.local_ip
+    local result = {attempts = 0, old_ip = old_ip}
+    for i = 1, opts.attempts or 3 do
+      result.attempts = i
+      if method == "airplane" then p:airplane(true) else p:mobile_data(false) end
+      sleep(opts.off_time or 3)
+      if method == "airplane" then p:airplane(false) else p:mobile_data(true) end
+      local n = wait_online(p, opts.online_timeout or 45, mobile)
+      if n then
+        result.new_ip = n.local_ip
+        result.changed = (old_ip ~= nil and n.local_ip ~= nil and n.local_ip ~= old_ip)
+        if result.changed or not opts.require_new_ip then return result end
+      end
     end
-  end
-  return nil, result
+    return nil, result
+  end)
 end

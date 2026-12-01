@@ -10,6 +10,27 @@ use pcdock_autod::runs::Runs;
 use pcdock_autod::service;
 use pcdock_autod::store::ScriptStore;
 
+fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let lock = options.open(dir.join(".pcdock-autod.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // Дескриптор остаётся открыт до остановки демона. Файл блокировки не удаляется.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(lock)
+}
+
 /// Демон автоматизации PC Dock.
 #[derive(Debug, Parser)]
 #[command(name = "pcdock-autod", version)]
@@ -118,6 +139,13 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let _data_lock = match lock_data_dir(&args.data) {
+        Ok(lock) => lock,
+        Err(error) => {
+            log::error!("не удалось заблокировать папку данных {}: {error}", args.data.display());
+            std::process::exit(2);
+        }
+    };
     let store = match ScriptStore::open(&args.data) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -163,11 +191,15 @@ fn main() {
     }
     let (stop_scheduler, scheduler_worker) = scheduler.spawn(std::time::Duration::from_secs(5));
 
+    let mut listening = false;
     if !args.no_tcp {
         match args.tcp.as_deref().unwrap_or("") {
             "" => {}
             addr => match hub.run_tcp(addr) {
-                Ok(bound) => log::info!("TCP: {bound}"),
+                Ok(bound) => {
+                    listening = true;
+                    log::info!("TCP: {bound}");
+                }
                 Err(e) => log::error!("TCP {addr} не встал: {e}"),
             },
         }
@@ -176,7 +208,10 @@ fn main() {
         match args.ws.as_deref().unwrap_or("") {
             "" => {}
             addr => match hub.run_ws(addr) {
-                Ok(bound) => log::info!("WS: {bound}"),
+                Ok(bound) => {
+                    listening = true;
+                    log::info!("WS: {bound}");
+                }
                 Err(e) => log::error!("WS {addr} не встал: {e}"),
             },
         }
@@ -185,11 +220,19 @@ fn main() {
         match args.local.as_deref().unwrap_or("") {
             "" => {}
             name => match hub.run_local(name) {
-                Ok(()) => log::info!("local: {name}"),
+                Ok(()) => {
+                    listening = true;
+                    log::info!("local: {name}");
+                }
                 Err(e) => log::error!("local {name} не встал: {e}"),
             },
         }
     }
+    if !listening {
+        log::error!("ни один клиентский интерфейс не запущен");
+        std::process::exit(2);
+    }
+
     log::info!("pcdock-autod работает, данные: {}", args.data.display());
 
     let _ = stop_rx.recv();

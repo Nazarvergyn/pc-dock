@@ -43,6 +43,7 @@ fn execute(config: &Args, file: &Path, name: &str, args: &Value, phones: &[u32])
         .filter(|token| !token.is_empty());
     let backend = ReconnectBackend::start(target, token, config.frame_fps);
     let data = config.data.join("one-shot");
+    let _lock = crate::lock_data_dir(&data).map_err(|error| format!("{}: {error}", data.display()))?;
     let store = Arc::new(ScriptStore::open(&data).map_err(|e| e.to_string())?);
     let runs = Runs::new_with_limits(
         &data,

@@ -54,6 +54,8 @@ pub enum ClientMsg {
         size: u64,
         #[serde(default)]
         media: bool,
+        #[serde(default)]
+        paced: bool,
     },
     /// Прочитать файл с телефона: после `FileInfo` сервер шлёт данные пакетами типа 3, затем `FileDone`.
     FileGet {
@@ -74,6 +76,8 @@ pub enum ClientMsg {
     FileCancel {
         transfer: u32,
     },
+    /// Отмена передачи по id исходного запроса, если её номер ещё неизвестен.
+    FileCancelRequest { request: u64 },
     /// Сведения о телефоне (модель, Android, ABI, экран). Ответ: `DeviceResult`.
     DeviceInfo {
         phone: u32,
@@ -217,12 +221,16 @@ pub enum ClientMsg {
         phone: u32,
         on: bool,
     },
+    SyncRunSettings { phone: u32 },
+    GetRunSetting { phone: u32, setting: String },
     /// Восстановить настройку, временно изменённую автоматизацией.
     RestoreRunSetting {
         phone: u32,
         setting: String,
         previous: Option<u8>,
         enabled: Option<bool>,
+        #[serde(default)]
+        scope: Option<String>,
     },
     /// Правила выбора пути на ходу. `prefer`: `usb`/`adb`/`serial` предпочесть, `auto` сбросить; с `serial` для одного
     /// телефона. `fallback_secs`: через сколько секунд пробовать другой путь (0: не переключаться); `scan_secs`: период поиска.
@@ -306,6 +314,7 @@ pub enum ClientMsg {
     /// Состояние демона: версия, протокол, телефоны. Ответ `Health`.
     Health {},
     /// Выход в сеть (`online`), локальный адрес и интерфейс.
+    MobileNetworkInfo { phone: u32, subscription: i32, url: Option<String> },
     NetworkInfo {
         phone: u32,
     },
@@ -319,6 +328,8 @@ pub enum ClientMsg {
         phone: u32,
         on: bool,
     },
+    /// Изменение мобильных данных для подписки, сохранённой в начале операции.
+    SetMobileDataScoped { phone: u32, subscription: i32, on: bool },
     /// Не давать экрану гаснуть (при выключении вернуть прежнее значение из ответа `previous`).
     StayAwake {
         phone: u32,

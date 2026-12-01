@@ -279,6 +279,16 @@ impl<S: Read + Write + Send> PhoneLink for StreamLink<S> {
         r.map_err(LinkError::Fatal)
     }
 
+    fn input_confirmed(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        if matches!(cmd, InputCmd::RequestFrame | InputCmd::Wake | InputCmd::Command { .. } | InputCmd::SetStream { .. })
+            && self.session.state() != pcdock_core::session::State::Active
+        {
+            return Err(LinkError::Fatal("сессия телефона ещё не готова".into()));
+        }
+        self.input(cmd)?;
+        self.flush().map_err(|e| self.lost(e.to_string()))
+    }
+
     fn shutdown(&mut self) {
         self.session.close();
         self.stream = None;

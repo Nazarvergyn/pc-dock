@@ -4,9 +4,10 @@
 //! Потоки, транспорты и ретраи внутри, снаружи их не видно. Sans-IO реестр сессий
 //! (`Farm`) живёт рядом и нужен тем, кто приносит ввод-вывод сам.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use pcdock_core::session::{Event, MAX_COMMAND_BYTES};
 
 /// Код STATUS «проекция остановлена» (PROTOCOL.md): приложение живо, захвата экрана нет.
 const STATUS_PROJECTION_STOPPED: u16 = 1;
+const STATUS_PROJECTION_STARTED: u16 = 4;
 
 /// Кадр с номером. Номер растёт на каждый кадр трубки: клиент сокетов
 /// видит пропуск при заторе.
@@ -120,24 +122,78 @@ const INPUT_QUEUE: usize = 128;
 const INITIAL_INPUT_AGE: Duration = Duration::from_secs(1);
 const STREAM_QUEUE: usize = 16;
 
-type WorkerEvent = (Arc<AtomicBool>, FarmEvent);
+const EVENT_QUEUE: usize = 256;
+// Ячейки под события управления остаются свободны даже при непрерывном потоке кадров.
+const EVENT_CLASS_QUEUE: usize = EVENT_QUEUE / 2;
+const EVENT_CLASS_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct QueueBudget {
+    entries: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+#[derive(Default, Clone)]
+struct EventBudgets {
+    media: Arc<QueueBudget>,
+    control: Arc<QueueBudget>,
+}
+
+struct EventPermit {
+    budget: Arc<QueueBudget>,
+    bytes: usize,
+}
+
+impl EventPermit {
+    fn acquire(budget: &Arc<QueueBudget>, bytes: usize) -> Option<Self> {
+        budget.entries.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < EVENT_CLASS_QUEUE).then_some(n + 1)
+        }).ok()?;
+        if budget.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (bytes <= EVENT_CLASS_BYTES - n).then_some(n + bytes)
+        }).is_err() {
+            budget.entries.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self { budget: budget.clone(), bytes })
+    }
+}
+
+impl Drop for EventPermit {
+    fn drop(&mut self) {
+        self.budget.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget.entries.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+type WorkerEvent = (Arc<AtomicBool>, FarmEvent, EventPermit);
+
+struct QueuedInput {
+    queued: Instant,
+    cmd: InputCmd,
+    confirmation: Option<(Instant, SyncSender<Result<(), String>>)>,
+}
 
 /// События действующих воркеров. При замене канала пакеты от прежнего воркера пропускаются.
 pub struct FarmEvents(Receiver<WorkerEvent>);
 
 impl FarmEvents {
-    pub fn try_recv(&self) -> Result<FarmEvent, mpsc::TryRecvError> {
+    fn try_next(&self) -> Result<(FarmEvent, EventPermit), mpsc::TryRecvError> {
         loop {
-            let (stopped, event) = self.0.try_recv()?;
+            let (stopped, event, permit) = self.0.try_recv()?;
             if !stopped.load(Ordering::Acquire) {
-                return Ok(event);
+                return Ok((event, permit));
             }
         }
     }
 
+    pub fn try_recv(&self) -> Result<FarmEvent, mpsc::TryRecvError> {
+        self.try_next().map(|(event, _)| event)
+    }
+
     pub fn recv(&self) -> Result<FarmEvent, mpsc::RecvError> {
         loop {
-            let (stopped, event) = self.0.recv()?;
+            let (stopped, event, _permit) = self.0.recv()?;
             if !stopped.load(Ordering::Acquire) {
                 return Ok(event);
             }
@@ -147,7 +203,7 @@ impl FarmEvents {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<FarmEvent, mpsc::RecvTimeoutError> {
         let started = Instant::now();
         loop {
-            let (stopped, event) = self.0.recv_timeout(timeout.saturating_sub(started.elapsed()))?;
+            let (stopped, event, _permit) = self.0.recv_timeout(timeout.saturating_sub(started.elapsed()))?;
             if !stopped.load(Ordering::Acquire) {
                 return Ok(event);
             }
@@ -164,7 +220,7 @@ impl FarmEvents {
 }
 
 struct Worker {
-    cmd_tx: SyncSender<(Instant, InputCmd)>,
+    cmd_tx: SyncSender<QueuedInput>,
     stream: Arc<Mutex<VecDeque<InputCmd>>>,
     stopped: Arc<AtomicBool>,
     handle: JoinHandle<()>,
@@ -209,13 +265,14 @@ struct Slot {
     meta: PhoneInfo,
     watching: bool,
     last_frame: Option<CachedFrame>,
-    frame_seq: u64,
 }
 
 /// Демон. Не потокобезопасен сам: держите в одном потоке-владельце.
 pub struct Farm {
     slots: HashMap<PhoneId, Slot>,
-    ev_tx: Sender<WorkerEvent>,
+    ev_tx: SyncSender<WorkerEvent>,
+    event_budgets: EventBudgets,
+    frame_sequences: HashMap<PhoneId, Arc<AtomicU64>>,
     ev_rx: FarmEvents,
     link_gates: HashMap<PhoneId, Weak<Mutex<()>>>,
     retiring: Vec<JoinHandle<()>>,
@@ -408,10 +465,12 @@ struct Auto {
 
 impl Farm {
     pub fn new() -> Self {
-        let (ev_tx, ev_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::sync_channel(EVENT_QUEUE);
         Self {
             slots: HashMap::new(),
             ev_tx,
+            event_budgets: EventBudgets::default(),
+            frame_sequences: HashMap::new(),
             ev_rx: FarmEvents(ev_rx),
             link_gates: HashMap::new(),
             retiring: Vec::new(),
@@ -437,6 +496,8 @@ impl Farm {
         }
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(INPUT_QUEUE);
         let ev_tx = self.ev_tx.clone();
+        let event_budgets = self.event_budgets.clone();
+        let frame_sequence = self.frame_sequences.entry(id).or_default().clone();
         let gate = self.link_gates.get(&id).and_then(Weak::upgrade).unwrap_or_default();
         self.link_gates.insert(id, Arc::downgrade(&gate));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -455,7 +516,7 @@ impl Farm {
                         Err(TryLockError::WouldBlock) => thread::park_timeout(Duration::from_millis(10)),
                     }
                 };
-                worker_loop(id, link, cmd_rx, worker_stream, &worker_stopped, ev_tx);
+                worker_loop(id, link, cmd_rx, worker_stream, &worker_stopped, ev_tx, event_budgets, frame_sequence);
             })
             .map_err(|e| format!("не встал поток трубки {id}: {e}"))?;
         self.slots.insert(
@@ -474,7 +535,6 @@ impl Farm {
                 },
                 watching: false,
                 last_frame: None,
-                frame_seq: 0,
             },
         );
         Ok(())
@@ -515,13 +575,34 @@ impl Farm {
 
     /// Положить команду ввода в очередь трубки. Нет трубки = ошибка.
     pub fn command(&self, id: PhoneId, cmd: InputCmd) -> Result<(), String> {
+        self.queue_input(id, cmd, None)
+    }
+
+    /// Подтверждение от воркера после передачи команды транспорту.
+    pub fn command_confirmed(
+        &self,
+        id: PhoneId,
+        cmd: InputCmd,
+        deadline: Instant,
+    ) -> Result<Receiver<Result<(), String>>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queue_input(id, cmd, Some((deadline, tx)))?;
+        Ok(rx)
+    }
+
+    fn queue_input(
+        &self,
+        id: PhoneId,
+        cmd: InputCmd,
+        confirmation: Option<(Instant, SyncSender<Result<(), String>>)>,
+    ) -> Result<(), String> {
         let slot = self.slots.get(&id).ok_or_else(|| format!("нет трубки {id}"))?;
         if let InputCmd::Command { body, .. } = &cmd {
             if body.len() > MAX_COMMAND_BYTES {
                 return Err(format!("команда компаньону превышает {MAX_COMMAND_BYTES} байт"));
             }
         }
-        if matches!(cmd, InputCmd::SetStream { .. }) {
+        if confirmation.is_none() && matches!(cmd, InputCmd::SetStream { .. }) {
             let mut stream = slot.worker.stream.lock().unwrap();
             if stream.len() == STREAM_QUEUE {
                 stream.pop_back();
@@ -529,7 +610,7 @@ impl Farm {
             stream.push_back(cmd);
             return Ok(());
         }
-        slot.worker.cmd_tx.try_send((Instant::now(), cmd)).map_err(|err| match err {
+        slot.worker.cmd_tx.try_send(QueuedInput { queued: Instant::now(), cmd, confirmation }).map_err(|err| match err {
             TrySendError::Full(_) => format!("busy: очередь ввода трубки {id} заполнена"),
             TrySendError::Disconnected(_) => format!("поток трубки {id} мёртв"),
         })
@@ -610,6 +691,9 @@ impl Farm {
             match (serial, prefer) {
                 (Some(sn), Some(Some(t))) => {
                     auto.cfg.prefer.insert(sn.to_string(), t);
+                    if let Some(tracked) = auto.tracked.get_mut(&format!("serial:{sn}")) {
+                        tracked.tried.retain(|&failed| failed != t);
+                    }
                 }
                 (Some(sn), Some(None)) => {
                     auto.cfg.prefer.remove(sn);
@@ -677,6 +761,9 @@ impl Farm {
             if slot.state != state {
                 slot.state = state;
                 slot.meta.state = state;
+                if state != PhoneState::Ready {
+                    slot.last_frame = None;
+                }
                 out.push(FarmEvent::State {
                     phone,
                     state,
@@ -761,6 +848,8 @@ impl Farm {
                             let _ = self.remove_phone(id);
                             if self.add_phone(id, Box::new(ParkedLink(issue))).is_ok() {
                                 t.parked = Some(issue);
+                                t.transport = best.transport;
+                                self.note_found(id, best.transport, &best.address, &best.serial);
                                 self.set_state(id, issue.state(), out);
                             }
                         }
@@ -774,6 +863,13 @@ impl Farm {
                                 if self.add_phone(id, link).is_ok() {
                                     t.parked = None;
                                     t.transport = best.transport;
+                                    self.note_found(id, best.transport, &best.address, &best.serial);
+                                    out.push(FarmEvent::Appeared {
+                                        phone: id,
+                                        transport: best.transport,
+                                        address: best.address.clone(),
+                                        serial: best.serial.clone(),
+                                    });
                                 }
                             }
                             Err(e) => out.push(FarmEvent::Warning { phone: id, detail: e }),
@@ -821,7 +917,12 @@ impl Farm {
                         _ => t.failing_since = None,
                     }
                     let still_there = group.iter().any(|s| s.transport == t.transport && s.issue.is_none());
-                    if still_there {
+                    let preferred = best.serial.as_ref().and_then(|serial| auto.cfg.prefer.get(serial));
+                    let switch_to_preferred = best.issue.is_none()
+                        && preferred == Some(&best.transport)
+                        && best.transport != t.transport
+                        && !t.tried.contains(&best.transport);
+                    if still_there && !switch_to_preferred {
                         continue;
                     }
                     // Прежний путь пропал, а другой есть: переводим телефон на него под тем же номером.
@@ -917,7 +1018,10 @@ impl Farm {
         self.link_gates.retain(|_, gate| gate.strong_count() > 0);
         let mut out = Vec::new();
         self.run_discovery(false, &mut out);
-        while let Ok(ev) = self.ev_rx.try_recv() {
+        let mut permits = Vec::new();
+        for _ in 0..EVENT_QUEUE {
+            let Ok((ev, permit)) = self.ev_rx.try_next() else { break };
+            permits.push(permit);
             let phone = match &ev {
                 FarmEvent::Connected { phone, .. }
                 | FarmEvent::Display { phone, .. }
@@ -962,9 +1066,7 @@ impl Farm {
                 FarmEvent::Status { code, .. } if *code == STATUS_PROJECTION_STOPPED => {
                     self.set_state(phone, PhoneState::NeedsPermission, &mut out)
                 }
-                FarmEvent::Video { .. }
-                    if self.slots.get(&phone).is_some_and(|s| s.state == PhoneState::NeedsPermission) =>
-                {
+                FarmEvent::Status { code, .. } if *code == STATUS_PROJECTION_STARTED => {
                     self.set_state(phone, PhoneState::Ready, &mut out)
                 }
                 FarmEvent::LinkDown { .. } | FarmEvent::Disconnected { .. } => {
@@ -998,12 +1100,14 @@ impl Farm {
             match ev {
                 FarmEvent::Video { frame, .. } => {
                     if let Some(slot) = self.slots.get_mut(&phone) {
-                        slot.frame_seq += 1;
-                        let mut cached = frame;
-                        cached.seq = slot.frame_seq;
-                        slot.last_frame = Some(cached.clone());
+                        if slot.state != PhoneState::Ready {
+                            continue;
+                        }
                         if watching {
-                            out.push(FarmEvent::Video { phone, frame: cached });
+                            slot.last_frame = Some(frame.clone());
+                            out.push(FarmEvent::Video { phone, frame });
+                        } else {
+                            slot.last_frame = Some(frame);
                         }
                     }
                 }
@@ -1029,24 +1133,65 @@ impl Drop for Farm {
 fn worker_loop(
     id: PhoneId,
     mut link: Box<dyn PhoneLink>,
-    cmd_rx: Receiver<(Instant, InputCmd)>,
+    cmd_rx: Receiver<QueuedInput>,
     stream: Arc<Mutex<VecDeque<InputCmd>>>,
     stopped: &Arc<AtomicBool>,
-    ev_tx: Sender<WorkerEvent>,
+    ev_tx: SyncSender<WorkerEvent>,
+    event_budgets: EventBudgets,
+    frame_sequence: Arc<AtomicU64>,
 ) {
-    let send = |ev: FarmEvent| {
-        if !stopped.load(Ordering::Acquire) {
-            let _ = ev_tx.send((stopped.clone(), ev));
+    let send = |mut ev: FarmEvent| {
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let (bytes, lossy) = match &mut ev {
+            FarmEvent::Video { frame, .. } => {
+                frame.seq = frame_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                (frame.data.len(), true)
+            }
+            FarmEvent::Audio { data, .. } => (data.len(), true),
+            FarmEvent::CommandResult { body, .. } => (body.len(), false),
+            FarmEvent::Connected { name, .. } => (name.len(), false),
+            FarmEvent::Disconnected { reason, .. } => (reason.len(), false),
+            FarmEvent::Status { detail, .. } | FarmEvent::State { detail, .. }
+            | FarmEvent::Malformed { detail, .. } | FarmEvent::Warning { detail, .. }
+            | FarmEvent::LinkDown { detail, .. } => (detail.len(), false),
+            _ => (0, false),
+        };
+        let budget = if lossy { &event_budgets.media } else { &event_budgets.control };
+        if bytes > EVENT_CLASS_BYTES {
+            return;
+        }
+        let permit = loop {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(permit) = EventPermit::acquire(budget, bytes) {
+                break permit;
+            }
+            if lossy {
+                return;
+            }
+            thread::park_timeout(Duration::from_millis(1));
+        };
+        let mut item = (stopped.clone(), ev, permit);
+        while !stopped.load(Ordering::Acquire) {
+            match ev_tx.try_send(item) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Full(_)) if lossy => break,
+                Err(TrySendError::Full(full)) => item = full,
+            }
+            thread::park_timeout(Duration::from_millis(1));
         }
     };
     // Одну и ту же причину не повторяем каждую секунду: сообщаем, когда она сменилась.
-    let mut last_problem: Option<String> = None;
-    let mut report = |err: LinkError| {
+    let last_problem = RefCell::new(None::<String>);
+    let report = |err: LinkError| {
         let key = err.to_string();
-        if last_problem.as_deref() == Some(key.as_str()) {
+        if last_problem.borrow().as_deref() == Some(key.as_str()) {
             return;
         }
-        last_problem = Some(key);
+        *last_problem.borrow_mut() = Some(key);
         match err {
             LinkError::Gone(detail) => send(FarmEvent::LinkDown { phone: id, detail }),
             LinkError::Fatal(detail) => send(FarmEvent::Warning { phone: id, detail }),
@@ -1079,19 +1224,45 @@ fn worker_loop(
             break;
         }
         let pending_stream = stream.lock().unwrap().pop_front();
-        let pending_input = cmd_rx.try_recv().ok().and_then(|(queued, cmd)| {
-            (input_cutoff.is_none_or(|cutoff| queued >= cutoff)
-                || matches!(cmd, InputCmd::DeviceEnable { .. }))
-            .then_some(cmd)
-        });
-        for cmd in pending_stream.into_iter().chain(pending_input) {
+        if let Some(cmd) = pending_stream {
             if let Err(e) = link.input(&cmd) {
                 send(FarmEvent::Warning { phone: id, detail: format!("ввод отклонён: {e}") });
             }
         }
+        if let Ok(QueuedInput { queued, cmd, confirmation }) = cmd_rx.try_recv() {
+            let expired = confirmation.as_ref().is_some_and(|(end, _)| Instant::now() >= *end);
+            let stale = input_cutoff.is_some_and(|cutoff| queued < cutoff)
+                && !matches!(cmd, InputCmd::DeviceEnable { .. });
+            let result = if expired || stale {
+                Err(LinkError::Fatal("команда ввода устарела".into()))
+            } else if confirmation.is_some() {
+                link.input_confirmed(&cmd)
+            } else {
+                link.input(&cmd)
+            };
+            if let Some((_, tx)) = confirmation {
+                let _ = tx.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            }
+            match result {
+                Err(e @ (LinkError::Gone(_) | LinkError::Blocked(_, _))) => {
+                    reconnecting = true;
+                    report(e);
+                }
+                Err(e) if !expired && !stale => {
+                    send(FarmEvent::Warning { phone: id, detail: format!("ввод отклонён: {e}") });
+                }
+                _ => {}
+            }
+        }
+        if !link.is_connected() {
+            continue;
+        }
         match link.poll() {
             Ok(events) => {
                 for ev in events {
+                    if matches!(ev, Event::Connected { .. }) {
+                        last_problem.replace(None);
+                    }
                     reconnecting |= matches!(ev, Event::Disconnected(_));
                     send(map_event(id, ev));
                 }
@@ -1520,6 +1691,10 @@ mod tests {
             hello(),
             Event::Status(pcdock_core::packet::Status { code: 1, detail: "projection stopped".into() }),
             video(3),
+            Event::Status(pcdock_core::packet::Status {
+                code: STATUS_PROJECTION_STARTED,
+                detail: "projection started".into(),
+            }),
         ]);
         d.add_phone(5, Box::new(l)).unwrap();
         assert_eq!(d.state(5).unwrap(), PhoneState::Connecting);
@@ -1832,7 +2007,7 @@ mod tests {
 
     #[test]
     fn hotplug_event_triggers_a_scan_before_the_interval() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         let seen = Arc::new(Mutex::new(Vec::new()));
         let changed = Arc::new(AtomicBool::new(false));
         let scans = Arc::new(AtomicUsize::new(0));

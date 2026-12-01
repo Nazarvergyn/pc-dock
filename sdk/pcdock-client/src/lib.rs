@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use interprocess::local_socket::{traits::Stream as _, GenericNamespaced, Stream as LocalStream, ToNsName};
 use interprocess::TryClone;
@@ -117,11 +117,125 @@ impl VideoFrame {
 /// Бинарный пакет сервера: тип и нагрузка.
 pub type Binary = (u8, Vec<u8>);
 
-type Pending = Arc<Mutex<HashMap<u64, SyncSender<Value>>>>;
+/// Сообщения соединения в порядке доставки, без ответов на запросы.
+pub enum Received {
+    Event(Value),
+    Binary(u8, Vec<u8>),
+    Closed,
+}
+
+type ReceiveHandler = Arc<dyn Fn(Received) + Send + Sync>;
+
+// Оба ограничения применяются до доставки в очереди SDK.
+const JSON_INBOX_PACKETS: usize = 16;
+const BINARY_INBOX_PACKETS: usize = 4;
+
+struct TcpWriter(TcpStream);
+
+impl Write for TcpWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Drop for TcpWriter {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(unix)]
+struct UnixWriter(LocalStream);
+
+#[cfg(unix)]
+impl Write for UnixWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixWriter {
+    fn drop(&mut self) {
+        let LocalStream::UdSocket(socket) = &self.0;
+        let _ = socket.inner().shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(windows)]
+struct PipeReader(LocalStream, Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(windows)]
+impl Read for PipeReader {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        const ERROR_NO_DATA: i32 = 232;
+        while !self.1.load(Ordering::Acquire) {
+            match self.0.read(data) {
+                Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA) || e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(windows)]
+struct PipeWriter(LocalStream, Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(windows)]
+impl Write for PipeWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn write_all(&mut self, mut data: &[u8]) -> std::io::Result<()> {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !data.is_empty() {
+            if std::time::Instant::now() >= end {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            match self.write(data) {
+                Ok(0) => thread::sleep(Duration::from_millis(5)),
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeWriter {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Release);
+    }
+}
+
+type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+type ReplyHandler = Box<dyn FnOnce(&Value) + Send>;
+type Pending = Arc<Mutex<HashMap<u64, (SyncSender<Value>, Option<ReplyHandler>)>>>;
 
 struct Inner {
-    write: Mutex<Box<dyn Write + Send>>,
+    write: Writer,
     pending: Pending,
+    receive: Arc<Mutex<Option<ReceiveHandler>>>,
     next_id: AtomicU64,
     hello: Value,
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -133,6 +247,7 @@ pub struct Client {
     inner: Arc<Inner>,
     events: Arc<Mutex<Option<Receiver<Value>>>>,
     binary: Arc<Mutex<Option<Receiver<Binary>>>>,
+    event_reader: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Client {
@@ -140,29 +255,52 @@ impl Client {
     pub fn connect_tcp(addr: &str, token: Option<&str>) -> Result<Self, Error> {
         let stream = TcpStream::connect(addr).map_err(|e| Error::Io(e.to_string()))?;
         let _ = stream.set_nodelay(true);
-        let reader = stream.try_clone().map_err(|e| Error::Io(e.to_string()))?;
-        Self::start(Box::new(reader), Box::new(stream), token)
+        stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(|e| Error::Io(e.to_string()))?;
+        let mut reader = stream.try_clone().map_err(|e| Error::Io(e.to_string()))?;
+        let hello = read_hello(|remaining, bytes| {
+            reader.set_read_timeout(Some(remaining))?;
+            reader.read(bytes)
+        })?;
+        reader.set_read_timeout(None).map_err(|e| Error::Io(e.to_string()))?;
+        Self::start(Box::new(reader), Box::new(TcpWriter(stream)), hello, token)
     }
 
     /// Подключается к локальной трубе (имя как у `pcdockd --local`).
     pub fn connect_local(name: &str, token: Option<&str>) -> Result<Self, Error> {
         let ns = name.to_ns_name::<GenericNamespaced>().map_err(|e| Error::Io(format!("{e:?}")))?;
         let stream = LocalStream::connect(ns).map_err(|e| Error::Io(e.to_string()))?;
-        let reader = stream.try_clone().map_err(|e| Error::Io(e.to_string()))?;
-        Self::start(Box::new(reader), Box::new(stream), token)
+        #[cfg(windows)]
+        stream.set_nonblocking(true).map_err(|e| Error::Io(e.to_string()))?;
+        #[cfg(unix)]
+        stream.set_send_timeout(Some(Duration::from_secs(5))).map_err(|e| Error::Io(e.to_string()))?;
+        let mut reader = stream.try_clone().map_err(|e| Error::Io(e.to_string()))?;
+        #[cfg(windows)]
+        let hello = read_hello(|_, bytes| match reader.read(bytes) {
+            Err(e) if e.raw_os_error() == Some(232) => Err(std::io::ErrorKind::WouldBlock.into()),
+            result => result,
+        })?;
+        #[cfg(unix)]
+        let hello = read_hello(|remaining, bytes| {
+            reader.set_recv_timeout(Some(remaining))?;
+            reader.read(bytes)
+        })?;
+        #[cfg(unix)]
+        reader.set_recv_timeout(None).map_err(|e| Error::Io(e.to_string()))?;
+        #[cfg(windows)]
+        {
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            Self::start(Box::new(PipeReader(reader, closed.clone())), Box::new(PipeWriter(stream, closed)), hello, token)
+        }
+        #[cfg(unix)]
+        Self::start(Box::new(reader), Box::new(UnixWriter(stream)), hello, token)
     }
 
     fn start(
         mut reader: Box<dyn Read + Send>,
         writer: Box<dyn Write + Send>,
+        hello: Value,
         token: Option<&str>,
     ) -> Result<Self, Error> {
-        // Первым приходит приветствие с версией.
-        let (kind, body) = read_packet(&mut reader).map_err(|e| Error::Io(e.to_string()))?;
-        let hello: Value = serde_json::from_slice(&body).map_err(|e| Error::Protocol(e.to_string()))?;
-        if kind != KIND_JSON || hello["ev"] != "Hello" {
-            return Err(Error::Protocol(format!("ждали Hello, пришло {hello}")));
-        }
         let version = hello["protocol"].as_u64().unwrap_or(0);
         if version != PROTOCOL_VERSION {
             return Err(Error::Protocol(format!(
@@ -171,51 +309,79 @@ impl Client {
         }
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let (events_tx, events_rx) = mpsc::channel::<Value>();
-        let (bin_tx, bin_rx) = mpsc::sync_channel::<Binary>(256);
+        let (events_tx, events_rx) = mpsc::sync_channel::<Value>(JSON_INBOX_PACKETS);
+        let (bin_tx, bin_rx) = mpsc::sync_channel::<Binary>(BINARY_INBOX_PACKETS);
+        let event_reader = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write: Writer = Arc::new(Mutex::new(Some(writer)));
+        let receive: Arc<Mutex<Option<ReceiveHandler>>> = Arc::new(Mutex::new(None));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
-            let (pending, closed) = (pending.clone(), closed.clone());
+            let (pending, closed, receive) = (pending.clone(), closed.clone(), receive.clone());
+            let handler = move || receive.lock().unwrap().clone();
+            let (event_reader, write) = (event_reader.clone(), Arc::downgrade(&write));
             thread::Builder::new()
                 .name("pcdock-client-read".into())
                 .spawn(move || {
                     while let Ok((kind, body)) = read_packet(&mut reader) {
                         if kind != KIND_JSON {
-                            if kind == KIND_ARTIFACT {
-                                let _ = bin_tx.send((kind, body));
+                            if let Some(handle) = handler() {
+                                handle(Received::Binary(kind, body));
+                            } else if matches!(kind, KIND_ARTIFACT | KIND_FILE) {
+                                if !send_reliable(&bin_tx, (kind, body)) {
+                                    break;
+                                }
                             } else {
                                 // Медленный потребитель кадров пропускает устаревшие данные.
                                 let _ = bin_tx.try_send((kind, body));
                             }
                             continue;
                         }
+                        if body.len() > pcdock_net::MAX_JSON_PACKET {
+                            break;
+                        }
                         let Ok(v) = serde_json::from_slice::<Value>(&body) else { continue };
                         if let Some(id) = v.get("id").and_then(Value::as_u64) {
-                            if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                            let waiting = pending.lock().unwrap().remove(&id);
+                            if let Some((tx, on_reply)) = waiting {
+                                if let Some(on_reply) = on_reply {
+                                    on_reply(&v);
+                                }
                                 let _ = tx.send(v);
                                 continue;
                             }
                         }
-                        if events_tx.send(v).is_err() {
-                            // Никто не слушает события: читаем дальше ради ответов.
+                        if let Some(handle) = handler() {
+                            handle(Received::Event(v));
+                        } else if let Err(mpsc::TrySendError::Full(_)) = events_tx.try_send(v) {
+                            if event_reader.load(Ordering::Acquire) {
+                                break;
+                            }
                         }
                     }
                     closed.store(true, Ordering::SeqCst);
                     // Все ждущие получают отказ: отправитель отпускается.
                     pending.lock().unwrap().clear();
+                    if let Some(handle) = handler() {
+                        handle(Received::Closed);
+                    }
+                    if let Some(write) = write.upgrade() {
+                        write.lock().unwrap().take();
+                    }
                 })
                 .map_err(|e| Error::Io(e.to_string()))?;
         }
         let client = Self {
             inner: Arc::new(Inner {
-                write: Mutex::new(writer),
+                write,
                 pending,
+                receive,
                 next_id: AtomicU64::new(1),
                 hello,
                 closed,
             }),
             events: Arc::new(Mutex::new(Some(events_rx))),
             binary: Arc::new(Mutex::new(Some(bin_rx))),
+            event_reader,
         };
         if let Some(t) = token {
             client.request(json!({"op": "Auth", "token": t}))?;
@@ -249,8 +415,15 @@ impl Client {
         if payload.len() >= MAX_PACKET_SIZE {
             return Err(Error::Protocol("пакет превышает 32 МиБ".into()));
         }
-        let mut w = self.inner.write.lock().unwrap();
-        w.write_all(&envelope(kind, payload)).and_then(|_| w.flush()).map_err(|e| Error::Io(e.to_string()))
+        let mut writer = self.inner.write.lock().unwrap();
+        let w = writer.as_mut().ok_or(Error::Closed)?;
+        if let Err(error) = w.write_all(&envelope(kind, payload)).and_then(|_| w.flush()) {
+            self.inner.closed.store(true, Ordering::SeqCst);
+            writer.take();
+            self.inner.pending.lock().unwrap().clear();
+            return Err(Error::Io(error.to_string()));
+        }
+        Ok(())
     }
 
     /// Запрос с ответом. Назначает `id` и выбирает срок по операции.
@@ -259,35 +432,111 @@ impl Client {
         self.request_timeout(msg, timeout)
     }
 
-    pub fn request_timeout(&self, mut msg: Value, timeout: Duration) -> Result<Value, Error> {
+    pub fn request_timeout(&self, msg: Value, timeout: Duration) -> Result<Value, Error> {
+        self.request_inner(msg, timeout, None, &|| false, &|_| {})
+    }
+
+    /// Вызывает обработчик ответа в потоке чтения до следующих пакетов.
+    /// Обработчик должен завершиться без ожидания ответов клиента.
+    pub fn request_with_reply(
+        &self,
+        msg: Value,
+        handler: impl FnOnce(&Value) + Send + 'static,
+    ) -> Result<Value, Error> {
+        let timeout = operation_timeout(&msg);
+        self.request_inner(msg, timeout, Some(Box::new(handler)), &|| false, &|_| {})
+    }
+
+    /// Прерывает ожидание ответа. При уходе без ответа передаёт номер отправленного запроса.
+    pub fn request_with_reply_until(
+        &self,
+        msg: Value,
+        handler: impl FnOnce(&Value) + Send + 'static,
+        cancelled: &dyn Fn() -> bool,
+        abandon: &dyn Fn(u64),
+    ) -> Result<Value, Error> {
+        let timeout = operation_timeout(&msg);
+        self.request_inner(msg, timeout, Some(Box::new(handler)), cancelled, abandon)
+    }
+
+    fn request_inner(
+        &self,
+        mut msg: Value,
+        timeout: Duration,
+        handler: Option<ReplyHandler>,
+        cancelled: &dyn Fn() -> bool,
+        abandon: &dyn Fn(u64),
+    ) -> Result<Value, Error> {
+        if cancelled() {
+            return Err(Error::Timeout);
+        }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let obj = msg.as_object_mut().ok_or_else(|| Error::Protocol("запрос должен быть объектом".into()))?;
         obj.insert("id".into(), id.into());
         let (tx, rx) = mpsc::sync_channel::<Value>(1);
-        self.inner.pending.lock().unwrap().insert(id, tx);
+        self.inner.pending.lock().unwrap().insert(id, (tx, handler));
         if let Err(e) = self.write(&msg) {
             self.inner.pending.lock().unwrap().remove(&id);
             return Err(e);
         }
-        match rx.recv_timeout(timeout) {
-            Ok(v) if v["ev"] == "Error" => Err(Error::Remote(v["detail"].as_str().unwrap_or("").to_string())),
-            Ok(v) => Ok(v),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.inner.pending.lock().unwrap().remove(&id);
-                Err(Error::Timeout)
+        let started = std::time::Instant::now();
+        let reply = loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if cancelled() || remaining.is_zero() {
+                let was_pending = self.inner.pending.lock().unwrap().remove(&id).is_some();
+                if !was_pending {
+                    // Читатель уже обрабатывает принятый ответ, включая регистрацию потоков данных.
+                    if let Ok(reply) = rx.recv_timeout(Duration::from_secs(5)) {
+                        break reply;
+                    }
+                }
+                abandon(id);
+                return Err(Error::Timeout);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Closed),
+            match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(reply) => break reply,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Closed),
+            }
+        };
+        if reply["ev"] == "Error" {
+            return Err(Error::Remote(reply["detail"].as_str().unwrap_or("").to_string()));
         }
+        Ok(reply)
     }
 
-    /// Получатель событий JSON (сообщения без `id`). Забирается один раз; повторный вызов вернёт `None`.
+    /// Заменяет отдельные очереди обработчиком новых сообщений в порядке доставки.
+    /// Обработчик вызывается в потоке чтения и не должен ждать ответов клиента.
+    pub fn receive_in_order(&self, handle: impl Fn(Received) + Send + Sync + 'static) {
+        *self.inner.receive.lock().unwrap() = Some(Arc::new(handle));
+    }
+
+    /// Забирает очередь JSON один раз. До подписки хранится только её начальный буфер.
+    /// После подписки переполнение очереди закрывает соединение.
     pub fn take_events(&self) -> Option<Receiver<Value>> {
-        self.events.lock().unwrap().take()
+        let receiver = self.events.lock().unwrap().take()?;
+        self.event_reader.store(true, Ordering::Release);
+        Some(receiver)
     }
 
-    /// Получатель бинарных пакетов (видео, звук, данные файлов). Забирается один раз.
+    /// Забирает очередь бинарных пакетов один раз. Видео и звук могут пропускаться.
+    /// Если потребитель надёжных данных не освобождает место, соединение закрывается.
     pub fn take_binary(&self) -> Option<Receiver<Binary>> {
         self.binary.lock().unwrap().take()
+    }
+}
+
+fn send_reliable(tx: &SyncSender<Binary>, mut packet: Binary) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tx.try_send(packet) {
+            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return true,
+            Err(mpsc::TrySendError::Full(value)) => packet = value,
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -295,12 +544,49 @@ fn operation_timeout(msg: &Value) -> Duration {
     let seconds = match msg["op"].as_str() {
         Some("InstallApk" | "CompanionInstall") => 360,
         Some("AppInfo") => 300,
-        Some("Logcat" | "DeviceInfo" | "DeviceStats" | "RecordStart" | "FileGet" | "FilePut") => 60,
+        Some("Stop") => 300,
+        Some("SyncRunSettings" | "GetRunSetting" | "RestoreRunSetting" | "SetWifi" | "StayAwake" | "SetMobileData"
+            | "SetMobileDataScoped" | "SetAirplaneMode") => 150,
+        Some("Logcat" | "DeviceInfo" | "DeviceStats" | "MobileNetworkInfo" | "RecordStart" | "FileGet" | "FilePut") => 60,
         Some("WaitFor") => (msg["timeout"].as_f64().unwrap_or(10.0).clamp(0.0, 120.0).ceil() as u64) + 40,
         Some("UiDump" | "UiFind" | "UiElements" | "UiAt" | "UiFocused" | "SystemDialog") => 40,
         _ => 10,
     };
     Duration::from_secs(seconds)
+}
+
+fn read_hello(mut read: impl FnMut(Duration, &mut [u8]) -> std::io::Result<usize>) -> Result<Value, Error> {
+    struct Reader<F> {
+        end: Instant,
+        read: F,
+    }
+
+    impl<F: FnMut(Duration, &mut [u8]) -> std::io::Result<usize>> Read for Reader<F> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                let remaining = self.end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                match (self.read)(remaining, bytes) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(remaining.min(Duration::from_millis(5)));
+                    }
+                    result => return result,
+                }
+            }
+        }
+    }
+
+    let mut reader = Reader { end: Instant::now() + Duration::from_secs(5), read: &mut read };
+    let (kind, body) = read_packet(&mut reader).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut { Error::Timeout } else { Error::Io(error.to_string()) }
+    })?;
+    let reply: Value = serde_json::from_slice(&body).map_err(|e| Error::Protocol(e.to_string()))?;
+    if kind != KIND_JSON || reply["ev"] != "Hello" {
+        return Err(Error::Protocol(format!("ждали Hello, пришло {reply}")));
+    }
+    Ok(reply)
 }
 
 fn read_packet(rd: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
@@ -359,7 +645,11 @@ mod tests {
     }
 
     fn serve() -> (Serve, Arc<Mutex<VecDeque<Event>>>, std::net::SocketAddr) {
-        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let events = Arc::new(Mutex::new(VecDeque::from([Event::Connected {
+            version: 2,
+            capabilities: 0,
+            peer_name: "fake".into(),
+        }])));
         let mut farm = Farm::new();
         farm.add_phone(1, Box::new(Fake { connected: false, events: events.clone() })).unwrap();
         let serve = Serve::new(farm);

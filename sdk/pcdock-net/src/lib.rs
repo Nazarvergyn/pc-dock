@@ -12,7 +12,7 @@ mod hub;
 mod outbox;
 
 pub use hub::{Client, Handler, Hub};
-pub use outbox::Outbox;
+pub use outbox::{Outbox, MAX_JSON_PACKET};
 
 /// Тип пакета: JSON.
 pub const KIND_JSON: u8 = 0;
