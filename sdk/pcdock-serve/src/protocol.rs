@@ -482,6 +482,8 @@ pub enum ServerMsg {
     /// Ответ на `SetConnectPolicy` для одного телефона: `same` (уже так), `switching` (переключаем путь), `connecting` (подключаем).
     ConnectPolicy {
         chosen: Option<String>,
+        prefer: Option<String>,
+        skipped: bool,
     },
     RecordList {
         records: Vec<serde_json::Value>,

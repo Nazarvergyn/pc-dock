@@ -85,16 +85,17 @@ object Main {
         @Volatile
         private var videoRequest: Any? = null
         private val supportsAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-        private var audioOn = false
+        @Volatile private var audioRequest: Any? = null
         private val audio = AudioCap(
             onConfig = { rate, ch -> link?.sendControl(Messages.audioConfig(rate, ch).encode()) },
             onAudio = { pcm, pts -> link?.offerAudio(Messages.audioFrame(pcm, pts).encode()) },
             onUnavailable = { why ->
                 val source = link
+                val request = audioRequest
                 events.add {
-                    if (link === source) {
+                    if (request != null && audioRequest === request && link === source) {
                         source?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio unavailable: $why").encode())
-                        audioOn = false
+                        audioRequest = null
                         scheduleStreamRetry()
                     }
                 }
@@ -287,7 +288,7 @@ object Main {
             negotiated = false
             reportedDisplay = null
             requestedStream = null
-            audioOn = false
+            audioRequest = null
             videoRequest = null
             capture.stop()
             audio.stop()
@@ -316,15 +317,15 @@ object Main {
             capture.maxFps = st.maxFps
             if (st.audio && !supportsAudio) {
                 link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio requires Android 11+").encode())
-            } else if (st.audio && !audioOn) {
-                audioOn = true
+            } else if (st.audio && audioRequest == null) {
+                audioRequest = Any()
                 if (!audio.start()) {
-                    audioOn = false
+                    audioRequest = null
                     scheduleStreamRetry()
                     link?.sendControl(Messages.status(Proto.STATUS_AUDIO_UNAVAILABLE, "audio is stopping").encode())
                 }
-            } else if (!st.audio && audioOn) {
-                audioOn = false
+            } else if (!st.audio) {
+                audioRequest = null
                 audio.stop()
                 link?.discardAudio()
             }
@@ -332,7 +333,7 @@ object Main {
                 val token = Any()
                 videoRequest = token
                 capture.start(token)
-            } else if (!st.video && videoRequest != null) {
+            } else if (!st.video) {
                 synchronized(mediaLock) {
                     videoRequest = null
                     link?.discardVideo()

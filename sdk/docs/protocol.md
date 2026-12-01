@@ -118,7 +118,7 @@
 | `op` | Поля | Ответ |
 |---|---|---|
 | `List` | | `Phones {phones, details}`; `details`: для каждого `{phone, state, transport, address, serial, name, display, error?}`; `error {code, detail}` есть у телефона, который не готов (подсказка по состоянию или последняя ошибка демона) |
-| `SetConnectPolicy` | `serial?`, `prefer?` (`usb`/`adb`/`serial`/`auto`), `fallback_secs?`, `scan_secs?`, `if_unset?` | правила выбора пути на ходу: предпочтение (для телефона или общее), через сколько секунд пробовать другой путь (0: не переключаться), период поиска; `if_unset`: не менять, если для телефона `serial` предпочтение уже задано. Ответ `Ok`, а при `serial` и `prefer` `ConnectPolicy {chosen}`: `same` (уже так), `switching` (переключаем), `connecting` (подключаем) |
+| `SetConnectPolicy` | `serial?`, `prefer?` (`usb`/`adb`/`serial`/`auto`), `fallback_secs?`, `scan_secs?`, `if_unset?` | правила выбора пути на ходу: предпочтение (для телефона или общее), через сколько секунд пробовать другой путь (0: не переключаться), период поиска; `if_unset`: не менять, если для телефона `serial` предпочтение уже задано. Ответ `Ok`, а при `serial` и `prefer` `ConnectPolicy {chosen, prefer, skipped}`: `same` (уже так), `switching` (переключаем), `connecting` (подключаем), `unchanged` (сохранено прежнее предпочтение). Поле `prefer` содержит действующее предпочтение телефона, `skipped` равно `true` при пропуске по `if_unset` |
 | `Health` | | `Health {server, protocol, phones, errors}`; `phones` как `details` в `List`; `errors`: последние 100 ошибок `{at, phone, kind, detail}` (обрыв связи, предупреждения, битые пакеты, сбои команд над телефоном) |
 | `Watch` | `phone`, `fps?`, `on_change?`, `audio?`, `region?` | `Watched`; затем последний кадр из кэша. Повторный `Watch` меняет условия |
 | `Unwatch` | `phone` | `Watched {on:false}` |
@@ -243,7 +243,7 @@
 | `Chains` | | `Chains {chains}` |
 | `ChainInfo` | `chain` | `Chain {chain, summary, report}` |
 | `StopChain` | `chain` | `Ok` |
-| `ScheduleList` | | `Schedules {schedules}` |
+| `ScheduleList` | `offset?`, `limit?` | `Schedules {schedules, total, next}`. Для следующей страницы передайте `next` в `offset`. На последней странице `next` равно `null` |
 | `SchedulePut` | `schedule?, name, rule, target, enabled?, skip_if_running?` | `ScheduleSaved {schedule}` |
 | `ScheduleDelete` | `schedule` | `Ok` |
 | `Artifacts` | `run` | `Artifacts {run, names}` |
@@ -302,12 +302,14 @@
 |---|---|---|
 | `RecordStart` | `phone` | `RecordState`; дальше событие `RecordState` при каждом изменении |
 | `RecordPause` | `phone`, `on?` (по умолчанию `true`; `false`: продолжить) | `RecordState` |
-| `RecordState` | `phone` | `RecordState {state}` |
-| `RecordList` | | `RecordList {records}`: снимки всех идущих записей |
+| `RecordState` | `phone`, `offset?`, `limit?` | `RecordState {state}` |
+| `RecordList` | | `RecordList {records}`: метаданные всех идущих записей. Шаги запрашиваются через `RecordState` |
 | `RecordSetSteps` | `phone`, `steps: [{id, t, v, warn?, src, pkg, time?}]` | `RecordState`. Порядок как в списке; `id: 0` новый шаг; не названные шаги удалены; у шага с новыми `t`/`v` Lua строится заново |
 | `RecordScreen` | `phone` | `RecordScreen {num, elements: [{idx, kind, label}]}`: свежий список элементов экрана |
 | `RecordAddCheck` | `phone`, `num`, `idx` | `RecordState` с шагом `check` («на экране видно»): цель берётся из текста, подписи или id элемента |
 | `RecordDiscard` | `phone` | `Ok`: запись убрана без сохранения |
 | `RecordStop` | `phone`, `name?`, `origin?` | `RecordResult {name, origin, lua, problem, steps}`; `problem`: первый шаг, который не перевёлся в Lua (такие шаги в сценарий не входят) |
 
-Снимок `state`: `status` (`recording`, `paused`, `stopped`), `steps` (`id, t` вид шага, `time` секунды от начала, `v`, `warn`, `src`, `pkg`, `lua`, `problem`), `busy`, `notice`, `foreground`, `started_at`, `app`, `default_name`. Виды шагов: `tap` (`x`, `y`, `target?`), `long` (`x`, `y`, `hold`), `swipe` (`x1`, `y1`, `x2`, `y2`, `duration`), `button` (`name`), `text` (`text`), `check` (`target`), `wait` (`seconds`). Ошибки: `not_found: …` (записи нет), `bad_request: …` (неверные шаги или элемент), `failed: …` (экран не прочитался).
+При новом жесте событие `RecordState` содержит последний шаг. Разместите полученные `steps` начиная с индекса `offset`. Поле `total` содержит общее число шагов. Для чтения следующей страницы передайте `next` в `offset`; на последней странице `next` равно `null`.
+
+Снимок `state`: `status` (`recording`, `paused`, `error`, `stopped`), `steps` (`id, t` вид шага, `time` секунды от начала, `v`, `warn`, `src`, `pkg`, `lua`, `problem`), `busy`, `notice`, `foreground`, `started_at`, `app`, `default_name`. Виды шагов: `tap` (`x`, `y`, `target?`), `long` (`x`, `y`, `hold`), `swipe` (`x1`, `y1`, `x2`, `y2`, `duration`), `button` (`name`), `text` (`text`), `check` (`target`), `wait` (`seconds`). Ошибки: `not_found: …` (записи нет), `bad_request: …` (неверные шаги или элемент), `failed: …` (экран не прочитался).

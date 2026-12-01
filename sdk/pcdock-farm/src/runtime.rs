@@ -448,6 +448,23 @@ impl PhoneLink for ParkedLink {
     fn shutdown(&mut self) {}
 }
 
+fn make_candidate<'a>(
+    factory: &mut dyn LinkFactory,
+    candidates: impl IntoIterator<Item = &'a Sighting>,
+) -> Result<(&'a Sighting, Box<dyn PhoneLink>), String> {
+    let mut error = "нет доступного транспорта".to_string();
+    for candidate in candidates {
+        if let Some(issue) = candidate.issue {
+            return Ok((candidate, Box::new(ParkedLink(issue))));
+        }
+        match factory.make(candidate) {
+            Ok(link) => return Ok((candidate, link)),
+            Err(detail) => error = detail,
+        }
+    }
+    Err(error)
+}
+
 struct Auto {
     providers: Vec<Box<dyn Discovery>>,
     factory: Box<dyn LinkFactory>,
@@ -666,6 +683,10 @@ impl Farm {
         Ok(())
     }
 
+    pub fn preferred_transport(&self, serial: &str) -> Option<Transport> {
+        self.auto.as_ref()?.cfg.prefer.get(serial).copied()
+    }
+
     /// Правила выбора пути на ходу. `prefer`: `Some(Some(t))` предпочесть путь, `Some(None)` сбросить предпочтение;
     /// с `serial` это касается одного телефона, без него общего порядка. `fallback_secs`: через сколько секунд пробовать
     /// другой путь (0 — не переключаться). `scan_secs`: как часто искать телефоны.
@@ -794,33 +815,49 @@ impl Farm {
 
         // Факты, сгруппированные по телефону: один телефон может быть виден несколькими путями.
         let mut seen: HashMap<String, Vec<Sighting>> = HashMap::new();
-        for p in auto.providers.iter_mut() {
-            for s in p.scan() {
-                if auto.cfg.rules.accepts(&s) {
-                    let key = s.key();
-                    if s.serial.is_some() {
-                        let port = format!("{}:{}", s.transport, s.address);
-                        if !auto.tracked.contains_key(&key) {
-                            if let Some(tracked) = auto.tracked.remove(&port) {
-                                let id = tracked.id;
-                                auto.ids.remove(&port);
-                                auto.ids.insert(key.clone(), id);
-                                auto.tracked.insert(key.clone(), tracked);
-                                if let Some(good) = auto.good.remove(&port) {
-                                    auto.good.insert(key.clone(), good);
-                                }
-                                self.note_found(id, s.transport, &s.address, &s.serial);
-                                out.push(FarmEvent::Appeared { phone: id, transport: s.transport,
-                                    address: s.address.clone(), serial: s.serial.clone() });
-                                if let Some(slot) = self.slots.get(&id) {
-                                    out.push(FarmEvent::State { phone: id, state: slot.state, detail: String::new() });
-                                }
-                            }
+        let sightings: Vec<_> = auto.providers.iter_mut().flat_map(|p| p.scan()).collect();
+        let known_ports: HashMap<_, _> = sightings.iter().filter_map(|s| {
+            s.serial.as_ref().map(|serial| ((s.transport, s.address.as_str()), serial.as_str()))
+        }).collect();
+        auto.tracked.retain(|_, tracked| self.slots.contains_key(&tracked.id));
+        for observation in &sightings {
+            let mut s = observation.clone();
+            if s.serial.is_none() {
+                s.serial = known_ports.get(&(s.transport, s.address.as_str())).map(|v| (*v).to_owned());
+            }
+            if !auto.cfg.rules.accepts(&s) {
+                continue;
+            }
+            let key = s.key();
+            let port = format!("{}:{}", s.transport, s.address);
+            if s.serial.is_some() && key != port {
+                if let Some(tracked) = auto.tracked.remove(&port) {
+                    let id = tracked.id;
+                    auto.ids.remove(&port);
+                    auto.failed.remove(&port);
+                    let good = auto.good.remove(&port);
+                    if auto.tracked.contains_key(&key) {
+                        auto.switch.remove(&id);
+                        self.set_state(id, PhoneState::Lost, out);
+                        let _ = self.remove_phone(id);
+                        out.push(FarmEvent::Lost { phone: id });
+                    } else {
+                        auto.ids.insert(key.clone(), id);
+                        auto.tracked.insert(key.clone(), tracked);
+                        if let Some(good) = good {
+                            auto.good.insert(key.clone(), good);
+                        }
+                        self.note_found(id, s.transport, &s.address, &s.serial);
+                        out.push(FarmEvent::Appeared {
+                            phone: id, transport: s.transport, address: s.address.clone(), serial: s.serial.clone(),
+                        });
+                        if let Some(slot) = self.slots.get(&id) {
+                            out.push(FarmEvent::State { phone: id, state: slot.state, detail: String::new() });
                         }
                     }
-                    seen.entry(key).or_default().push(s);
                 }
             }
+            seen.entry(key).or_default().push(s);
         }
         // Сначала рабочие пути, потом заданный для телефона или вспомнивший успех, потом общий порядок.
         let good = auto.good.clone();
@@ -834,9 +871,9 @@ impl Farm {
             )
         };
 
-        auto.tracked.retain(|_, entry| self.slots.contains_key(&entry.id));
-        for (key, group) in &seen {
-            let best = group.iter().min_by_key(|s| rank(s)).expect("группа не пуста").clone();
+        for (key, group) in &mut seen {
+            group.sort_by_key(|s| rank(s));
+            let best = &group[0];
             match auto.tracked.get_mut(key) {
                 Some(t) => {
                     t.last_seen = now;
@@ -887,8 +924,8 @@ impl Farm {
                     }
                     if t.parked.is_some() {
                         // Помеха исчезла (права выданы, отладка подтверждена): ставим настоящий канал.
-                        match auto.factory.make(&best) {
-                            Ok(link) => {
+                        match make_candidate(auto.factory.as_mut(), group.iter().filter(|s| s.issue.is_none())) {
+                            Ok((best, link)) => {
                                 let _ = self.remove_phone(id);
                                 if self.add_phone(id, link).is_ok() {
                                     t.parked = None;
@@ -916,14 +953,14 @@ impl Farm {
                         Some(PhoneState::NeedsApp | PhoneState::NeedsAccess | PhoneState::Connecting) => {
                             let since = *t.failing_since.get_or_insert(now);
                             if auto.cfg.fallback_after.is_some_and(|d| now.duration_since(since) >= d) {
-                                let alt = group
-                                    .iter()
-                                    .filter(|s| s.issue.is_none() && s.transport != t.transport)
-                                    .find(|s| !t.tried.contains(&s.transport))
-                                    .cloned();
-                                if let Some(alt) = alt {
-                                    match auto.factory.make(&alt) {
-                                        Ok(link) => {
+                                let alternatives = group.iter().filter(|s| s.issue.is_none() && s.transport != t.transport);
+                                if alternatives.clone().all(|s| t.tried.contains(&s.transport)) {
+                                    t.tried.clear();
+                                }
+                                let candidates = alternatives.filter(|s| !t.tried.contains(&s.transport));
+                                if candidates.clone().next().is_some() {
+                                    match make_candidate(auto.factory.as_mut(), candidates) {
+                                        Ok((alt, link)) => {
                                             let _ = self.remove_phone(id);
                                             if self.add_phone(id, link).is_ok() {
                                                 t.tried.push(t.transport);
@@ -956,8 +993,11 @@ impl Farm {
                         continue;
                     }
                     // Прежний путь пропал, а другой есть: переводим телефон на него под тем же номером.
-                    match auto.factory.make(&best) {
-                        Ok(link) => {
+                    let candidates = group.iter().filter(|s| {
+                        s.issue.is_none() && (!still_there || s.transport == best.transport)
+                    });
+                    match make_candidate(auto.factory.as_mut(), candidates) {
+                        Ok((best, link)) => {
                             let _ = self.remove_phone(id);
                             if self.add_phone(id, link).is_ok() {
                                 t.transport = best.transport;
@@ -981,23 +1021,7 @@ impl Farm {
                             .find(|n| !self.slots.contains_key(n) && !auto.ids.values().any(|v| v == n))
                             .expect("кончились номера"),
                     };
-                    let mut candidates: Vec<_> = group.iter().collect();
-                    candidates.sort_by_key(|s| rank(s));
-                    let mut made = Err("нет доступного транспорта".to_string());
-                    for candidate in candidates {
-                        let link: Result<Box<dyn PhoneLink>, String> = match candidate.issue {
-                            Some(issue) => Ok(Box::new(ParkedLink(issue))),
-                            None => auto.factory.make(candidate),
-                        };
-                        match link {
-                            Ok(link) => {
-                                made = Ok((candidate, link));
-                                break;
-                            }
-                            Err(error) => made = Err(error),
-                        }
-                    }
-                    match made {
+                    match make_candidate(auto.factory.as_mut(), group.iter()) {
                         Ok((best, link)) => {
                             if self.add_phone(id, link).is_ok() {
                                 auto.ids.insert(key.clone(), id);

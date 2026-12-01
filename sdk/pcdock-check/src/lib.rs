@@ -323,6 +323,10 @@ fn check_input(farm: &mut Farm, id: PhoneId, who: &str, report: &mut Report) {
         Some(focus.contains("com.android.systemui") && focus.contains("NotificationShade"))
     };
     let before = shade_focused();
+    if before == Some(true) {
+        report.add(Check::skip(format!("{who}: ввод"), "шторка уведомлений уже открыта"));
+        return;
+    }
     let send_confirmed = |cmd| {
         let deadline = Instant::now() + Duration::from_secs(5);
         farm.command_confirmed(id, cmd, deadline)

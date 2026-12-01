@@ -442,6 +442,16 @@ impl Client {
         self.request_inner(msg, timeout, None, &|| false, &|_| {})
     }
 
+    pub fn request_until(
+        &self,
+        msg: Value,
+        cancelled: &dyn Fn() -> bool,
+        abandon: &dyn Fn(u64),
+    ) -> Result<Value, Error> {
+        let timeout = operation_timeout(&msg);
+        self.request_inner(msg, timeout, None, cancelled, abandon)
+    }
+
     /// Вызывает обработчик ответа в потоке чтения до следующих пакетов.
     /// Обработчик должен завершиться без ожидания ответов клиента.
     pub fn request_with_reply(
@@ -483,6 +493,7 @@ impl Client {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let obj = msg.as_object_mut().ok_or_else(|| Error::Protocol("запрос должен быть объектом".into()))?;
         obj.insert("id".into(), id.into());
+        let has_handler = handler.is_some();
         let (tx, rx) = mpsc::sync_channel::<Value>(1);
         {
             let mut writer = loop {
@@ -514,7 +525,12 @@ impl Client {
             let remaining = timeout.saturating_sub(started.elapsed());
             if cancelled() || remaining.is_zero() {
                 let was_pending = self.inner.pending.lock().unwrap().remove(&id).is_some();
-                if !was_pending {
+                if !was_pending && !has_handler {
+                    if let Ok(reply) = rx.try_recv() {
+                        break reply;
+                    }
+                }
+                if !was_pending && has_handler {
                     // Читатель уже обрабатывает принятый ответ, включая регистрацию потоков данных.
                     if let Ok(reply) = rx.recv_timeout(Duration::from_secs(5)) {
                         break reply;

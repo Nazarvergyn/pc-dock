@@ -146,9 +146,9 @@ class SetStream(
 
 object Messages {
     fun hello(capabilities: Int, name: String): Packet {
-        val encoded = name.take(255).toByteArray(Charsets.UTF_8)
+        val encoded = name.take(256).toByteArray(Charsets.UTF_8)
         var size = minOf(encoded.size, 255)
-        while (size < encoded.size && encoded[size].toInt() and 0xc0 == 0x80) size--
+        while (size < encoded.size && (encoded[size].toInt() and 0xc0) == 0x80) size--
         val nameBytes = encoded.copyOf(size)
         val b = ByteBuffer.allocate(10 + nameBytes.size)
         b.putShort(Proto.VERSION.toShort()).putShort(Proto.VERSION.toShort()).putInt(capabilities)

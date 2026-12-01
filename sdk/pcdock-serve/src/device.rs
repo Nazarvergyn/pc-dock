@@ -89,7 +89,7 @@ pub enum DeviceOp {
     },
     /// Есть ли выход в сеть и какой локальный адрес.
     NetworkInfo,
-    MobileNetworkInfo { subscription: i32, url: Option<String>, deadline: Option<Instant> },
+    MobileNetworkInfo { subscription: i32, url: Option<String> },
     SetAirplane {
         on: bool,
     },
@@ -225,6 +225,10 @@ pub trait DeviceBackend: Send + Sync {
 
     fn run_until(&self, serial: &str, op: &DeviceOp, roots: &[String], screen: Option<(i32, i32)>, _deadline: Option<Instant>) -> Result<Value, String> {
         self.run_with_screen(serial, op, roots, screen)
+    }
+
+    fn display_rotation(&self, _serial: &str) -> Option<u8> {
+        None
     }
 
     fn element_at_touch(&self, _serial: &str, _x: f64, _y: f64, _time: f64, _rotation: u8, _screen: Option<(i32, i32)>) -> Option<Value> {
@@ -977,6 +981,26 @@ fn parse_cached_screen(reply: &str) -> Option<CachedScreen> {
 }
 
 impl DeviceBackend for AdbDevice {
+    fn display_rotation(&self, serial: &str) -> Option<u8> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let input = self.sh_until(serial, "dumpsys input", Some(deadline)).ok()?;
+        for line in input.lines().map(str::trim) {
+            if line.starts_with("Viewport INTERNAL:") || line.starts_with("Viewport:") {
+                let mut fields = line.split(|c: char| c == ',' || c.is_whitespace());
+                if fields.clone().any(|f| f == "displayId=0") {
+                    if let Some(rotation) = fields.find_map(|f| f.strip_prefix("orientation=")) {
+                        return rotation.parse::<u8>().ok().filter(|r| *r < 4);
+                    }
+                }
+            }
+        }
+        let mut orientations = input.lines().filter_map(|line| line.trim().strip_prefix("SurfaceOrientation:"))
+            .map(str::trim);
+        let first = orientations.next()?;
+        if orientations.any(|other| other != first) { return None; }
+        first.parse::<u8>().ok().filter(|r| *r < 4)
+    }
+
     fn element_at_touch(&self, serial: &str, x: f64, y: f64, time: f64, rotation: u8, screen: Option<(i32, i32)>) -> Option<Value> {
         let snapshot = self.cached_tree(serial, None, Duration::ZERO, None)?;
         if snapshot.captured_us? as f64 > time * 1_000_000.0 { return None; }
@@ -1183,7 +1207,7 @@ impl DeviceBackend for AdbDevice {
                 Ok(json!({ "online": ping.contains(" 1 received") || ping.contains("1 packets received"),
                            "local_ip": ip, "interface": iface }))
             }
-            DeviceOp::MobileNetworkInfo { subscription, url, deadline } => {
+            DeviceOp::MobileNetworkInfo { subscription, url } => {
                 if !(0..i32::MAX).contains(subscription) {
                     return Err("недопустимый идентификатор подписки".into());
                 }
@@ -1192,7 +1216,7 @@ impl DeviceBackend for AdbDevice {
                 if let Some(url) = &url {
                     args.push_str(&format!(" '{url}'"));
                 }
-                let output = self.run_mobile_helper(serial, &args, *deadline)?;
+                let output = self.run_mobile_helper(serial, &args, deadline)?;
                 let json = output.lines().find_map(|line| line.strip_prefix("pcdock-mobile-network "))
                     .ok_or_else(|| format!("не удалось проверить мобильную сеть: {}", output.trim()))?;
                 let mut result: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
@@ -1227,9 +1251,12 @@ impl DeviceBackend for AdbDevice {
             }
             DeviceOp::SetPackageVerifier { on } => {
                 let v = if *on { "1" } else { "0" };
-                for key in ["verifier_verify_adb_installs", "package_verifier_enable"] {
+                let keys = ["verifier_verify_adb_installs", "package_verifier_enable"];
+                for key in keys {
                     self.run_checked(serial, &format!("settings put global {key} {v}"))
                         .map_err(|error| format!("{key}: {error}"))?;
+                }
+                for key in keys {
                     let current = self.sh(serial, &format!("settings get global {key}"))?;
                     if current.trim() != v {
                         return Err(format!("{key}: ожидалось {v}, получено {current:?}"));

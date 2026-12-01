@@ -52,6 +52,8 @@ struct Fake {
 }
 
 impl DeviceBackend for Fake {
+    fn display_rotation(&self, _: &str) -> Option<u8> { Some(0) }
+
     fn input_lines(
         &self,
         _serial: &str,

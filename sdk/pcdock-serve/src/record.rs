@@ -75,9 +75,11 @@ pub struct Gesture {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
     Dropped,
+    UnknownRotation,
     /// Палец лёг (первая точка нового касания): по ней успевают прочитать экран.
     Down {
         slot: u32,
+        rotation: u8,
         t: f64,
         x: f64,
         y: f64,
@@ -135,6 +137,11 @@ impl Tracker {
 
     /// Строка вида `[  123.456789] /dev/input/event3: EV_ABS ABS_MT_POSITION_X 000001f4`.
     pub fn feed(&mut self, line: &str) -> Vec<Input> {
+        let rotation = self.rotation;
+        self.feed_with_rotation(line, || Some(rotation))
+    }
+
+    pub fn feed_with_rotation(&mut self, line: &str, rotation: impl Fn() -> Option<u8>) -> Vec<Input> {
         let mut out = Vec::new();
         let Some(close) = line.find(']') else { return out };
         let Ok(t) = line[..close].trim_start_matches('[').trim().parse::<f64>() else { return out };
@@ -153,16 +160,19 @@ impl Tracker {
         }
         if self.syncing {
             if code == "SYN_REPORT" { self.syncing = false; }
-            if code == "ABS_MT_SLOT" {
-                self.slot = u32::from_str_radix(val, 16).unwrap_or(0);
-            }
             return out;
         }
-        if self.slot == u32::MAX && ev == "EV_ABS" && code != "ABS_MT_SLOT" { return out; }
         let hex = || u32::from_str_radix(val, 16).ok();
         match (ev, code) {
             ("EV_ABS", "ABS_MT_SLOT") => {
                 if let Some(slot) = hex() {
+                    // После потери событий номер текущего слота неизвестен. До первого явного
+                    // переключения новые полные касания всё ещё относятся к одному слоту.
+                    if self.slot == u32::MAX {
+                        if self.fingers.remove(&self.slot).is_some_and(|finger| finger.started.is_some()) {
+                            out.push(Input::Dropped);
+                        }
+                    }
                     self.slot = slot.min(63);
                 }
             }
@@ -180,7 +190,12 @@ impl Tracker {
                             finger.ended = Some(t);
                         }
                     } else {
-                        finger.rotation = self.rotation;
+                        let Some(rotation) = rotation().filter(|r| *r < 4) else {
+                            finger.started = None;
+                            finger.ended = None;
+                            return vec![Input::UnknownRotation];
+                        };
+                        finger.rotation = rotation;
                         finger.started = Some(t);
                         finger.origin = None;
                         finger.ended = None;
@@ -208,7 +223,7 @@ impl Tracker {
                         };
                         if finger.origin.is_none() {
                             finger.origin = Some((x, y));
-                            out.push(Input::Down { slot, t: t0, x, y });
+                            out.push(Input::Down { slot, t: t0, x, y, rotation: finger.rotation });
                         }
                         if let Some(t1) = finger.ended.take() {
                             let (x0, y0) = finger.origin.take().unwrap();
@@ -298,7 +313,9 @@ fn write_contacts(lua: &mut String, group: &[&Step], previous: &mut f64) -> Resu
         events.push((end, "up", finger, ex, ey));
     }
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let delay = (*previous - group[0].t).max(0.0);
     for (time, phase, finger, x, y) in events {
+        let time = time + delay;
         if time > *previous {
             lua.push_str(&format!("  sleep({})\n", n4(time - *previous)));
         }
@@ -440,6 +457,7 @@ pub struct Recording {
     pub steps: Vec<Step>,
     next_id: u32,
     step_bytes: usize,
+    edited_prefix: usize,
     pub busy: u32,
     pub notice: Option<String>,
     pub foreground: Option<String>,
@@ -456,6 +474,7 @@ impl Recording {
             steps: Vec::new(),
             next_id: 1,
             step_bytes: 0,
+            edited_prefix: 0,
             busy: 0,
             notice: None,
             foreground: None,
@@ -541,6 +560,7 @@ impl Recording {
         }
         self.next_id = next_id;
         self.step_bytes = bytes;
+        self.edited_prefix = out.len();
         self.steps = out;
         Ok(())
     }
@@ -598,7 +618,7 @@ impl Recording {
         let mut prev = 0.0;
         let mut steps: Vec<_> = self.steps.iter().collect();
         // Контакты поступают в момент отпускания. Внутри участка записи восстанавливаем порядок нажатий.
-        let mut start = 0;
+        let mut start = self.edited_prefix;
         while start < steps.len() {
             let end = start + steps[start..].iter().take_while(|s| s.src == "gesture").count();
             steps[start..end].sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -611,7 +631,8 @@ impl Recording {
             if s.captured_touch() {
                 let mut end = s.t + s.duration();
                 let first = index - 1;
-                while index < steps.len() && steps[index].t < end
+                while index < steps.len() && index != self.edited_prefix
+                    && steps[index - 1].t <= steps[index].t && steps[index].t < end
                     && (steps[index].captured_touch() || (steps[index].src == "gesture" && steps[index].kind == "button" && steps[index].problem.is_none())) {
                     end = end.max(steps[index].t + steps[index].duration());
                     index += 1;

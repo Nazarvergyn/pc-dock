@@ -324,10 +324,12 @@ impl FarmBackend {
             _ => false,
         };
         if invalidate {
-            if let Some(info) = map.get_mut(&id) {
-                info.screen = None;
-                info.rotation = 0;
-                info.name = None;
+            if matches!(kind, "Appeared" | "LinkDown" | "Disconnected") {
+                if let Some(info) = map.get_mut(&id) {
+                    info.screen = None;
+                    info.rotation = 0;
+                    info.name = None;
+                }
             }
             frames.frames.lock().unwrap().remove(&id);
             frames.changed.notify_all();
@@ -606,7 +608,7 @@ impl Backend for FarmBackend {
         let bounded_read = msg["pcdock_timeout_ms"].is_u64() && matches!(msg["op"].as_str(),
             Some("NetworkInfo" | "MobileNetworkInfo" | "PublicIp" | "WaitFor"));
         let cancellation = std::cell::RefCell::new(None);
-        let result = self.client.request_with_reply_until(msg, |_| {}, cancelled, &|request| {
+        let result = self.client.request_until(msg, cancelled, &|request| {
             if bounded_read {
                 let client = self.client.clone();
                 let _ = thread::Builder::new().name("cancel-device-read".into()).spawn(move || {

@@ -456,7 +456,8 @@ impl<D: Send + 'static> Hub<D> {
         self.listen(format!("tcp-{local}"), move || listener.accept().map(|(s, _)| s), |me, stream| {
             let Ok(peer) = stream.peer_addr() else { return };
             let Some(connection) = me.reserve(Some(peer.ip())) else { return };
-            if stream.set_read_timeout(Some(READ_POLL)).is_ok()
+            if stream.set_nonblocking(false).is_ok()
+                && stream.set_read_timeout(Some(READ_POLL)).is_ok()
                 && stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_ok()
                 && stream.set_nodelay(true).is_ok()
             {
@@ -492,7 +493,10 @@ impl<D: Send + 'static> Hub<D> {
     }
 
     fn serve_ws(&self, connection: Arc<Connection>, socket: TcpStream) {
-        if socket.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() || socket.set_nodelay(true).is_err() {
+        if socket.set_nonblocking(false).is_err()
+            || socket.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
+            || socket.set_nodelay(true).is_err()
+        {
             return;
         }
         let socket = WsSocket { socket, connection: &connection, handshake: true };

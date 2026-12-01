@@ -111,7 +111,24 @@ pub struct ClientState {
     watches: HashMap<PhoneId, Watch>,
     transfers: HashMap<u32, Transfer>,
     upload: Arc<UploadBudget>,
-    queued_requests: HashSet<u64>,
+    queued_requests: HashMap<u64, Arc<()>>,
+}
+
+impl ClientState {
+    fn queue_request(&mut self, id: u64) -> Option<Arc<()>> {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.queued_requests.entry(id) else {
+            return None;
+        };
+        Some(slot.insert(Arc::new(())).clone())
+    }
+
+    fn claim_request(&mut self, id: u64, token: &Arc<()>) -> bool {
+        if self.queued_requests.get(&id).is_some_and(|entry| Arc::ptr_eq(entry, token)) {
+            self.queued_requests.remove(&id);
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -663,9 +680,9 @@ impl Shared {
                 let _ = self.with_record(phone, |a| a.rec.busy = 0);
             }
             let display = self.daemon.lock().unwrap().display(phone);
-            let rotation = display.as_ref().map_or(0, |d| d.rotation);
-            tracker.set_rotation(rotation);
-            for input in tracker.feed(line) {
+            let rotation = || display.as_ref().map(|d| d.rotation)
+                .or_else(|| backend.display_rotation(&serial));
+            for input in tracker.feed_with_rotation(line, rotation) {
                 if paused.load(Ordering::SeqCst) {
                     pending.clear();
                     let _ = self.with_record(phone, |a| a.rec.busy = 0);
@@ -680,12 +697,19 @@ impl Shared {
                         });
                         self.record_event(hub, phone);
                     }
-                    Input::Down { slot, t, x, y } => {
+                    Input::UnknownRotation => {
+                        let _ = self.with_record(phone, |a| {
+                            a.rec.notice = Some("касание пропущено: поворот дисплея неизвестен".into());
+                        });
+                        self.record_event(hub, phone);
+                    }
+                    Input::Down { slot, t, x, y, rotation } => {
                         first_event.get_or_insert((t, started.elapsed().as_secs_f64()));
                         // Пробуем снять дерево до реакции приложения, в пределах общего пула.
                         let (tx, rx) = std::sync::mpsc::channel();
                         let (b, serial) = (backend.clone(), serial.clone());
-                        let screen = display.as_ref().map(|d| (i32::from(d.screen_w), i32::from(d.screen_h)));
+                        let screen = display.as_ref().filter(|d| d.rotation == rotation)
+                            .map(|d| (i32::from(d.screen_w), i32::from(d.screen_h)));
                         let queued = self.device_jobs.as_ref().is_some_and(|jobs| {
                             jobs.try_send(Box::new(move || {
                                 let element = screen.and_then(|_| b.element_at_touch(&serial, x, y, t, rotation, screen));
@@ -739,7 +763,13 @@ impl Shared {
                         let (first, elapsed) =
                             *first_event.get_or_insert((t, started.elapsed().as_secs_f64()));
                         let t = (elapsed + t - first).max(0.0);
-                        match self.with_record(phone, |a| a.rec.add(t, "button", json!({"name": name}), "gesture", None, None)) {
+                        match self.with_record(phone, |a| {
+                            if a.paused.load(Ordering::SeqCst) || a.pause_epoch.load(Ordering::SeqCst) != epoch {
+                                return Ok(0);
+                            }
+                            a.rec.add(t, "button", json!({"name": name}), "gesture", None, None)
+                        }) {
+                            Ok(Ok(0)) => continue,
                             Ok(Ok(_)) => self.record_event(hub, phone),
                             Ok(Err(error)) => { self.record_limit(hub, phone, error); return false; }
                             Err(_) => return false,
@@ -789,11 +819,15 @@ impl Shared {
         let req = self.next_req.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.pending.lock().unwrap().insert(req, tx);
-        let sent =
-            self.daemon.lock().unwrap().command(phone, InputCmd::Command { req, body: body.to_string() });
-        if let Err(e) = sent {
+        let command = InputCmd::Command { req, body: body.to_string() };
+        let sent = self.daemon.lock().unwrap().command_confirmed(phone, command, end);
+        let sent = sent.and_then(|confirmation| {
+            confirmation.recv_timeout(end.saturating_duration_since(Instant::now()))
+                .map_err(|_| "нет подтверждения отправки команды компаньону".to_owned())?
+        });
+        if let Err(error) = sent {
             self.pending.lock().unwrap().remove(&req);
-            return Err(e);
+            return Err(error);
         }
         match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
             Ok((true, text)) => serde_json::from_str(&text).map_err(|e| format!("ответ компаньона: {e}")),
@@ -1023,7 +1057,7 @@ impl Handler<ClientState> for Handle {
                 return hub.error(client, id, "нужен номер запроса");
             };
             let cancelled = hub.with_clients(|clients| clients.get_mut(&client)
-                .is_some_and(|c| c.data.queued_requests.remove(&request)));
+                .is_some_and(|c| c.data.queued_requests.remove(&request).is_some()));
             if id.is_some() {
                 hub.reply(client, id, json!({"ev":"Ok","cancelled":cancelled}));
             }
@@ -1091,15 +1125,31 @@ impl Handler<ClientState> for Handle {
                     while shared.record_workers.lock().unwrap().contains(&phone) {
                         thread::sleep(Duration::from_millis(20));
                     }
-                    let Some(a) = shared.records.lock().unwrap().remove(&phone) else {
-                        return hub.error(client, id, format!("нет записи телефона {phone}"));
+                    let result = {
+                        let mut records = shared.records.lock().unwrap();
+                        let Some(a) = records.get_mut(&phone) else {
+                            drop(records);
+                            return hub.error(client, id, format!("нет записи телефона {phone}"));
+                        };
+                        let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+                            format!("Запись {}", a.rec.app.as_deref().unwrap_or("сценарий"))
+                        });
+                        let origin = origin.unwrap_or_default();
+                        let (lua, problem) = a.rec.script(&name, &origin);
+                        let steps = a.rec.steps.len() as u32;
+                        let result = to_value(&ServerMsg::RecordResult { phone, name, origin, lua, problem, steps });
+                        // Оставляем место для идентификатора, который добавляет Hub.
+                        if result.to_string().len() > pcdock_net::MAX_JSON_PACKET - 32 {
+                            a.rec.status = "error";
+                            a.rec.notice = Some("результат слишком велик, сократите запись".into());
+                            a.stop.store(false, Ordering::SeqCst);
+                            drop(records);
+                            shared.record_event(&hub, phone);
+                            return hub.error(client, id, "результат слишком велик, сократите запись");
+                        }
+                        records.remove(&phone);
+                        result
                     };
-                    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
-                        a.rec.snapshot(phone)["default_name"].as_str().unwrap_or("Запись").to_string()
-                    });
-                    let origin = origin.unwrap_or_default();
-                    let (lua, problem) = a.rec.script(&name, &origin);
-                    let steps = a.rec.steps.len() as u32;
                     hub.broadcast(
                         |c| role_allows(&c.role, "RecordState"),
                         &to_value(&ServerMsg::RecordState {
@@ -1107,7 +1157,7 @@ impl Handler<ClientState> for Handle {
                             state: json!({"phone": phone, "status": "stopped", "steps": []}),
                         }),
                     );
-                    hub.reply(client, id, to_value(&ServerMsg::RecordResult { phone, name, origin, lua, problem, steps }));
+                    hub.reply(client, id, result);
                 });
                 if let Err(error) = started {
                     let _ = self.shared.with_record(phone, |a| a.stop.store(false, Ordering::SeqCst));
@@ -1455,7 +1505,7 @@ impl Handler<ClientState> for Handle {
                 device_call(phone, Ok(DeviceOp::CompanionInstall { path, sha256 }))
             }
             ClientMsg::MobileNetworkInfo { phone, subscription, url } => {
-                device_call(phone, Ok(DeviceOp::MobileNetworkInfo { subscription, url, deadline }))
+                device_call(phone, Ok(DeviceOp::MobileNetworkInfo { subscription, url }))
             }
             ClientMsg::NetworkInfo { phone } => {
                 device_call(phone, Ok(DeviceOp::NetworkInfo))
@@ -1480,22 +1530,22 @@ impl Handler<ClientState> for Handle {
                     Some("serial") => Some(Some(pcdock_core::link::Transport::Serial)),
                     Some(_) => return fail("prefer: usb, adb, serial или auto".into()),
                 };
-                let r = self.shared.daemon.lock().unwrap().set_connect_policy(
-                    serial.as_deref(),
-                    prefer,
-                    fallback_secs,
-                    scan_secs,
-                    if_unset,
-                );
-                match r {
-                    Ok(chosen) => {
-                        if id.is_some() {
-                            match chosen {
-                                Some(c) => reply(ServerMsg::ConnectPolicy { chosen: Some(c.to_string()) }),
-                                None => reply(ServerMsg::Ok),
-                            }
-                        }
-                    }
+                let result = {
+                    let mut farm = self.shared.daemon.lock().unwrap();
+                    farm.set_connect_policy(serial.as_deref(), prefer, fallback_secs, scan_secs, if_unset)
+                        .map(|chosen| {
+                            let saved = serial.as_deref().and_then(|s| farm.preferred_transport(s));
+                            (chosen, saved)
+                        })
+                };
+                match result {
+                    Ok((Some(chosen), saved)) if id.is_some() => reply(ServerMsg::ConnectPolicy {
+                        chosen: Some(chosen.to_string()),
+                        prefer: saved.map(|transport| transport.to_string()),
+                        skipped: chosen == "unchanged",
+                    }),
+                    Ok(_) if id.is_some() => reply(ServerMsg::Ok),
+                    Ok(_) => {}
                     Err(e) => fail(e),
                 }
             }
@@ -1622,14 +1672,14 @@ impl Handle {
             Some(f) => f.roots.clone(),
             None => DEFAULT_ROOTS.iter().map(|s| s.to_string()).collect(),
         };
-        let queued_request = id;
-        if let Some(request) = queued_request {
-            let inserted = hub.with_clients(|clients| clients.get_mut(&client)
-                .is_some_and(|client| client.data.queued_requests.insert(request)));
-            if !inserted {
-                return fail("запрос уже в очереди".into());
-            }
-        }
+        let ticket = if let Some(request) = id {
+            let token = hub.with_clients(|clients| clients.get_mut(&client)?.data.queue_request(request));
+            let Some(token) = token else { return fail("запрос уже в очереди".into()); };
+            Some((request, token))
+        } else {
+            None
+        };
+        let job_ticket = ticket.clone();
         let job_hub = hub.clone();
         let queue_serial = setting.then(|| serial.clone());
         let start_by = if setting {
@@ -1642,9 +1692,9 @@ impl Handle {
             if job_hub.role_of(client).as_ref() == "none" {
                 return;
             }
-            if let Some(request) = queued_request {
+            if let Some((request, token)) = job_ticket {
                 let active = job_hub.with_clients(|clients| clients.get_mut(&client)
-                    .is_some_and(|client| client.data.queued_requests.remove(&request)));
+                    .is_some_and(|client| client.data.claim_request(request, &token)));
                 if !active {
                     return;
                 }
@@ -1694,10 +1744,10 @@ impl Handle {
             })
         };
         if let Err(error) = queued {
-            if let Some(request) = queued_request {
+            if let Some((request, token)) = ticket {
                 hub.with_clients(|clients| {
                     if let Some(c) = clients.get_mut(&client) {
-                        c.data.queued_requests.remove(&request);
+                        c.data.claim_request(request, &token);
                     }
                 });
             }
