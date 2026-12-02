@@ -60,6 +60,22 @@ pub struct AoaStrings {
     pub serial: String,
 }
 
+/// Адрес в строке AOA `uri` по умолчанию. Его Android показывает, когда на телефоне нет приложения с подходящим
+/// фильтром аксессуара («Нет приложений для этого USB-аксессуара»), и предлагает открыть в браузере.
+pub const DEFAULT_AOA_URI: &str = "https://pc-dock.local";
+/// Переменная окружения, которой хост задаёт свой `uri` (например, страницу установки приложения-приёмника).
+pub const AOA_URI_ENV: &str = "PCDOCK_AOA_URI";
+
+/// `uri` из значения переменной: только печатный ASCII длиной 1..=255, иначе адрес по умолчанию.
+pub fn aoa_uri_from(value: Option<&str>) -> String {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() && v.len() <= 255 && v.bytes().all(|b| (0x21..0x7f).contains(&b)) => {
+            v.to_string()
+        }
+        _ => DEFAULT_AOA_URI.to_string(),
+    }
+}
+
 impl Default for AoaStrings {
     fn default() -> Self {
         Self {
@@ -67,7 +83,7 @@ impl Default for AoaStrings {
             model: "DeviceMedia".into(),
             description: "Screen Stream".into(),
             version: "1.0".into(),
-            uri: "https://pc-dock.local".into(),
+            uri: aoa_uri_from(std::env::var(AOA_URI_ENV).ok().as_deref()),
             serial: String::new(),
         }
     }
@@ -383,6 +399,16 @@ mod tests {
         assert_eq!(reqs[6].request, AOA_START);
         assert_eq!(parse_protocol(&[2, 0]), Some(2));
         assert_eq!(parse_protocol(&[2]), None);
+    }
+
+    #[test]
+    fn aoa_uri_from_env_value() {
+        assert_eq!(aoa_uri_from(None), DEFAULT_AOA_URI);
+        assert_eq!(aoa_uri_from(Some("")), DEFAULT_AOA_URI);
+        assert_eq!(aoa_uri_from(Some(" https://example.com/android ")), "https://example.com/android");
+        assert_eq!(aoa_uri_from(Some("https://example.com/a b")), DEFAULT_AOA_URI, "пробел внутри");
+        assert_eq!(aoa_uri_from(Some("https://пример.com")), DEFAULT_AOA_URI, "не ASCII");
+        assert_eq!(aoa_uri_from(Some(&"x".repeat(256))), DEFAULT_AOA_URI, "длиннее 255");
     }
 
     /// Измерено на телефоне (Chrome, все четыре поворота): отправили (fx, fy), точка легла в (X, Y) картинки.
