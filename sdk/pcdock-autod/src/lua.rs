@@ -1137,6 +1137,13 @@ impl UserData for PhoneHandle {
         methods.add_method("companion_restart", |_, t, ()| {
             device_json(t, json!({"op": "CompanionRestart"})).map(|_| ())
         });
+        // Команда прямо компаньону (`CompanionCall`, PROTOCOL.md §9): `p:companion{op = "PublicIp"}` → таблица ответа.
+        // Работает по USB-аксессуару без ADB. Добавка pynelo.
+        methods.add_method("companion", |lua, t, call: Table| {
+            let (mut nodes, mut strings) = (MAX_JSON_NODES, MAX_JSON_STRINGS);
+            let call = lua_to_json(&Value::Table(call), 0, &mut nodes, &mut strings)?;
+            device_call(lua, t, json!({"op": "CompanionCall", "call": call}))
+        });
         methods
             .add_method("wifi", |lua, t, on: bool| device_call(lua, t, json!({"op": "SetWifi", "on": on})));
         methods.add_method("public_ip", |_, t, (url, timeout): (Option<String>, Option<f64>)| {
