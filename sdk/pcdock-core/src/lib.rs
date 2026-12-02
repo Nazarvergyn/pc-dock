@@ -7,3 +7,5 @@ pub mod input;
 pub mod link;
 pub mod packet;
 pub mod session;
+#[cfg(feature = "vision")]
+pub mod vision;

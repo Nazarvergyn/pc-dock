@@ -154,16 +154,6 @@ impl Conn {
         }
     }
 
-    /// Следующее сообщение `Status` (ответы приложения на телефоне), пропуская остальные рассылки.
-    fn status(&mut self) -> ServerMsg {
-        loop {
-            let m: ServerMsg = serde_json::from_value(self.json()).unwrap();
-            if matches!(m, ServerMsg::Status { .. }) {
-                return m;
-            }
-        }
-    }
-
     /// Следующее JSON-сообщение сервера как `ServerMsg`, не считая рассылки о состояниях телефонов
     /// (они приходят всем и могут вклиниться между ответами).
     fn msg(&mut self) -> ServerMsg {
@@ -238,7 +228,7 @@ fn tcp_hello_watch_input_and_frame() {
     let mut c = Conn::open(addr);
 
     c.expect_hello();
-    c.send(&ClientMsg::List);
+    c.send(&ClientMsg::List {});
     match c.msg() {
         ServerMsg::Phones { phones, details } => {
             assert_eq!(phones, vec![7]);
@@ -307,7 +297,7 @@ fn request_ids_are_echoed_in_replies() {
 #[test]
 fn ws_watch_and_typed_binary_frame() {
     let (farm, phone) = farm_with_phone(9);
-    let serve = Serve::new(farm);
+    let serve = Serve::with_token(farm, Some("test-token".into()));
     let addr = serve.run_ws("127.0.0.1:0").unwrap();
     let (mut ws, _) = tungstenite::connect(format!("ws://{addr}/")).map_err(|e| format!("{e:?}")).unwrap();
 
@@ -323,6 +313,10 @@ fn ws_watch_and_typed_binary_frame() {
         }
     }
     assert!(matches!(next_json(&mut ws), ServerMsg::Hello { .. }));
+    ws.send(tungstenite::Message::Text(r#"{"op":"List"}"#.into())).unwrap();
+    assert!(matches!(next_json(&mut ws), ServerMsg::Error { .. }));
+    ws.send(tungstenite::Message::Text(r#"{"op":"Auth","token":"test-token"}"#.into())).unwrap();
+    assert_eq!(next_json(&mut ws), ServerMsg::Authed);
     ws.send(tungstenite::Message::Text(r#"{"op":"List"}"#.into())).unwrap();
     assert!(matches!(next_json(&mut ws), ServerMsg::Phones { phones, .. } if phones == vec![9]));
     ws.send(tungstenite::Message::Text(r#"{"op":"Watch","phone":9}"#.into())).unwrap();
@@ -348,13 +342,13 @@ fn local_watch_and_frame() {
     };
 
     let (farm, phone) = farm_with_phone(5);
-    let serve = Serve::new(farm);
+    let serve = Serve::with_token(farm, Some("test-token".into()));
     let name = format!("pcdock-test-{}", std::process::id());
     serve.run_local(&name).unwrap();
     std::thread::sleep(Duration::from_millis(100));
 
-    let ns = Box::leak(name.into_boxed_str()) as &'static str;
-    let mut sock = LocalStream::connect(ns.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+    let mut sock = LocalStream::connect(name.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+    sock.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
     let recv = |sock: &mut LocalStream| -> (u8, Vec<u8>) {
         let mut len = [0u8; 4];
         sock.read_exact(&mut len).unwrap();
@@ -366,11 +360,21 @@ fn local_watch_and_frame() {
     assert_eq!(hello.0, PKG_JSON);
     assert!(String::from_utf8_lossy(&hello.1).contains("Hello"));
 
-    let body = br#"{"op":"Watch","phone":5}"#;
-    let mut env = ((1 + body.len()) as u32).to_le_bytes().to_vec();
-    env.push(PKG_JSON);
-    env.extend_from_slice(body);
-    sock.write_all(&env).unwrap();
+    let send = |sock: &mut LocalStream, body: &[u8]| {
+        let mut env = ((1 + body.len()) as u32).to_le_bytes().to_vec();
+        env.push(PKG_JSON);
+        env.extend_from_slice(body);
+        sock.write_all(&env).unwrap();
+    };
+    let watch = br#"{"op":"Watch","phone":5}"#;
+    send(&mut sock, watch);
+    assert!(matches!(
+        serde_json::from_slice::<ServerMsg>(&recv(&mut sock).1).unwrap(),
+        ServerMsg::Error { .. }
+    ));
+    send(&mut sock, br#"{"op":"Auth","token":"test-token"}"#);
+    assert_eq!(serde_json::from_slice::<ServerMsg>(&recv(&mut sock).1).unwrap(), ServerMsg::Authed);
+    send(&mut sock, watch);
     let (kind, reply) = recv(&mut sock);
     assert_eq!(kind, PKG_JSON);
     assert_eq!(
@@ -393,7 +397,7 @@ fn token_is_required_before_anything_else() {
     c.expect_hello(); // приветствие идёт до пароля
 
     // Без пароля команды не исполняются.
-    c.send(&ClientMsg::List);
+    c.send(&ClientMsg::List {});
     assert!(matches!(c.msg(), ServerMsg::Error { .. }));
 
     // Неверный пароль отклоняется.
@@ -403,7 +407,7 @@ fn token_is_required_before_anything_else() {
     // Верный открывает доступ.
     c.send(&ClientMsg::Auth { token: "s3cret".into() });
     assert_eq!(c.msg(), ServerMsg::Authed);
-    c.send(&ClientMsg::List);
+    c.send(&ClientMsg::List {});
     assert!(matches!(c.msg(), ServerMsg::Phones { phones, .. } if phones.is_empty()));
 }
 
@@ -585,81 +589,4 @@ fn a_client_that_never_reads_cannot_stall_the_others() {
         }
         assert!(t1.elapsed() < Duration::from_secs(10), "сервер не отключил клиента");
     }
-}
-
-#[test]
-fn app_requests_reach_the_phone_and_replies_go_to_the_requester_without_watch() {
-    let (farm, phone) = farm_with_phone(5);
-    let serve = Serve::new(farm);
-    let addr = serve.run_tcp("127.0.0.1:0").unwrap();
-    let mut asker = Conn::open(addr);
-    asker.expect_hello();
-    let mut other = Conn::open(addr);
-    other.expect_hello();
-
-    asker.send_raw(r#"{"op":"AppLaunch","phone":5,"request":7,"package":"com.example.app","id":1}"#);
-    assert_eq!(asker.reply()["ev"], "Ok");
-    asker.send_raw(r#"{"op":"AppUiDump","phone":5,"request":8}"#);
-    asker
-        .send_raw(r#"{"op":"AppExitInfo","phone":5,"request":9,"since_ms":100,"package":"com.example.app"}"#);
-    asker.send_raw(r#"{"op":"IpCheck","phone":5,"request":10,"url":"https://example.com/ip"}"#);
-    asker.send_raw(concat!(
-        r#"{"op":"HttpLocal","phone":5,"request":12,"method":"POST","url":"http://192.168.1.1/cgi?1","#,
-        r#""headers":{"Referer":"http://192.168.1.1/","Content-Type":"text/plain"},"body":"[x]","timeout_ms":5000}"#
-    ));
-    asker.send_raw(r#"{"op":"HttpLocal","phone":5,"request":13,"url":"http://192.168.1.1/"}"#);
-    asker.send_raw(r#"{"op":"AppTypeText","phone":5,"request":14,"text":"Привет 👋 #тест\nстрока"}"#);
-    asker.send_raw(r#"{"op":"AppSetWifi","phone":5,"request":15,"on":false}"#);
-    asker.send_raw(r#"{"op":"AppListApps","phone":5,"request":11,"id":2}"#);
-    assert_eq!(asker.reply()["ev"], "Ok");
-    let t0 = Instant::now();
-    while !phone.log().contains("ListApps") && t0.elapsed() < Duration::from_secs(3) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let log = phone.log();
-    for want in [
-        r#"LaunchApp { request: 7, package: "com.example.app" }"#,
-        "UiDump { request: 8 }",
-        r#"ExitInfo { request: 9, since_ms: 100, package: "com.example.app" }"#,
-        r#"IpCheck { request: 10, url: "https://example.com/ip" }"#,
-        concat!(
-            r#"HttpLocal { request: 12, method: "POST", url: "http://192.168.1.1/cgi?1", headers: [("Content-Type", "text/plain"), "#,
-            r#"("Referer", "http://192.168.1.1/")], body: "[x]", timeout_ms: 5000 }"#
-        ),
-        r#"HttpLocal { request: 13, method: "GET", url: "http://192.168.1.1/", headers: [], body: "", timeout_ms: 0 }"#,
-        r#"TypeText { request: 14, text: "Привет 👋 #тест\nстрока" }"#,
-        "SetWifi { request: 15, on: false }",
-        "ListApps { request: 11 }",
-    ] {
-        assert!(log.contains(want), "нет {want} в\n{log}");
-    }
-
-    // Ответ телефона приходит тому, кто спрашивал, хотя он не подписан на кадры; остальным — нет.
-    phone.push(Event::Status(pcdock_core::packet::Status { code: 18, detail: "7 ok".into() }));
-    match asker.status() {
-        ServerMsg::Status { phone: 5, code: 18, detail } => assert_eq!(detail, "7 ok"),
-        m => panic!("ждали Status 18, пришло {m:?}"),
-    }
-    let reply =
-        r#"12 {"ok":true,"code":401,"body":"[error]0","headers":{"set-cookie":"JSESSIONID=1"},"ms":30}"#;
-    phone.push(Event::Status(pcdock_core::packet::Status { code: 24, detail: reply.into() }));
-    match asker.status() {
-        ServerMsg::Status { phone: 5, code: 24, detail } => assert_eq!(detail, reply),
-        m => panic!("ждали Status 24, пришло {m:?}"),
-    }
-    let reply = r#"14 {"ok":true,"method":"clipboard","reason":"no_service","ms":3}"#;
-    phone.push(Event::Status(pcdock_core::packet::Status { code: 25, detail: reply.into() }));
-    match asker.status() {
-        ServerMsg::Status { phone: 5, code: 25, detail } => assert_eq!(detail, reply),
-        m => panic!("ждали Status 25, пришло {m:?}"),
-    }
-    let reply = r#"15 {"ok":true,"enabled":false,"method":"quick_settings","ms":900}"#;
-    phone.push(Event::Status(pcdock_core::packet::Status { code: 26, detail: reply.into() }));
-    match asker.status() {
-        ServerMsg::Status { phone: 5, code: 26, detail } => assert_eq!(detail, reply),
-        m => panic!("ждали Status 26, пришло {m:?}"),
-    }
-    other.send_raw(r#"{"op":"List","id":3}"#);
-    let m = other.msg();
-    assert!(matches!(m, ServerMsg::Phones { .. }), "Status не должен доходить до чужого клиента: {m:?}");
 }

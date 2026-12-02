@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Собирает сайт: лендинг (site/index.html), документацию (sdk/docs/*.md -> docs/*.html), установщики.
 
-    pip install markdown && python3 site/build.py [выходная_папка]      # по умолчанию _site
+    pip install -r site/requirements.txt && python3 site/build.py [выходная_папка]
 """
 import html
 import re
@@ -9,18 +9,18 @@ import shutil
 import sys
 from pathlib import Path
 
-import markdown
-
 ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 DOCS = ROOT / "sdk" / "docs"
-OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "_site"
 REPO = "https://github.com/toxic-sunflower/pc-dock"
+MARKER = ".pcdock-site-output"
 
 # Порядок и названия в боковом меню.
 PAGES = [
+    ("what-is-pcdock", "Что это и зачем"),
     ("install", "Установка"),
     ("getting-started", "Быстрый старт"),
+    ("recipes", "Рецепты"),
     ("operations", "Эксплуатация"),
     ("protocol", "Протокол"),
     ("daemon", "pcdockd"),
@@ -62,6 +62,8 @@ def fix_links(body, page_dir):
 
 
 def render(md_path):
+    import markdown
+
     md = markdown.Markdown(
         extensions=["tables", "fenced_code", "toc", "sane_lists"],
         extension_configs={"toc": {"slugify": lambda v, s: slug(v)}},
@@ -80,15 +82,33 @@ def page(title, nav, body):
 """
 
 
+def prepare_output(path, root=ROOT):
+    out = path.resolve()
+    if out == root or not out.is_relative_to(root):
+        raise ValueError("выходная папка должна находиться внутри репозитория")
+    if out.exists():
+        if not out.is_dir():
+            raise ValueError("выходной путь должен быть каталогом")
+        if any(out.iterdir()):
+            marker = out / MARKER
+            if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="utf-8") != "PC Dock site\n":
+                raise ValueError("выходная папка должна быть пустой или ранее созданной генератором сайта")
+            shutil.rmtree(out)
+    (out / "docs").mkdir(parents=True)
+    (out / MARKER).write_text("PC Dock site\n", encoding="utf-8")
+    return out
+
+
 def main():
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    (OUT / "docs").mkdir(parents=True)
-    shutil.copy(SITE / "index.html", OUT / "index.html")
-    shutil.copy(SITE / "style.css", OUT / "style.css")
+    try:
+        out = prepare_output(Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "_site")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    shutil.copy(SITE / "index.html", out / "index.html")
+    shutil.copy(SITE / "style.css", out / "style.css")
     for f in ("install.sh", "install.ps1"):
-        shutil.copy(ROOT / f, OUT / f)
-    (OUT / ".nojekyll").write_text("")
+        shutil.copy(ROOT / f, out / f)
+    (out / ".nojekyll").write_text("")
 
     known = {p for p, _ in PAGES}
     extra = sorted(p.stem for p in DOCS.glob("*.md") if p.stem not in known and p.stem != "README")
@@ -108,11 +128,11 @@ def main():
         src = DOCS / f"{stem}.md"
         if not src.exists():
             continue
-        (OUT / "docs" / f"{stem}.html").write_text(page(titles[stem], nav_for(stem), render(src)), encoding="utf-8")
+        (out / "docs" / f"{stem}.html").write_text(page(titles[stem], nav_for(stem), render(src)), encoding="utf-8")
     # docs/index.html: оглавление (README документации)
     readme = DOCS / "README.md"
-    (OUT / "docs" / "index.html").write_text(page("Документация", nav_for(""), render(readme)), encoding="utf-8")
-    print(f"сайт собран: {OUT}")
+    (out / "docs" / "index.html").write_text(page("Документация", nav_for(""), render(readme)), encoding="utf-8")
+    print(f"сайт собран: {out}")
 
 
 if __name__ == "__main__":

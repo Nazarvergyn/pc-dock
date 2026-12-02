@@ -1,10 +1,46 @@
 # Протокол демонов (версия 1)
 
-Это единственный внешний интерфейс продукта. Его говорят оба демона: `pcdockd` (ферма телефонов) и `pcdock-autod` (автоматизация).
-Общее (конверт, версия, пароль, номера запросов) описано в первой части, сообщения каждого демона в следующих.
+## Что это и как читать
 
-Для телефонов и ПК есть ещё один протокол: между ПК и самим телефоном ([`PROTOCOL.md`](../../devices/android/PROTOCOL.md)). Клиентам демонов он
-не нужен.
+Протокол это договорённость о том, **как ваша программа разговаривает с демоном**: что отправить, чтобы телефон нажал кнопку, и что демон ответит. Любая программа
+на любом языке может быть клиентом: нужно открыть соединение и обмениваться сообщениями.
+
+Устройство разговора очень простое:
+
+1. Вы открываете соединение с демоном (TCP на `127.0.0.1:9001` для `pcdockd`, `9101` для `pcdock-autod`; либо WebSocket для браузера).
+2. Демон сразу присылает приветствие `{"ev":"Hello", …}`: он сообщает версию протокола и своё имя.
+3. Вы отправляете **команду**: JSON-объект, в котором поле `op` называет действие, а остальные поля его параметры.
+4. Демон отвечает **событием**: JSON-объект, в котором поле `ev` называет, что это.
+
+**Примеры запросов после `Hello` и успешной авторизации.**
+
+```
+→ {"op": "List", "id": 1}
+← {"ev": "Phones", "id": 1, "phones": [1],
+   "details": [{"phone": 1, "state": "ready", "transport": "adb", "serial": "35022250", "name": "pcdock-server/1.0",
+                "display": {"screen_w": 1080, "screen_h": 2412, "dpi": 480, "rotation": 0}}]}
+
+→ {"op": "LaunchApp", "phone": 1, "package": "com.android.settings", "id": 2}
+← {"ev": "DeviceResult", "id": 2, "phone": 1, "op": "LaunchApp", "data": {}}
+
+→ {"op": "LaunchApp", "phone": 7, "package": "com.android.settings", "id": 3}
+← {"ev": "Error", "id": 3, "detail": "нет трубки 7"}
+```
+
+Что здесь видно:
+
+- Поле **`id`** необязательное число, которое вы придумываете сами. Демон повторяет его в ответе, так что при нескольких командах сразу вы знаете, какой ответ к какой команде.
+- **`phone`** номер телефона из ответа `List`. Он нужен почти во всех командах.
+- Если что-то не так, приходит **`{"ev":"Error","detail":"…"}`** с понятным текстом. Ошибка всегда говорит, в чём дело.
+- Кроме ответов, демон шлёт **события без `id`**, когда что-то случилось само: телефон подключился (`Appeared`), сменил состояние (`State`), пропал (`Lost`).
+  Клиент может их отображать или игнорировать.
+
+Короткий клиент для опытов: [`sdk/examples/pcdock.py`](../examples/pcdock.py). Пример: `python3 sdk/examples/pcdock.py '{"op":"List"}'`.
+
+**Как устроен документ.** Часть 1 общее для обоих демонов (как упаковываются сообщения, пароль). Часть 2 команды `pcdockd`: телефоны, экран, ввод, приложения, файлы, запись.
+Часть 3 команды `pcdock-autod`: сценарии, прогоны, цепочки, расписание. Дальше таблицы: для каждой команды поля и ответ. Таблицы это справочник, их не надо читать подряд: ищите нужную команду.
+
+Для телефонов и ПК есть ещё один протокол: между ПК и самим телефоном ([`PROTOCOL.md`](../../devices/android/PROTOCOL.md)). Клиентам демонов он не нужен.
 
 ## 1. Общее
 
@@ -30,24 +66,23 @@
 | `3` | данные файла (`pcdockd`, в обе стороны) |
 | `4` | вложение прогона (`pcdock-autod`) |
 
-Максимальная длина пакета 32 МБ.
+Максимальная длина пакета 32 МиБ, включая байт типа. До авторизации принимаются только пакеты длиной до 8 КиБ.
 
 ### Приветствие и версия
 
-Сразу после подключения (до пароля) сервер шлёт `{"ev":"Hello","protocol":1,"server":"pcdockd/0.1.0-alpha.3"}`; у `pcdock-autod` добавляется
+Сразу после подключения (до пароля) сервер шлёт `{"ev":"Hello","protocol":1,"server":"pcdockd/1"}`; у `pcdock-autod` добавляется
 `"role":"autod"`. Клиент проверяет `protocol`. Версия растёт при несовместимых изменениях.
 
 ### Пароль
 
-Если демон запущен с `--token`, первой командой должна быть `{"op":"Auth","token":"…"}`; ответ `{"ev":"Authed"}`. До этого любые другие команды
-получают `Error`, события не приходят. На неверный токен ответ задерживается на 0,5 с.
+На любом слушателе первой командой должна быть `{"op":"Auth","token":"…"}`. Ответ `{"ev":"Authed","server":"pcdockd/0.1.0-alpha.4"}` сообщает версию сборки. На авторизацию отводится 10 с. До неё команды получают `Error`, события недоступны. Неудачные попытки ограничиваются по адресу клиента. Соединение закрывается после 15 мин без обмена данными. WebSocket принимает браузерные Origin `null`, localhost, loopback и значения из `--ws-origin`.
 
 ### Команды над телефоном
 
 Команды `DeviceInfo`, `DeviceStats`, `AppInfo`, `ForceStop`, `ClearAppData`, `UninstallApp`, `InstallApk`, `Logcat`, `SetMobileData`,
 `StayAwake`, `ScreenState`, `Button` отвечают событием `{"ev":"DeviceResult","phone":N,"op":"ИМЯ","data":{…}}` (с тем же `id`). Выполняются
-по ADB в отдельном потоке (установка не задерживает остальных); у телефона должен быть известен серийник и доступен ADB, иначе ответ `Error`.
-Демон запуска `pcdockd --no-device-ops` их отключает.
+по ADB в общем пуле с ограниченной очередью (при заполнении возвращается `Error`); у телефона должен быть известен серийник и доступен ADB, иначе ответ `Error`.
+`pcdockd --no-device-ops` отключает эти команды. Для AOA часть команд выполняется компаньоном. Поиск по UI использует кэш службы спецвозможностей; при недоступном кэше ADB использует `uiautomator dump`.
 
 Элемент экрана (`UiFind`, `UiDump` …): `text`, `desc`, `id`, `class`, `package`, `kind`, `bounds` `[l,t,r,b]` в пикселях, `x`, `y` (центр), `w`, `h` в долях экрана
 (готовы для касания), `clickable`, `enabled`, `checked`, `focused`, `scrollable`. Селектор: `text`, `text_contains`, `id` (целиком или короткое имя), `desc`,
@@ -68,7 +103,7 @@
 ```
 
 Без `id` ответа `Ok` нет, ошибки приходят без `id`. События (сообщения без `id`) приходят независимо от команд. Поле `id` занято
-под номер запроса: идентификаторы вещей (например, сценария) в сообщениях называются иначе (`script`, `run`, `phone`, `transfer`).
+под номер запроса. Идентификаторы сценария, прогона, телефона и передачи передаются отдельными полями. `pcdockd` отклоняет неизвестные поля команды.
 
 ### Медленные клиенты
 
@@ -83,9 +118,9 @@
 | `op` | Поля | Ответ |
 |---|---|---|
 | `List` | | `Phones {phones, details}`; `details`: для каждого `{phone, state, transport, address, serial, name, display, error?}`; `error {code, detail}` есть у телефона, который не готов (подсказка по состоянию или последняя ошибка демона) |
-| `SetConnectPolicy` | `serial?`, `prefer?` (`usb`/`adb`/`serial`/`auto`), `fallback_secs?`, `scan_secs?`, `if_unset?` | правила выбора пути на ходу: предпочтение (для телефона или общее), через сколько секунд пробовать другой путь (0: не переключаться), период поиска; `if_unset`: не менять, если для телефона `serial` предпочтение уже задано. Ответ `Ok`, а при `serial` и `prefer` `ConnectPolicy {chosen}`: `same` (уже так), `switching` (переключаем), `connecting` (подключаем) |
+| `SetConnectPolicy` | `serial?`, `prefer?` (`usb`/`adb`/`serial`/`auto`), `fallback_secs?`, `scan_secs?`, `if_unset?` | правила выбора пути на ходу: предпочтение (для телефона или общее), через сколько секунд пробовать другой путь (0: не переключаться), период поиска; `if_unset`: не менять, если для телефона `serial` предпочтение уже задано. Ответ `Ok`, а при `serial` и `prefer` `ConnectPolicy {chosen, prefer, skipped}`: `same` (уже так), `switching` (переключаем), `connecting` (подключаем), `unchanged` (сохранено прежнее предпочтение). Поле `prefer` содержит действующее предпочтение телефона, `skipped` равно `true` при пропуске по `if_unset` |
 | `Health` | | `Health {server, protocol, phones, errors}`; `phones` как `details` в `List`; `errors`: последние 100 ошибок `{at, phone, kind, detail}` (обрыв связи, предупреждения, битые пакеты, сбои команд над телефоном) |
-| `Watch` | `phone`, `fps?`, `on_change?`, `audio?` | `Watched`; затем последний кадр из кэша. Повторный `Watch` меняет условия |
+| `Watch` | `phone`, `fps?`, `on_change?`, `audio?`, `region?` | `Watched`; затем последний кадр из кэша. Повторный `Watch` меняет условия |
 | `Unwatch` | `phone` | `Watched {on:false}` |
 | `Snapshot` | `phone` | `Ok` (если был `id`) и один видеопакет только вам; нет кадра: `Error` |
 | `TouchEx` | `phone, cid, phase, x, y, width?, height?, pressure?` | `Ok` (если был `id`) |
@@ -109,7 +144,7 @@
 | `SetPackageVerifier` | `phone`, `on` | проверка приложений при установке по ADB |
 | `GetClipboard`, `SetClipboard` | `phone` / `phone`, `text` | `data.text`; по ADB ошибка, нужен компаньон |
 | `CompanionPermissions` | `phone` | выдать компаньону права по ADB; `data.granted`, `data.failed` |
-| `CompanionCall` | `phone`, `call` (`{"op": …}`) | команда прямо компаньону по USB-аксессуару (см. PROTOCOL.md §9), `data` ответа компаньона |
+| `CompanionCall` | `phone`, `call` (`{"op": …}`) | команда прямо компаньону по [протоколу ПК ↔ Android](../../devices/android/PROTOCOL.md#9-команды-компаньону-без-adb), `data` ответа компаньона |
 | `CompanionRestart` | `phone` | остановить и запустить приложение-компаньон; `data.accessibility_was_on`: была ли включена служба спецвозможностей |
 | `CompanionInstall` | `phone`, `path`, `sha256?` | `InstallApk` APK компаньона, затем права и запуск; ответ как у `CompanionPermissions` |
 | `PublicIp` | `phone`, `url?` | `data.ip`; `url`: свой адрес проверки (http/https, в ответе адрес в тексте) |
@@ -117,7 +152,7 @@
 | `StayAwake` | `phone`, `on` | `data.previous`: прежнее значение настройки |
 | `ScreenState` | `phone` | `wakefulness`, `on`, `locked` |
 | `Button` | `phone`, `name` | `back home recents menu power wakeup sleep volume_up volume_down volume_mute enter delete tab` |
-| `LaunchApp` | `phone`, `package`, `activity?` | запустить приложение (пакет из блок-листа отклоняется) |
+| `LaunchApp` | `phone`, `package`, `activity?` | запустить приложение (пакет из списка подсказок запуска отклоняется) |
 | `ListApps` | `phone`, `all?` | `data.packages`: со значком запуска, с `all` все |
 | `ForegroundApp` | `phone` | `data.package`, `data.activity`, `data.blocked` |
 | `UiDump`, `UiElements` | `phone` | `data.elements`: все элементы экрана / готовый список для показа (`kind`: `button field switch image list text other`) |
@@ -127,30 +162,15 @@
 | `TypeText` | `phone`, `text` | набрать текст в поле в фокусе (по ADB печатный ASCII) |
 | `NetworkInfo` | `phone` | `data.online`, `data.local_ip`, `data.interface` |
 | `SetAirplaneMode` | `phone`, `on` | режим полёта |
-| `SetBlocklist` | `packages` | блок-лист пакетов (маска `*` в начале или конце), общий на демон; `Ok` |
+| `SetBlocklist` | `packages` | список подсказок запуска (маска `*` в начале или конце), общий на демон; `Ok` |
 | `SetStream` | `phone, video, audio` | |
 | `FilePut` | `phone, dest, size, media?` | `FileReady {transfer}`, затем данные клиента (тип 3), итог `FileDone`/`FileFailed` |
 | `FileGet` | `phone, src` | `FileInfo {transfer, size}`, данные сервера (тип 3), итог `FileDone`/`FileFailed` |
 | `FileList` | `phone, path` | `Files {phone, path, names}` |
 | `FileDelete` | `phone, path` | `Ok` |
 | `FileCancel` | `transfer` | `Ok` |
-| `Pin` | `spec` (`usb:1-2.3`, `usb:СЕРИЙНИК`, `adb:СЕРИЙНИК`, `serial:ПУТЬ`) | закрепить телефон на ходу; `Ok`, затем `Appeared` при ближайшем обнаружении. Для `pcdockd --manual`: приложение подключает телефоны по одному |
-| `Unpin` | `spec` | снять закрепление: телефон отключается (USB возвращается в обычный режим), `Lost` |
-| `AppEvents` | `phone, on` | получать `Status` приложения телефона (передний план 16/17, ответы) без `Watch`; `Ok` |
-| `LaunchApp` | `phone, request, package` | открыть приложение; ответ событием `Status` 18 `"<request> <результат>"` |
-| `ListApps` | `phone, request` | приложения с главным экраном; `Status` 19 `"<request> <JSON>"` |
-| `UiDump` | `phone, request` | элементы экрана (uiautomator XML); `Status` 20 частями `"<request> <i>/<n> <часть>"` |
-| `ExitInfo` | `phone, request, since_ms, package` | причины завершения приложения; `Status` 22 `"<request> <JSON>"` |
-| `IpCheck` | `phone, request, url` | HTTPS GET по сети телефона (`https://` только); `Status` 23 `"<request> <JSON>"` |
-| `HttpLocal` | `phone, request, url`, `method?` (`GET` по умолчанию, `POST`), `headers?` (`{"имя":"значение"}`), `body?` (только `POST`, ≤ 64 КБ), `timeout_ms?` (0/нет — 10 с, не больше 30 с) | HTTP-запрос к устройству локальной Wi-Fi-сети телефона (админка роутера, в Wi-Fi которого телефон, а компьютер — нет); `url` — `http(s)://` с IPv4 частной сети (10/8, 172.16/12, 192.168/16, 169.254/16). `Status` 24 `"<request> <JSON>"`: `{"ok":true,"code":401,"body":"…","headers":{"set-cookie":"…"},"ms":35}` (любой код HTTP — успех) или `{"ok":false,"error":"no_wifi","ms":2}` |
-| `TypeText` | `phone, request, text` (не пустой, ≤ 16 КБ UTF-8) | ввести текст любого языка (кириллица, эмодзи, переводы строк) в поле с курсором: телефон вставляет его службой специальных возможностей или кладёт в буфер обмена. `Status` 25 `"<request> <JSON>"`: `{"ok":true,"method":"paste"\|"set_text","ms":40}` — текст в поле; `{"ok":true,"method":"clipboard","reason":"no_service","ms":3}` — текст только в буфере обмена, клиент жмёт Ctrl+V сам (`Key` 0xE0, 0x19); `{"ok":false,"error":"bad_request"}` |
-| `SetWifi` | `phone, request, on` | включить/выключить Wi-Fi телефона (возможность 14). `Status` 26 `"<request> <JSON>"`: `{"ok":true,"enabled":true,"method":"api"\|"quick_settings"\|"already","ms":900}` или `{"ok":false,"error":"no_service"\|"tile_not_found"\|"timeout","enabled":false}` |
-| `SetClipboard` | `phone, request, text` (не пустой, ≤ 16 КБ UTF-8) | положить текст в буфер обмена телефона, не вставляя в поле (возможность 15). `Status` 27 `"<request> <JSON>"`: `{"ok":true,"ms":5}` или `{"ok":false,"error":"bad_request"\|"clipboard: …"\|"not_negotiated"}`; старый телефон — `"<request> error unsupported"` |
 
-Запросы к приложению (возможности 7–14, `devices/android/PROTOCOL.md`): ответ `Status` приходит запросившему клиенту и без
-`Watch`. Если телефон не умеет или запрос неверен, ответ всё равно приходит: `"<request> error <причина>"` (`unsupported`,
-`not_active`, `invalid_package`, `invalid_url`, `invalid_request`; у `UiDump` — `"<request> 1/1 error <причина>"`). Сообщения приложения без
-запроса — передний план (`Status` 16/17), «экран изменился» (21) — получают подписчики и те, кто уже спрашивал приложение.
+Для `Watch` с `on_change:true` поле `region: {x,y,width,height}` задаёт область сравнения в долях экрана. По умолчанию сравнение пропускает верхние 7% изображения.
 
 Координаты, размер пятна и сила касания доли `0..1` отображаемой картинки; `phase`: 0 down, 1 move, 2 up, 3 cancel.
 
@@ -169,9 +189,9 @@
 
 ### Подписка на кадры
 
-`Watch {phone, fps?, on_change?, audio?}`: `fps` не чаще стольких кадров в секунду (без него все кадры); `on_change` только кадры, отличающиеся от
+`Watch {phone, fps?, on_change?, audio?, region?}`: `fps` не чаще стольких кадров в секунду (без него все кадры); `on_change` только кадры, отличающиеся от
 предыдущего; `audio` присылать и звук. Видео на телефоне идёт по спросу: нет подписчиков, видео выключено; иначе телефон снимает с частотой
-самого требовательного. Подписки снимаются при отключении клиента. Разрешение кадров всегда оригинальное: демон их не масштабирует.
+самого требовательного. Подписки снимаются при отключении клиента. Демон пересылает кадры с разрешением, которое выдаёт телефон. По умолчанию это исходное разрешение.
 
 ### Видеопакет (тип 1)
 
@@ -223,22 +243,24 @@
 | `Chains` | | `Chains {chains}` |
 | `ChainInfo` | `chain` | `Chain {chain, summary, report}` |
 | `StopChain` | `chain` | `Ok` |
-| `ScheduleList` | | `Schedules {schedules}` |
+| `ScheduleList` | `offset?`, `limit?` | `Schedules {schedules, total, next}`. Для следующей страницы передайте `next` в `offset`. На последней странице `next` равно `null` |
 | `SchedulePut` | `schedule?, name, rule, target, enabled?, skip_if_running?` | `ScheduleSaved {schedule}` |
 | `ScheduleDelete` | `schedule` | `Ok` |
 | `Artifacts` | `run` | `Artifacts {run, names}` |
-| `Artifact` | `run, name` | `Artifact {run, name, size}` и пакет типа 4: `[длина имени u8][имя][содержимое]` |
+| `Artifact` | `run, name, chunked?` | `Artifact {run, name, size}`, затем пакеты типа 4. В режиме `chunked:true` метаданные содержат `chunked:true`, а передачу завершает `ArtifactDone` или `ArtifactFailed` |
+
+Формат пакета типа 4 по умолчанию: `[длина имени u8][имя UTF-8][содержимое]`. Если файл превышает лимит пакета, сервер возвращает `Error`. В режиме `chunked:true`: `[длина имени u8][имя UTF-8][смещение u64 LE][данные до 128 КиБ]`. Смещения отсчитываются от начала файла.
 
 `Run`: `phones` телефоны, выделяемые прогону (по умолчанию все готовые); телефон занимается эксклюзивно, пока прогон идёт; `args` параметры, доступные
-сценарию как `args`; `tests` выполнить только тесты с этими именами; `timeout` срок прогона в секундах; `stay_awake` не давать экранам гаснуть на время
-прогона (прежняя настройка возвращается); `device_logs` в конце сохранить `logcat` каждого телефона в папку прогона (`phone-N-logcat.txt`), `exit_info` список пакетов, для которых сохранить `ExitInfo` (`phone-N-exit-ПАКЕТ.txt`); `wifi_during_run` (`true` или список серийных номеров) включить Wi-Fi на время прогона и вернуть прежнее состояние после; `check_url` адрес проверки IP для `public_ip()` и `wait_online` (в Lua это глобальная `check_url`); `phones` принимает и серийные номера строками; `record` записывать экраны с таким числом кадров в секунду (до 30): `rec-N.mp4`, если на ПК есть `ffmpeg`, иначе кадры JPEG в `rec-N/`. Сбой любого из них идёт в журнал прогона предупреждением. Если в сценарии есть `-- @param`, `args` проверяются по схеме (тип, обязательность, лишние поля) и дополняются значениями по умолчанию.
+сценарию как `args`; `tests` выполнить только тесты с этими именами; `timeout` срок прогона в секундах (по умолчанию 1800); `stay_awake` не давать экранам гаснуть на время
+прогона (прежняя настройка возвращается); `device_logs` в конце сохранить `logcat` каждого телефона в папку прогона (`phone-N-logcat.txt`), `exit_info` список пакетов, для которых сохранить `ExitInfo` (`phone-N-exit-ПАКЕТ.txt`); `wifi_during_run` (`true` или список серийных номеров) включить Wi-Fi на время прогона и вернуть прежнее состояние после; `check_url` адрес проверки IP для `public_ip()` и `wait_online` (в Lua это глобальная `check_url`); `phones` принимает и серийные номера строками; `record` записывать экраны с таким числом кадров в секунду (до 30): `rec-N.avi` (MJPEG), до 15 минут и 128 МиБ на телефон. Сбой любого из них идёт в журнал прогона предупреждением. Если в сценарии есть `-- @param`, `args` проверяются по схеме (тип, обязательность, лишние поля) и дополняются значениями по умолчанию.
 
 `RunChain`: `steps` список `{script, args?, phones?, on_fail?, retries?, pause?, timeout?}`, `rounds` кругов (1), `round_pause` секунд между кругами.
 `on_fail`: `stop` (по умолчанию), `continue`, `retry` (повторить `retries` раз, потом остановить). События цепочки приходят как `RunEvent` с `run` = номер цепочки:
 `chain_start`, `chain_round {round}`, `chain_step {round, step, script, attempt, step_run, status}`, `chain_end {status}`. Итог в `chains/<номер>/chain.json`.
 `Subscribe` принимает и номер цепочки. Всем клиентам приходят `ChainStarted` и `ChainEnded`.
 
-`SchedulePut`: `rule` это `{"every": секунды}`, `{"daily": "ЧЧ:ММ", "days": [1..7], "utc_offset_min": 180}` (1 понедельник) или `{"at": время_мс}`; `target` это
+`SchedulePut`: `rule` это `{"every": секунды}`, `{"daily": "ЧЧ:ММ", "days": [1..7], "utc_offset_min": 180}` (1 понедельник, вместо фиксированного смещения можно задать `time_zone` в формате IANA) или `{"at": время_мс}`; `target` это
 `{"script": id, "args"?, "phones"?}` или `{"chain": описание}`. Расписание хранится в `schedules.json` и переживает перезапуск; пропущенные за простой запуски не
 наверстываются; пока предыдущий запуск идёт, новый пропускается (`skip_if_running: false` отключает).
 
@@ -259,16 +281,18 @@
 | `test_end` | `test, status (passed/failed/error/stopped), duration_ms, asserts_passed, asserts_failed, error` |
 | `run_end` | `status, duration_ms, passed, failed, errors, tests` |
 
-Статус прогона: `passed`, `failed` (проверка не прошла), `error` (ошибка в сценарии или вышло время), `stopped`.
+Статус прогона: `ok` (сценарий без объявленных тестов успешно завершился), `passed` (тесты прошли), `failed` (проверка не прошла), `error` (ошибка в сценарии или вышло время), `stopped`.
 
 ### Хранение
 
-Папка данных (`--data`): `scripts/<id>.lua` и `scripts/index.json` (id → читаемое имя, даты, размер), `runs/<run>/events.jsonl` (все события),
-`runs/<run>/report.json` (итоговый отчёт) и вложения (кадры). Файлы и идентификаторы выдаёт демон; пути от клиента не принимаются.
+Папка данных (`--data`): `scripts/<id>.lua` и `scripts/index.json` (id → читаемое имя, даты, размер), `runs/<run>/events.jsonl` (журнал до 32 МиБ, в памяти до 256 последних событий),
+`runs/<run>/report.json` (итоговый отчёт) и вложения (кадры). Файлы и идентификаторы выдаёт демон. Для завершённых прогонов и цепочек действует хранение до 14 дней и до 128 записей каждого типа.
 
 ## Роли токенов
 
-`pcdockd --role-token РОЛЬ=ТОКЕН` (можно повторять) добавляет токен с ограничением; основной токен остаётся полным. Роли: `view` (список, просмотр, чтение сведений, поиск по экрану), `input` (то же и ввод: касания, клавиши, кнопки, текст), `nofiles` (всё, кроме передачи файлов). Запрещённая команда отвечает `Error` с названием роли.
+`pcdockd --role-token РОЛЬ=ТОКЕН` (можно повторять) добавляет токен с ограничением; основной токен остаётся полным. Роли: `view` (список, просмотр, чтение сведений, поиск по экрану), `input` (то же и ввод: касания, клавиши, кнопки, текст), `nofiles` (управление без файлового API и административных команд). Запрещённая команда отвечает `Error` с названием роли.
+
+`view` даёт доступ к содержимому экрана и UI. `input` и `nofiles` позволяют пользоваться интерфейсом Android в пределах прав пользователя телефона. Установка и удаление APK, очистка данных и настройка проверки пакетов требуют полного токена. Для отключения проверки пакетов и подтверждения системных диалогов требуется также `--allow-dangerous-device-ops`. `SetBlocklist` применяется к командам прямого запуска, включая запрос компаньону. Список хранится до перезапуска и не ограничивает запуск из интерфейса Android.
 
 ## Запись сценария
 
@@ -278,12 +302,14 @@
 |---|---|---|
 | `RecordStart` | `phone` | `RecordState`; дальше событие `RecordState` при каждом изменении |
 | `RecordPause` | `phone`, `on?` (по умолчанию `true`; `false`: продолжить) | `RecordState` |
-| `RecordState` | `phone` | `RecordState {state}` |
-| `RecordList` | | `RecordList {records}`: снимки всех идущих записей |
+| `RecordState` | `phone`, `offset?`, `limit?` | `RecordState {state}` |
+| `RecordList` | | `RecordList {records}`: метаданные всех идущих записей. Шаги запрашиваются через `RecordState` |
 | `RecordSetSteps` | `phone`, `steps: [{id, t, v, warn?, src, pkg, time?}]` | `RecordState`. Порядок как в списке; `id: 0` новый шаг; не названные шаги удалены; у шага с новыми `t`/`v` Lua строится заново |
 | `RecordScreen` | `phone` | `RecordScreen {num, elements: [{idx, kind, label}]}`: свежий список элементов экрана |
 | `RecordAddCheck` | `phone`, `num`, `idx` | `RecordState` с шагом `check` («на экране видно»): цель берётся из текста, подписи или id элемента |
 | `RecordDiscard` | `phone` | `Ok`: запись убрана без сохранения |
 | `RecordStop` | `phone`, `name?`, `origin?` | `RecordResult {name, origin, lua, problem, steps}`; `problem`: первый шаг, который не перевёлся в Lua (такие шаги в сценарий не входят) |
 
-Снимок `state`: `status` (`recording`, `paused`, `stopped`), `steps` (`id, t` вид шага, `time` секунды от начала, `v`, `warn`, `src`, `pkg`, `lua`, `problem`), `busy`, `notice`, `foreground`, `started_at`, `app`, `default_name`. Виды шагов: `tap` (`x`, `y`, `target?`), `long` (`x`, `y`, `hold`), `swipe` (`x1`, `y1`, `x2`, `y2`, `duration`), `button` (`name`), `text` (`text`), `check` (`target`), `wait` (`seconds`). Ошибки: `not_found: …` (записи нет), `bad_request: …` (неверные шаги или элемент), `failed: …` (экран не прочитался).
+При новом жесте событие `RecordState` содержит последний шаг. Разместите полученные `steps` начиная с индекса `offset`. Поле `total` содержит общее число шагов. Для чтения следующей страницы передайте `next` в `offset`; на последней странице `next` равно `null`.
+
+Снимок `state`: `status` (`recording`, `paused`, `error`, `stopped`), `steps` (`id, t` вид шага, `time` секунды от начала, `v`, `warn`, `src`, `pkg`, `lua`, `problem`), `busy`, `notice`, `foreground`, `started_at`, `app`, `default_name`. Виды шагов: `tap` (`x`, `y`, `target?`), `long` (`x`, `y`, `hold`), `swipe` (`x1`, `y1`, `x2`, `y2`, `duration`), `button` (`name`), `text` (`text`), `check` (`target`), `wait` (`seconds`). Ошибки: `not_found: …` (записи нет), `bad_request: …` (неверные шаги или элемент), `failed: …` (экран не прочитался).

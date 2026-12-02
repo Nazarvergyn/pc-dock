@@ -63,79 +63,6 @@ pub enum InputCmd {
         audio: bool,
         max_fps: u8,
     },
-    /// Запрос к приложению на телефоне (возможности 7–14). Ответ всегда приходит событием `Status` с кодом
-    /// [`AppRequest::reply_code`]: от телефона или, если запрос не ушёл (телефон не умеет, неверный пакет или URL,
-    /// сессия не активна), от самой сессии с `detail` = `"<request> error <причина>"` (для `UiDump` —
-    /// `"<request> 1/1 error <причина>"`, как у частей ответа).
-    App(AppRequest),
-}
-
-/// Запрос к приложению на телефоне. `request` — номер, который вернётся в начале `detail` ответа.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppRequest {
-    /// Открыть приложение (`LAUNCH_APP`, ответ `STATUS` 18).
-    LaunchApp { request: u32, package: String },
-    /// Приложения с главным экраном (`LIST_APPS`, ответ `STATUS` 19).
-    ListApps { request: u32 },
-    /// Элементы экрана в виде uiautomator XML (`UI_DUMP`, ответ `STATUS` 20 частями).
-    UiDump { request: u32 },
-    /// Причины завершения процессов приложения после `since_ms` (`EXIT_INFO`, ответ `STATUS` 22).
-    ExitInfo { request: u32, since_ms: u64, package: String },
-    /// HTTPS GET по сети телефона: внешний IP (`IP_CHECK`, ответ `STATUS` 23).
-    IpCheck { request: u32, url: String },
-    /// HTTP-запрос к устройству локальной Wi-Fi-сети телефона (`HTTP_LOCAL`, ответ `STATUS` 24): например, админка
-    /// роутера, в Wi-Fi которого телефон. `method` — `GET`/`POST`, `url` — `http(s)://` с IPv4 частной сети,
-    /// `headers` — по порядку, `body` — только у `POST` (≤ 64 КБ), `timeout_ms` — 0 = 10 с, не больше 30 с.
-    /// Ответ `"<request> <JSON>"`: `{"ok":true,"code","body","headers","ms"}` или `{"ok":false,"error","ms"}`.
-    HttpLocal {
-        request: u32,
-        method: String,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: String,
-        timeout_ms: u32,
-    },
-    /// Ввести текст (любой язык, эмодзи) в поле с курсором (`TEXT_INPUT`, ответ `STATUS` 25): не пустой,
-    /// ≤ 16 КБ UTF-8. Ответ `"<request> <JSON>"`: `{"ok":true,"method":"paste"|"set_text"|"clipboard","ms"}` или
-    /// `{"ok":false,"error","ms"}`; `"clipboard"` — текст в буфере обмена, Ctrl+V жмёт хост.
-    TypeText { request: u32, text: String },
-    /// Включить (`on`) или выключить Wi-Fi телефона (`WIFI_SET`, ответ `STATUS` 26). Ответ `"<request> <JSON>"`:
-    /// `{"ok":true,"enabled":bool,"method":"api"|"quick_settings"|"already","ms"}` или `{"ok":false,"error","ms"}`.
-    SetWifi { request: u32, on: bool },
-    /// Положить текст в буфер обмена телефона (`CLIPBOARD_SET`, ответ `STATUS` 27): те же правила текста, что у
-    /// `TypeText`. Ответ `"<request> <JSON>"`: `{"ok":true,"ms"}` или `{"ok":false,"error","ms"}`.
-    SetClipboard { request: u32, text: String },
-}
-
-impl AppRequest {
-    /// Код `STATUS`, которым придёт ответ.
-    pub fn reply_code(&self) -> u16 {
-        match self {
-            Self::LaunchApp { .. } => 18,
-            Self::ListApps { .. } => 19,
-            Self::UiDump { .. } => 20,
-            Self::ExitInfo { .. } => 22,
-            Self::IpCheck { .. } => 23,
-            Self::HttpLocal { .. } => 24,
-            Self::TypeText { .. } => 25,
-            Self::SetWifi { .. } => 26,
-            Self::SetClipboard { .. } => 27,
-        }
-    }
-
-    pub fn request(&self) -> u32 {
-        match self {
-            Self::LaunchApp { request, .. }
-            | Self::ListApps { request }
-            | Self::UiDump { request }
-            | Self::ExitInfo { request, .. }
-            | Self::IpCheck { request, .. }
-            | Self::HttpLocal { request, .. }
-            | Self::TypeText { request, .. }
-            | Self::SetWifi { request, .. }
-            | Self::SetClipboard { request, .. } => *request,
-        }
-    }
 }
 
 impl InputCmd {
@@ -185,6 +112,11 @@ pub trait PhoneLink: Send {
     fn poll(&mut self) -> Result<Vec<Event>, LinkError>;
     /// Применить команду ввода (уйдёт при следующем `poll`).
     fn input(&mut self, cmd: &InputCmd) -> Result<(), LinkError>;
+    /// Применить ввод и подтвердить передачу. Асинхронный транспорт также сбрасывает свой буфер.
+    fn input_confirmed(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        self.input(cmd)
+    }
+
     /// Аккуратно отпустить устройство.
     fn shutdown(&mut self);
 }
@@ -289,6 +221,13 @@ pub enum PhoneState {
 
 impl PhoneState {
     /// Что сказать пользователю в этом состоянии (пусто, если ничего делать не нужно).
+    pub fn hint_for_transport(self, transport: Option<Transport>) -> &'static str {
+        if self == Self::NeedsAccess && transport == Some(Transport::Serial) {
+            return "Нет доступа к serial-порту. Проверьте права учётной записи и освободите порт, если он занят.";
+        }
+        self.hint()
+    }
+
     pub fn hint(self) -> &'static str {
         match self {
             Self::NeedsPermission => "Разрешите запись экрана на телефоне (диалог «Начать запись»).",

@@ -1,53 +1,19 @@
 # Переход со старых версий
 
-Для тех, кто подключал крейты с коммита `201937e` и раньше (до 2026-11-10). До версии 1 API менялся без совместимости.
+## Обновление компонентов
 
-## Что изменилось
+Обновите бинарники хоста и APK вместе. Как выбрать артефакты и установить их, описано в [инструкции по установке](install.md).
 
-Крейт-библиотека **`pcdock-daemon` удалён**. Его содержимое (потоки телефонов, переподключения, кэш кадров) теперь в `pcdock-farm`, а общие
-интерфейсы транспорта в `pcdock-core`. **Демон как программа (`pcdockd`) остался** и работает поверх фермы. Решение и причины:
-`devices/android/DECISIONS.md`, пункт 30.
+Задайте `PCDOCK_TOKEN` для слушателей обоих демонов, включая локальную трубу. В `PCDOCK_FARM_TOKEN` передайте токен фермы для `pcdock-autod`. Для браузерного клиента с отдельного домена задайте разрешённый Origin через `--ws-origin`. См. [аутентификацию](protocol.md#пароль).
 
-| Было | Стало |
-|---|---|
-| крейт `pcdock-daemon` | удалён; используйте `pcdock-farm` |
-| `pcdock_daemon::Daemon` | `pcdock_farm::Farm` |
-| `pcdock_daemon::DaemonEvent` | `pcdock_farm::FarmEvent` (добавились `Appeared`, `State`, `Lost`) |
-| `pcdock_daemon::{PhoneLink, LinkError, InputCmd, PhoneId}` | `pcdock_core::link::{...}` |
-| `pcdock_daemon::UsbLink` | `pcdock_usb::UsbLink` |
-| `pcdock_farm::Farm` (sans-IO реестр сессий) | `pcdock_farm::Registry` |
-| C: `pcdock_farm_*` (реестр без потоков) | C: `pcdock_registry_*`; имя `pcdock_farm_*` теперь у **живой** фермы |
-| `Daemon::add_phone(id, link)` | `Farm::add_phone(id, link)` (то же); либо автообнаружение: `Farm::from_config(FarmConfig)` |
-| `pcdockd --auto` брал только первый USB-телефон | берёт все телефоны, USB и ADB, с запасным переходом |
-| `Settings::target` / выбор телефона | без изменений (PR #1), плюс `PhoneSpec`, `prefer` |
-| ADB через приложение `app-adb` (порт 47631) | серверный процесс; нужен `server_apk` |
+## Клиенты протокола
 
-## Минимальные правки кода
+В запросах к `pcdockd` передавайте только поля, объявленные для команды, и необязательный `id` для корреляции. Передача файлов включается флагом `--files` и ограничена разрешёнными путями. Для загрузки больших вложений автоматизации используйте `Artifact` с `chunked: true`. См. [форматы команд](protocol.md).
 
-```rust
-// было
-use pcdock_daemon::{Daemon, DaemonEvent, InputCmd, PhoneLink, UsbLink};
-let mut d = Daemon::new();
-d.add_phone(1, Box::new(UsbLink::new(cfg, settings)?))?;
-for ev in d.drain() { /* DaemonEvent::... */ }
+Для переноса старого клиента на C ABI или Python-viewer используйте текущий протокол демонов. Примеры клиентов находятся в [`demos/`](../../demos) и [`sdk/examples/pcdock.py`](../examples/pcdock.py).
 
-// стало
-use pcdock_core::link::{InputCmd, PhoneLink};
-use pcdock_farm::{Farm, FarmEvent};
-use pcdock_usb::UsbLink;
-let mut d = Farm::new();
-d.add_phone(1, Box::new(UsbLink::new(cfg, settings)?))?;
-for ev in d.drain() { /* FarmEvent::... */ }
-```
+## Сценарии Lua
 
-Если ваш код сам крутит цикл «USB ↔ ядро» для каждого телефона (одна поток на телефон), его можно заменить на `Farm`: ферма делает
-то же самое и сверх того обнаружение, состояния и запасные переходы. Начните с [farm.md](farm.md) и примера
-`pcdock-farm/examples/minimal.rs`.
+Методы объекта телефона, например `p:wait_for()`, продолжают работать. При переходе на глаголы учитывайте, что `wait()` и `click()` при ошибке прерывают действие. Для проверки отсутствия элемента используйте `exists()`. Вызовы встроенного Lua `type(value)` замените на `lua_type(value)`, поскольку `type(text)` теперь вводит текст на телефоне.
 
-Прямая зависимость только от `pcdock-core` продолжает работать: сессия, HID и пакеты не менялись.
-
-## Удалён C ABI (2026-11-12)
-
-Продукт теперь только демоны (решение 34). Крейт `pcdock-ffi`, заголовок `pcdock.h`, `docs/c-abi.md` и старый Python-viewer удалены.
-Вместо них: протокол демонов ([protocol.md](protocol.md)) и демо-клиенты в `demos/` (веб и pygame-GUI). Для Python есть готовый
-клиент без зависимостей: `demos/gui/client.py`.
+Подробности и пример JUnit приведены в [документации автоматизации](autod.md).

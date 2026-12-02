@@ -1,5 +1,11 @@
 # Разработка
 
+**О чём этот документ.** Для тех, кто дорабатывает PC Dock: как устроен репозиторий, как собрать и протестировать, как выпустить релиз и как добавить свой транспорт. Если вы только
+пользуетесь продуктом, этот документ вам не нужен.
+
+**Быстро.** `cd sdk && cargo build --release` собирает программы, `cargo test --workspace` запускает тесты (телефоны в них заменены фейками, поэтому физический телефон не нужен).
+Перед коммитом: `cargo fmt` и `cargo clippy --workspace --all-targets -- -D warnings`.
+
 ## Структура репозитория (Rust-часть)
 
 ```
@@ -26,23 +32,21 @@ devices/android/   протокол (PROTOCOL.md), решения (DECISIONS.md)
 ```bash
 cd sdk
 cargo build                       # всё
-cargo test                        # все тесты (около 170)
-cargo clippy --all-targets        # без предупреждений
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
 Тесты `pcdock-usb`, которым нужен libusb (`Dock::new`), пропускаются, если контекст USB недоступен (CI, контейнер). Тесты фермы и
 демона работают на фейковых каналах и не требуют телефонов. Проверка на телефонах: [`TESTING.md`](../../devices/android/TESTING.md).
 
-Часть приложения и сервера для телефона (Kotlin): `cd devices/android/app-screencast && ./gradlew :app:assembleDebug
-:server-adb:assembleDebug :lib-protocol:test`.
+Сборка и тесты Android описаны в [инструкции для Android](../../devices/android/README.md#сборка).
 
 ## Принципы
 
 - Ядро (`pcdock-core`) не делает ввод-вывод, не читает часы и не содержит `unsafe` (`#![forbid(unsafe_code)]`). Время приходит параметром.
 - Решения принимает ферма, а не транспорт и не демон. Транспорт сообщает факты и выполняет байты.
 - Демон тонкий: никакой логики про телефоны.
-- `unsafe` в проекте не используется (в ядре запрещён).
 - Решения и их причины записываются в `devices/android/DECISIONS.md`.
 
 ## Как добавить транспорт

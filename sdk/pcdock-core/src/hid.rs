@@ -60,22 +60,6 @@ pub struct AoaStrings {
     pub serial: String,
 }
 
-/// Адрес в строке AOA `uri` по умолчанию. Его Android показывает, когда на телефоне нет приложения с подходящим
-/// фильтром аксессуара («Нет приложений для этого USB-аксессуара»), и предлагает открыть в браузере.
-pub const DEFAULT_AOA_URI: &str = "https://pc-dock.local";
-/// Переменная окружения, которой хост задаёт свой `uri` (например, страницу установки приложения-приёмника).
-pub const AOA_URI_ENV: &str = "PCDOCK_AOA_URI";
-
-/// `uri` из значения переменной: только печатный ASCII длиной 1..=255, иначе адрес по умолчанию.
-pub fn aoa_uri_from(value: Option<&str>) -> String {
-    match value.map(str::trim) {
-        Some(v) if !v.is_empty() && v.len() <= 255 && v.bytes().all(|b| (0x21..0x7f).contains(&b)) => {
-            v.to_string()
-        }
-        _ => DEFAULT_AOA_URI.to_string(),
-    }
-}
-
 impl Default for AoaStrings {
     fn default() -> Self {
         Self {
@@ -83,8 +67,8 @@ impl Default for AoaStrings {
             model: "DeviceMedia".into(),
             description: "Screen Stream".into(),
             version: "1.0".into(),
-            uri: aoa_uri_from(std::env::var(AOA_URI_ENV).ok().as_deref()),
-            serial: "0001".into(),
+            uri: "https://pc-dock.local".into(),
+            serial: String::new(),
         }
     }
 }
@@ -268,9 +252,8 @@ pub fn keyboard_descriptor() -> Vec<u8> {
         0x95, 0x01, 0x75, 0x08, 0x81, 0x03, // резервный байт
         0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, // LED (выход)
         0x95, 0x01, 0x75, 0x03, 0x91, 0x03, //
-        0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, //
-        // до 6 клавиш, коды 0x00..0xFF: выше 0x65 — Back (0xF1, ядро Linux даёт KEY_BACK), громкость и др.
-        0x05, 0x07, 0x19, 0x00, 0x2A, 0xFF, 0x00, 0x81, 0x00,
+        0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, //
+        0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, // до 6 клавиш
         0xC0,
     ]
 }
@@ -361,7 +344,7 @@ mod tests {
 
     #[test]
     fn descriptor_sizes_match_the_working_python_prototype() {
-        assert_eq!(keyboard_descriptor().len(), 65); // +2 байта: коды клавиш до 0xFF (двухбайтовые максимумы)
+        assert_eq!(keyboard_descriptor().len(), 63);
         assert_eq!(mouse_descriptor().len(), 79); // +15 байт: Consumer AC Pan (горизонталь)
         let t = touch_descriptor(10);
         assert!(
@@ -399,16 +382,6 @@ mod tests {
         assert_eq!(reqs[6].request, AOA_START);
         assert_eq!(parse_protocol(&[2, 0]), Some(2));
         assert_eq!(parse_protocol(&[2]), None);
-    }
-
-    #[test]
-    fn aoa_uri_from_env_value() {
-        assert_eq!(aoa_uri_from(None), DEFAULT_AOA_URI);
-        assert_eq!(aoa_uri_from(Some("")), DEFAULT_AOA_URI);
-        assert_eq!(aoa_uri_from(Some(" https://example.com/android ")), "https://example.com/android");
-        assert_eq!(aoa_uri_from(Some("https://example.com/a b")), DEFAULT_AOA_URI, "пробел внутри");
-        assert_eq!(aoa_uri_from(Some("https://пример.com")), DEFAULT_AOA_URI, "не ASCII");
-        assert_eq!(aoa_uri_from(Some(&"x".repeat(256))), DEFAULT_AOA_URI, "длиннее 255");
     }
 
     /// Измерено на телефоне (Chrome, все четыре поворота): отправили (fx, fy), точка легла в (X, Y) картинки.

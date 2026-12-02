@@ -10,9 +10,7 @@ use pcdock_autod::runs::Runs;
 use pcdock_autod::service;
 use pcdock_autod::store::ScriptStore;
 use pcdock_client::Client;
-use pcdock_core::link::{
-    AppRequest, Discovery, InputCmd, LinkError, LinkFactory, PhoneLink, Sighting, Transport,
-};
+use pcdock_core::link::{Discovery, InputCmd, LinkError, LinkFactory, PhoneLink, Sighting, Transport};
 use pcdock_core::session::Event;
 use pcdock_farm::{DiscoveryConfig, Farm};
 use pcdock_serve::{FileBackend, FileOptions, FileWriter, Serve};
@@ -40,42 +38,6 @@ impl PhoneLink for FakeLink {
     }
     fn input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
         self.inputs.lock().unwrap().push(format!("{cmd:?}"));
-        // Приложение на телефоне отвечает на запросы, как настоящее: `Status` с номером запроса.
-        if let InputCmd::App(req) = cmd {
-            let id = req.request();
-            let replies: Vec<(u16, String)> = match req {
-                AppRequest::LaunchApp { .. } => vec![(18, format!("{id} ok"))],
-                AppRequest::HttpLocal { url, .. } if url == "http://192.168.1.1/" => {
-                    vec![(
-                        24,
-                        format!(r#"{id} {{"ok":true,"code":401,"body":"[error]0","headers":{{}},"ms":7}}"#),
-                    )]
-                }
-                // Поля с фокусом нет — текст только в буфере обмена, Ctrl+V жмёт хост
-                AppRequest::TypeText { .. } => {
-                    vec![(
-                        25,
-                        format!(r#"{id} {{"ok":true,"method":"clipboard","reason":"no_focus","ms":3}}"#),
-                    )]
-                }
-                AppRequest::SetWifi { on, .. } => vec![(
-                    26,
-                    format!(r#"{id} {{"ok":true,"enabled":{on},"method":"quick_settings","ms":900}}"#),
-                )],
-                AppRequest::UiDump { .. } => vec![
-                    (20, format!(r#"{id} 1/2 xml <hierarchy><node text="" bounds="[0,0][1000,2000]">"#)),
-                    (
-                        20,
-                        format!(r#"{id} 2/2 <node text="OK" bounds="[0,0][200,200]" /></node></hierarchy>"#),
-                    ),
-                ],
-                _ => vec![(req.reply_code(), format!("{id} unsupported"))],
-            };
-            let mut q = self.events.lock().unwrap();
-            for (code, detail) in replies {
-                q.push_back(Event::Status(pcdock_core::packet::Status { code, detail }));
-            }
-        }
         Ok(())
     }
     fn shutdown(&mut self) {}
@@ -94,6 +56,7 @@ struct Env {
     phone_inputs: Arc<Mutex<Vec<String>>>,
     autod: std::net::SocketAddr,
     runs: Arc<Runs>,
+    _hub: pcdock_net::Hub<()>,
     _serve: Serve,
     scheduler: Arc<pcdock_autod::schedule::Scheduler>,
     _dir: std::path::PathBuf,
@@ -171,7 +134,7 @@ fn env(name: &str) -> Env {
     let runs = Runs::new(&dir, store.clone(), backend.clone()).unwrap();
     let (hub, _chains, scheduler) = service::build_with(store, runs.clone(), backend, None).unwrap();
     let autod = hub.run_tcp("127.0.0.1:0").unwrap();
-    Env { phone_events, phone_inputs, autod, runs, _serve: serve, scheduler, _dir: dir }
+    Env { phone_events, phone_inputs, autod, runs, _hub: hub, _serve: serve, scheduler, _dir: dir }
 }
 
 /// Читает события до `RunEnded` этого прогона; возвращает события прогона и итог.
@@ -287,7 +250,7 @@ fn frames_are_requested_from_the_farm_only_while_a_script_needs_them() {
     e.push_frame(2);
     assert!(e.runs.wait(&run, Duration::from_secs(10)));
     let info = c.request(json!({"op": "RunInfo", "run": run})).unwrap();
-    assert_eq!(info["report"]["status"], "passed", "{info}");
+    assert_eq!(info["report"]["status"], "ok", "{info}");
     // После прогона подписка снята: видео на телефоне выключено.
     assert!(e.wait_inputs("video: false"), "{}", e.inputs());
     assert!(
@@ -321,23 +284,6 @@ fn phones_are_exclusive_and_a_run_can_be_stopped() {
     assert_eq!(info["report"]["status"], "stopped");
     // Телефон освободился.
     c.request(json!({"op": "Run", "script": quick, "phones": [1], "follow": false})).unwrap();
-}
-
-#[test]
-fn host_fails_a_run_with_a_reason() {
-    let e = env("fail");
-    let c = e.client();
-    let slow = e.put(&c, "ждёт роутер", "test('x', function() sleep(30) end)");
-    let run = c.request(json!({"op": "Run", "script": slow, "phones": [1]})).unwrap()["run"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    c.request(json!({"op": "Fail", "run": run, "message": "router_reconnect: роутер не ответил"})).unwrap();
-    assert!(e.runs.wait(&run, Duration::from_secs(5)));
-    let info = c.request(json!({"op": "RunInfo", "run": run})).unwrap();
-    assert_eq!(info["report"]["status"], "error", "{info}");
-    assert!(info.to_string().contains("роутер не ответил"), "{info}");
-    assert!(c.request(json!({"op": "Fail", "run": run, "message": "x"})).is_err(), "закончившийся прогон");
 }
 
 #[test]
@@ -378,6 +324,43 @@ fn failure_screenshot_is_listed_and_downloadable_over_the_wire() {
     for bad in ["../report.json", "report.json", "events.jsonl", ".hidden", "a/b"] {
         assert!(c.request(json!({"op": "Artifact", "run": run, "name": bad})).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn completed_run_serves_a_large_artifact_as_ordered_chunks() {
+    let e = env("large-artifact");
+    let c = e.client();
+    let script = e.put(&c, "sample", "assert.eq(1, 1)");
+    let run = c.request(json!({"op": "Run", "script": script, "phones": [], "follow": false})).unwrap()
+        ["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(e.runs.wait(&run, Duration::from_secs(5)));
+    let size = pcdock_net::MAX_PACKET_SIZE + 137;
+    let name = "rec-1.avi";
+    let file = std::fs::File::create(e._dir.join("runs").join(&run).join(name)).unwrap();
+    file.set_len(size as u64).unwrap();
+    assert!(c
+        .request(json!({"op": "Artifact", "run": run, "name": name}))
+        .unwrap_err()
+        .to_string()
+        .contains("chunked"));
+    let binary = c.take_binary().unwrap();
+    let reply = c.request(json!({"op": "Artifact", "run": run, "name": name, "chunked": true})).unwrap();
+    assert_eq!(reply["size"], size);
+    assert_eq!(reply["chunked"], true);
+    let mut offset = 0;
+    while offset < size {
+        let (kind, bytes) = binary.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(kind, service::KIND_ARTIFACT);
+        let chunk = pcdock_client::ArtifactChunk::parse(&bytes).unwrap();
+        assert_eq!(chunk.name, name);
+        assert_eq!(chunk.offset, offset as u64);
+        assert!(chunk.data.iter().all(|&b| b == 0));
+        offset += chunk.data.len();
+    }
+    assert_eq!(offset, size);
 }
 
 #[test]
@@ -539,50 +522,9 @@ fn lua_scripts_move_files_through_the_whole_chain() {
         .to_string();
     assert!(runs.wait(&run, Duration::from_secs(30)));
     let info = c.request(json!({"op": "RunInfo", "run": run})).unwrap();
-    assert_eq!(info["report"]["status"], "passed", "{info}");
+    assert_eq!(info["report"]["status"], "ok", "{info}");
     assert_eq!(fs.0.lock().unwrap().get("/sdcard/Download/big.txt").map(Vec::len), Some(big.len()));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn lua_asks_the_phone_app_through_the_farm_daemon() {
-    let e = env("app");
-    let c = e.client();
-    let events = c.take_events().unwrap();
-    let id = e.put(
-        &c,
-        "Приложение",
-        r#"
-        test("app", function()
-          local p = phones()[1]
-          assert.eq(p:launch("com.example.app"), "ok")
-          local ok = p:find("OK")
-          assert.near(ok.x, 0.1, 0.001)
-          p:tap_on("OK")
-          assert.eq(p:ip("https://example.com/ip"), "unsupported")
-          local r = p:http{method = "POST", url = "http://192.168.1.1/", body = "[x]"}
-          assert.truthy(r.ok)
-          assert.eq(r.code, 401)
-          assert.eq(r.body, "[error]0")
-          p:type("Подпись ✨ #тест")
-          assert.eq(p:paste("x"), "clipboard")
-          local w = p:wifi(false)
-          assert.truthy(w.ok)
-          assert.eq(w.enabled, false)
-        end)
-        "#,
-    );
-    let started = c.request(json!({"op": "Run", "script": id})).unwrap();
-    let run = started["run"].as_str().unwrap().to_string();
-    let (evs, end) = follow(&events, &run);
-    assert_eq!(end["status"], "passed", "{evs:?}");
-    assert!(e.wait_inputs(r#"LaunchApp { request: "#), "{}", e.inputs());
-    assert!(e.inputs().contains("UiDump"), "{}", e.inputs());
-    assert!(e.inputs().contains(r#"HttpLocal { request: "#), "{}", e.inputs());
-    assert!(e.inputs().contains(r#"text: "Подпись ✨ #тест" }"#), "{}", e.inputs());
-    assert!(e.inputs().contains("Key { usage: 224, down: true }"), "Ctrl+V после clipboard: {}", e.inputs());
-    assert!(e.inputs().contains("Key { usage: 25, down: true }"), "Ctrl+V после clipboard: {}", e.inputs());
-    assert!(e.inputs().contains("SetWifi { request: "), "{}", e.inputs());
 }
 
 #[test]
@@ -606,7 +548,7 @@ fn params_are_validated_and_defaults_applied_at_run() {
     let ok = c.request(json!({"op": "Run", "script": id, "args": {"user": "ann"}, "follow": false})).unwrap();
     let run = ok["run"].as_str().unwrap().to_string();
     assert!(e.runs.wait(&run, Duration::from_secs(5)));
-    assert_eq!(c.request(json!({"op": "RunInfo", "run": run})).unwrap()["report"]["status"], "passed");
+    assert_eq!(c.request(json!({"op": "RunInfo", "run": run})).unwrap()["report"]["status"], "ok");
 }
 
 #[test]
@@ -644,7 +586,7 @@ fn chain_runs_steps_in_rounds_retries_and_reports() {
         }
     }
     assert_eq!(steps.len(), 4, "{steps:?}");
-    assert_eq!(steps[0], (1, 1, "passed".into()));
+    assert_eq!(steps[0], (1, 1, "ok".into()));
     assert_eq!(steps[1], (1, 2, "failed".into()));
     assert_eq!(steps[3].0, 2);
     let info = c.request(json!({"op": "ChainInfo", "chain": chain})).unwrap();

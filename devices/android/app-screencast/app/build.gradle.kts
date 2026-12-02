@@ -12,7 +12,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = (findProperty("pcdockVersionCode") as String?)?.toInt() ?: 1
-        versionName = (findProperty("pcdockVersion") as String?) ?: "0.1.0-alpha.3"
+        versionName = (findProperty("pcdockVersion") as String?) ?: "0.1.0-alpha.4"
     }
 
 
@@ -52,4 +52,5 @@ dependencies {
     implementation(project(":lib-dock"))
     implementation("androidx.core:core-ktx:1.10.1")
     implementation("androidx.appcompat:appcompat:1.6.1")
+    testImplementation(kotlin("test"))
 }

@@ -14,6 +14,13 @@ use crate::input::{DeviceKind, HidConfig, Input, InputError, MouseButton, TouchP
 use crate::packet::*;
 use std::collections::VecDeque;
 
+const MAX_PENDING_TRANSMITS: usize = 2048;
+const MAX_PENDING_EVENTS: usize = 256;
+const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MEDIA_EVENTS: usize = MAX_PENDING_EVENTS / 2;
+const MAX_MEDIA_BYTES: usize = MAX_EVENT_BYTES / 2;
+pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
+
 /// Настройки SDK. Всё, что здесь есть, пользователь библиотеки может менять.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -38,20 +45,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             name: format!("pcdock-core/{}", env!("CARGO_PKG_VERSION")),
-            capabilities: caps::VIDEO_JPEG
-                | caps::AUDIO_PCM
-                | caps::AUDIO_OPUS
-                | caps::ROTATION
-                | caps::FOREGROUND
-                | caps::LAUNCH_APP
-                | caps::LIST_APPS
-                | caps::UI_TREE
-                | caps::EXIT_INFO
-                | caps::IP_CHECK
-                | caps::HTTP_LOCAL
-                | caps::TEXT_INPUT
-                | caps::WIFI_TOGGLE
-                | caps::CLIPBOARD_SET,
+            capabilities: caps::VIDEO_JPEG | caps::AUDIO_PCM | caps::AUDIO_OPUS | caps::ROTATION,
             aoa: AoaStrings::default(),
             hid: HidConfig::default(),
             stream: None,
@@ -81,6 +75,8 @@ pub enum DisconnectReason {
     PeerError(ErrorMsg),
     /// Закрыто вызовом [`Session::close`] (например, пропал USB).
     Closed,
+    /// Транспорт не успел забрать накопленные сообщения.
+    Overloaded,
 }
 
 /// События для фронтенда.
@@ -115,33 +111,21 @@ pub enum State {
     Active,
 }
 
-/// Почему `Session::launch_app` не отправил команду.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaunchError {
-    /// Сессия не активна.
-    NotActive,
-    /// Телефон не умеет (`caps::LAUNCH_APP` не согласован).
-    Unsupported,
-    /// Некорректное имя пакета.
-    BadPackage,
-    /// Некорректный URL для `IP_CHECK` (только `https://`, см. `packet::valid_ip_check_url`).
-    BadUrl,
-    /// Некорректный запрос `HTTP_LOCAL` (метод, заголовки или тело, см. `packet::HttpLocalReq::check`) или текст
-    /// `TEXT_INPUT` (пустой, длиннее 16 КБ или с `\0`, см. `packet::valid_text_input`).
-    BadRequest,
-}
-
 #[derive(Debug)]
 pub struct Session {
     cfg: Config,
     state: State,
     reader: PacketReader,
     tx: VecDeque<Transmit>,
-    events: VecDeque<Event>,
+    events: VecDeque<(Event, usize, bool)>,
+    event_bytes: usize,
+    media_events: usize,
+    media_bytes: usize,
     input: Input,
     version: u16,
     negotiated_caps: u32,
     display: Option<DisplayInfo>,
+    rotation_release: bool,
     started_ms: u64,
     hello_sent_ms: u64,
     last_rx_ms: u64,
@@ -159,10 +143,14 @@ impl Session {
             reader: PacketReader::new(),
             tx: VecDeque::new(),
             events: VecDeque::new(),
+            event_bytes: 0,
+            media_events: 0,
+            media_bytes: 0,
             input,
             version: 0,
             negotiated_caps: 0,
             display: None,
+            rotation_release: false,
             started_ms: 0,
             hello_sent_ms: 0,
             last_rx_ms: 0,
@@ -180,8 +168,17 @@ impl Session {
         &self.cfg
     }
 
+    pub fn set_name(&mut self, name: &str) {
+        self.cfg.name = name.to_owned();
+    }
+
     pub fn input(&self) -> &Input {
         &self.input
+    }
+
+    /// Возвращает состояние ввода после неудачной отправки, когда транспорт остаётся открытым.
+    pub fn restore_input(&mut self, input: Input) {
+        self.input = input;
     }
 
     /// Последняя полученная информация об экране.
@@ -213,18 +210,31 @@ impl Session {
     }
 
     fn send_packet(&mut self, p: Packet) {
-        self.tx.push_back(Transmit::Stream(p.encode()));
+        if self.tx.len() < MAX_PENDING_TRANSMITS {
+            self.tx.push_back(Transmit::Stream(p.encode()));
+        } else {
+            self.finish(DisconnectReason::Overloaded);
+        }
     }
 
-    fn queue_controls(&mut self, requests: Vec<ControlRequest>) {
-        self.tx.extend(requests.into_iter().map(Transmit::Control));
+    fn queue_controls(&mut self, requests: Vec<ControlRequest>) -> bool {
+        if self.tx.len() + requests.len() <= MAX_PENDING_TRANSMITS {
+            self.tx.extend(requests.into_iter().map(Transmit::Control));
+            true
+        } else {
+            self.finish(DisconnectReason::Overloaded);
+            false
+        }
     }
 
     /// Телефон перешёл в режим аксессуара и транспорт открыт: начинаем сессию.
     /// Отправляет `HELLO` и регистрирует включённые устройства ввода.
     pub fn start(&mut self, now_ms: u64) {
         self.reader.clear();
+        self.tx.clear();
+        self.clear_events();
         self.display = None;
+        self.rotation_release = false;
         self.version = 0;
         self.negotiated_caps = 0;
         self.state = State::Connecting;
@@ -249,27 +259,70 @@ impl Session {
 
     fn finish(&mut self, reason: DisconnectReason) {
         self.state = State::Idle;
+        self.tx.clear();
         self.input.stop();
-        self.events.push_back(Event::Disconnected(reason));
+        let bytes = match &reason {
+            DisconnectReason::PeerError(error) => error.message.len(),
+            _ => 0,
+        };
+        if self.events.len() >= MAX_PENDING_EVENTS || bytes > MAX_EVENT_BYTES - self.event_bytes {
+            self.clear_events();
+        }
+        self.event_bytes += bytes;
+        self.events.push_back((Event::Disconnected(reason), bytes, false));
     }
 
-    /// Байты, прочитанные из транспорта.
-    pub fn handle_input(&mut self, now_ms: u64, data: &[u8]) {
-        if self.state == State::Idle {
+    fn clear_events(&mut self) {
+        self.events.clear();
+        self.event_bytes = 0;
+        self.media_events = 0;
+        self.media_bytes = 0;
+    }
+
+    fn push_event(&mut self, event: Event) {
+        let (bytes, media) = match &event {
+            Event::Video(frame) => (frame.data.len(), true),
+            Event::Audio(frame) => (frame.data.len(), true),
+            Event::CommandResult(reply) => (reply.body.len(), false),
+            Event::Connected { peer_name, .. } => (peer_name.len(), false),
+            Event::Status(status) => (status.detail.len(), false),
+            Event::Malformed(detail) => (detail.len(), false),
+            _ => (0, false),
+        };
+        let full = self.events.len() >= MAX_PENDING_EVENTS - 1 || bytes > MAX_EVENT_BYTES - self.event_bytes;
+        if media && (full || self.media_events >= MAX_MEDIA_EVENTS || bytes > MAX_MEDIA_BYTES - self.media_bytes) {
             return;
         }
-        self.reader.push(data);
-        while let Some(packet) = self.reader.next_packet() {
+        if full {
+            self.finish(DisconnectReason::Overloaded);
+            return;
+        }
+        if media {
+            self.media_events += 1;
+            self.media_bytes += bytes;
+        }
+        self.event_bytes += bytes;
+        self.events.push_back((event, bytes, media));
+    }
+
+    /// Байты, прочитанные из транспорта. При отставании потребителя медиа пропускаются,
+    /// а переполнение очереди управляющими событиями закрывает сессию с `Overloaded`.
+    pub fn handle_input(&mut self, now_ms: u64, data: &[u8]) {
+        for chunk in data.chunks(64 * 1024) {
             if self.state == State::Idle {
                 break;
             }
-            self.last_rx_ms = now_ms;
-            self.handle_packet(packet);
+            self.reader.push(chunk);
+            while self.state != State::Idle {
+                let Some(packet) = self.reader.next_packet() else { break };
+                self.last_rx_ms = now_ms;
+                self.handle_packet(packet);
+            }
         }
     }
 
     fn malformed(&mut self, what: &str, e: DecodeError) {
-        self.events.push_back(Event::Malformed(format!("{what}: {e}")));
+        self.push_event(Event::Malformed(format!("{what}: {e}")));
     }
 
     fn handle_packet(&mut self, packet: Packet) {
@@ -277,8 +330,10 @@ impl Session {
             PacketType::Hello => self.handle_hello(&packet),
             PacketType::Error => match ErrorMsg::from_payload(&packet.payload) {
                 Ok(e) => {
-                    self.events.push_back(Event::Status(Status { code: e.code, detail: e.message.clone() }));
-                    self.finish(DisconnectReason::PeerError(e));
+                    self.push_event(Event::Status(Status { code: e.code, detail: e.message.clone() }));
+                    if self.state != State::Idle {
+                        self.finish(DisconnectReason::PeerError(e));
+                    }
                 }
                 Err(e) => self.malformed("ERROR", e),
             },
@@ -293,23 +348,23 @@ impl Session {
                 Err(e) => self.malformed("DISPLAY_INFO", e),
             },
             PacketType::VideoFrame => match VideoFrame::from_packet(&packet) {
-                Ok(f) => self.events.push_back(Event::Video(f)),
+                Ok(f) => self.push_event(Event::Video(f)),
                 Err(e) => self.malformed("VIDEO_FRAME", e),
             },
             PacketType::AudioConfig => match AudioConfig::from_payload(&packet.payload) {
-                Ok(c) => self.events.push_back(Event::AudioConfig(c)),
+                Ok(c) => self.push_event(Event::AudioConfig(c)),
                 Err(e) => self.malformed("AUDIO_CONFIG", e),
             },
             PacketType::AudioFrame => match AudioFrame::from_payload(&packet.payload) {
-                Ok(f) => self.events.push_back(Event::Audio(f)),
+                Ok(f) => self.push_event(Event::Audio(f)),
                 Err(e) => self.malformed("AUDIO_FRAME", e),
             },
             PacketType::CommandResult => match CommandResult::from_payload(&packet.payload) {
-                Ok(r) => self.events.push_back(Event::CommandResult(r)),
+                Ok(r) => self.push_event(Event::CommandResult(r)),
                 Err(e) => self.malformed("COMMAND_RESULT", e),
             },
             PacketType::Status => match Status::from_payload(&packet.payload) {
-                Ok(s) => self.events.push_back(Event::Status(s)),
+                Ok(s) => self.push_event(Event::Status(s)),
                 Err(e) => self.malformed("STATUS", e),
             },
             // VideoConfig, RequestFrame, SetStream и неизвестные типы хосту ни к чему: пропускаем.
@@ -329,15 +384,18 @@ impl Session {
             Err(code) => {
                 let message =
                     format!("версия {} не поддерживается (нужна {})", remote.version_max, PROTOCOL_VERSION);
-                self.send_packet(ErrorMsg { code, message }.to_packet());
                 self.finish(DisconnectReason::VersionMismatch);
+                self.send_packet(ErrorMsg { code, message }.to_packet());
             }
             Ok((version, capabilities)) => {
                 self.version = version;
                 self.negotiated_caps = capabilities;
                 self.state = State::Active;
                 self.last_ping_ms = self.last_rx_ms;
-                self.events.push_back(Event::Connected { version, capabilities, peer_name: remote.name });
+                self.push_event(Event::Connected { version, capabilities, peer_name: remote.name });
+                if self.state == State::Idle {
+                    return;
+                }
                 if let Some(stream) = self.cfg.stream {
                     self.send_packet(stream.to_packet());
                 }
@@ -351,8 +409,9 @@ impl Session {
         let mut ctrl = Vec::new();
         // rotation уже проверен при разборе (0..3), ошибки быть не может
         let _ = self.input.set_rotation(d.rotation, &mut ctrl);
+        self.rotation_release |= !ctrl.is_empty();
         self.queue_controls(ctrl);
-        self.events.push_back(Event::Display(d));
+        self.push_event(Event::Display(d));
     }
 
     /// Вызывается, когда наступило время из [`Session::next_timeout`].
@@ -368,7 +427,7 @@ impl Session {
                 if !self.silent_reported && now_ms.saturating_sub(self.started_ms) >= self.cfg.peer_timeout_ms
                 {
                     self.silent_reported = true;
-                    self.events.push_back(Event::PeerSilent);
+                    self.push_event(Event::PeerSilent);
                 }
             }
             State::Active => {
@@ -390,16 +449,21 @@ impl Session {
         match self.state {
             State::Idle => None,
             State::Connecting => {
-                let retry = self.hello_sent_ms + self.cfg.hello_retry_ms;
-                let silent = (!self.silent_reported).then(|| self.started_ms + self.cfg.peer_timeout_ms);
+                let retry = self.hello_sent_ms.saturating_add(self.cfg.hello_retry_ms);
+                let silent = (!self.silent_reported).then(|| self.started_ms.saturating_add(self.cfg.peer_timeout_ms));
                 Some(silent.map_or(retry, |s| s.min(retry)))
             }
             State::Active => {
-                let ping = self.last_ping_ms + self.cfg.ping_interval_ms;
-                let dead = self.last_rx_ms + self.cfg.peer_timeout_ms;
+                let ping = self.last_ping_ms.saturating_add(self.cfg.ping_interval_ms);
+                let dead = self.last_rx_ms.saturating_add(self.cfg.peer_timeout_ms);
                 Some(ping.min(dead))
             }
         }
+    }
+
+    /// Проверяет, создал ли приём DisplayInfo отчёты для отпускания касаний.
+    pub fn take_rotation_release(&mut self) -> bool {
+        std::mem::take(&mut self.rotation_release)
     }
 
     pub fn poll_transmit(&mut self) -> Option<Transmit> {
@@ -407,7 +471,23 @@ impl Session {
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+        let (event, bytes, media) = self.events.pop_front()?;
+        self.event_bytes -= bytes;
+        if media {
+            self.media_events -= 1;
+            self.media_bytes -= bytes;
+        }
+        Some(event)
+    }
+
+    /// Забирает ответ транспорта, оставляя остальные события в исходном порядке.
+    pub fn take_command_result(&mut self, req: u32) -> Option<CommandResult> {
+        let at = self.events.iter().position(|(event, ..)| {
+            matches!(event, Event::CommandResult(reply) if reply.req == req)
+        })?;
+        let (Event::CommandResult(reply), bytes, _) = self.events.remove(at)? else { return None };
+        self.event_bytes -= bytes;
+        Some(reply)
     }
 
     // ----- команды управления потоком -----
@@ -419,239 +499,48 @@ impl Session {
     }
 
     /// Просит телефон изменить параметры потока. Телефон ответит новым `DisplayInfo`.
-    /// Настройки запоминаются: после переподключения телефон получит последние.
-    pub fn set_stream(&mut self, settings: SetStream) {
-        self.cfg.stream = Some(settings);
-        if self.state == State::Active {
-            self.send_packet(settings.to_packet());
-        }
-    }
-
-    /// Включить или выключить видео и звук и сменить предел частоты, не трогая размер и качество кадра,
-    /// заданные раньше (`set_initial_stream`/`set_stream`). Так `InputCmd::SetStream` не сбрасывает их.
-    pub fn set_stream_switches(&mut self, video: bool, audio: bool, max_fps: u8) {
-        let base = self.cfg.stream.unwrap_or_default();
-        self.set_stream(SetStream { video, audio, max_fps, ..base });
+    pub fn set_stream(&mut self, settings: SetStream) -> Result<(), InputError> {
+        self.send_active(settings.to_packet())
     }
 
     /// Просит телефон прислать текущее содержимое экрана.
-    pub fn request_frame(&mut self) {
-        if self.state == State::Active {
-            self.send_packet(request_frame_packet());
-        }
+    pub fn request_frame(&mut self) -> Result<(), InputError> {
+        self.send_active(request_frame_packet())
     }
 
     /// Просит телефон включить экран на минуту (разблокировка вручную).
-    pub fn wake(&mut self) {
-        if self.state == State::Active {
-            self.send_packet(wake_packet());
-        }
+    pub fn wake(&mut self) -> Result<(), InputError> {
+        self.send_active(wake_packet())
     }
 
-    /// Просит телефон открыть приложение (`LAUNCH_APP`, PROTOCOL.md §5 «Запуск приложения»). Ответ придёт
-    /// событием `Status` с кодом 18 и `detail` = `"<request_id> <результат>"`.
-    /// Ошибка — сессия не активна, телефон не согласовал `caps::LAUNCH_APP` или имя пакета некорректно.
-    pub fn launch_app(&mut self, request_id: u32, package: &str) -> Result<(), LaunchError> {
+    /// Отправляет команду компаньону. Ответ содержит тот же req.
+    pub fn command(&mut self, req: u32, body: &str) -> Result<(), InputError> {
+        if body.len() > MAX_COMMAND_BYTES {
+            return Err(InputError::CommandTooLarge);
+        }
+        self.send_active(command_packet(req, body))
+    }
+
+    fn send_active(&mut self, packet: Packet) -> Result<(), InputError> {
         if self.state != State::Active {
-            return Err(LaunchError::NotActive);
+            return Err(InputError::SessionInactive);
         }
-        if self.negotiated_caps & caps::LAUNCH_APP == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        if !valid_package(package) {
-            return Err(LaunchError::BadPackage);
-        }
-        let p = LaunchApp { request_id, package: package.to_string() }.to_packet();
-        self.send_packet(p);
-        Ok(())
+        self.send_packet(packet);
+        if self.state == State::Idle { Err(InputError::QueueFull) } else { Ok(()) }
     }
 
-    /// Просит телефон прислать список приложений с главным экраном (`LIST_APPS`). Ответ придёт событием `Status`
-    /// с кодом 19 и `detail` = `"<request_id> <JSON>"`. Ошибка — сессия не активна или `caps::LIST_APPS` не согласован.
-    pub fn list_apps(&mut self, request_id: u32) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::LIST_APPS == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        self.send_packet(list_apps_packet(request_id));
-        Ok(())
-    }
-
-    /// Выполнить запрос к приложению на телефоне. Ответ всегда придёт событием `Status` (см. [`crate::link::AppRequest`]):
-    /// если запрос не ушёл, сессия сама кладёт `Status` с `"<request> error <причина>"`.
-    pub fn app_request(&mut self, req: &crate::link::AppRequest) {
-        use crate::link::AppRequest as R;
-        let r = match req {
-            R::LaunchApp { request, package } => self.launch_app(*request, package),
-            R::ListApps { request } => self.list_apps(*request),
-            R::UiDump { request } => self.ui_dump(*request),
-            R::ExitInfo { request, since_ms, package } => self.exit_info(*request, *since_ms, package),
-            R::IpCheck { request, url } => self.ip_check(*request, url),
-            R::HttpLocal { request, method, url, headers, body, timeout_ms } => {
-                self.http_local(&HttpLocalReq {
-                    request_id: *request,
-                    method: method.clone(),
-                    url: url.clone(),
-                    headers: headers.clone(),
-                    body: body.clone(),
-                    timeout_ms: *timeout_ms,
-                })
-            }
-            R::TypeText { request, text } => {
-                self.text_input(&TextInputReq { request_id: *request, text: text.clone() })
-            }
-            R::SetWifi { request, on } => self.wifi_set(&WifiSetReq { request_id: *request, on: *on }),
-            R::SetClipboard { request, text } => {
-                self.clipboard_set(&ClipboardSetReq { request_id: *request, text: text.clone() })
-            }
-        };
-        if let Err(e) = r {
-            let why = match e {
-                LaunchError::NotActive => "not_active",
-                LaunchError::Unsupported => "unsupported",
-                LaunchError::BadPackage => "invalid_package",
-                LaunchError::BadUrl => "invalid_url",
-                LaunchError::BadRequest => "invalid_request",
-            };
-            let part = if matches!(req, R::UiDump { .. }) { "1/1 " } else { "" };
-            let detail = format!("{} {part}error {why}", req.request());
-            self.events.push_back(Event::Status(Status { code: req.reply_code(), detail }));
-        }
-    }
-
-    /// Просит телефон прислать элементы экрана (`UI_DUMP`). Ответ придёт событиями `Status` с кодом 20
-    /// (`"<request_id> <i>/<n> <часть>"`). Ошибка — сессия не активна или `caps::UI_TREE` не согласован.
-    pub fn ui_dump(&mut self, request_id: u32) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::UI_TREE == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        self.send_packet(ui_dump_packet(request_id));
-        Ok(())
-    }
-
-    /// Просит телефон прислать причины завершения процессов приложения после `since_ms` (`EXIT_INFO`). Ответ —
-    /// событие `Status` с кодом 22. Ошибка — сессия не активна, `caps::EXIT_INFO` не согласован или имя пакета неверно.
-    pub fn exit_info(&mut self, request_id: u32, since_ms: u64, package: &str) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::EXIT_INFO == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        if !valid_package(package) {
-            return Err(LaunchError::BadPackage);
-        }
-        self.send_packet(ExitInfoReq { request_id, since_ms, package: package.to_string() }.to_packet());
-        Ok(())
-    }
-
-    /// Просит телефон сделать HTTPS GET по своей сети по умолчанию (`IP_CHECK`) — внешний IP телефона. Ответ придёт
-    /// событием `Status` с кодом 23 и `detail` = `"<request_id> <JSON>"`. Ошибка — сессия не активна, `caps::IP_CHECK`
-    /// не согласован или URL некорректен.
-    pub fn ip_check(&mut self, request_id: u32, url: &str) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::IP_CHECK == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        if !valid_ip_check_url(url) {
-            return Err(LaunchError::BadUrl);
-        }
-        self.send_packet(IpCheckReq { request_id, url: url.to_string() }.to_packet());
-        Ok(())
-    }
-
-    /// Просит телефон включить или выключить Wi-Fi (`WIFI_SET`). Ответ придёт событием `Status` с кодом 26 и
-    /// `detail` = `"<request_id> <JSON>"`. Ошибка — сессия не активна или `caps::WIFI_TOGGLE` не согласован.
-    pub fn wifi_set(&mut self, req: &WifiSetReq) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::WIFI_TOGGLE == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        self.send_packet(req.to_packet());
-        Ok(())
-    }
-
-    /// Просит телефон положить текст в буфер обмена (`CLIPBOARD_SET`). Ответ придёт событием `Status` с кодом 27 и
-    /// `detail` = `"<request_id> <JSON>"`. Ошибка — сессия не активна, `caps::CLIPBOARD_SET` не согласован или текст
-    /// некорректен (`BadRequest`).
-    pub fn clipboard_set(&mut self, req: &ClipboardSetReq) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::CLIPBOARD_SET == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        if !req.valid() {
-            return Err(LaunchError::BadRequest);
-        }
-        self.send_packet(req.to_packet());
-        Ok(())
-    }
-
-    /// Просит телефон ввести текст в поле с курсором (`TEXT_INPUT`). Ответ придёт событием `Status` с кодом 25 и
-    /// `detail` = `"<request_id> <JSON>"`; при `"method":"clipboard"` текст только в буфере обмена — нажать Ctrl+V
-    /// должен хост. Ошибка — сессия не активна, `caps::TEXT_INPUT` не согласован или текст некорректен (`BadRequest`).
-    pub fn text_input(&mut self, req: &TextInputReq) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::TEXT_INPUT == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        if !req.valid() {
-            return Err(LaunchError::BadRequest);
-        }
-        self.send_packet(req.to_packet());
-        Ok(())
-    }
-
-    /// Просит телефон выполнить HTTP-запрос к устройству своей локальной Wi-Fi-сети (`HTTP_LOCAL`), например к админке
-    /// роутера. Ответ придёт событием `Status` с кодом 24 и `detail` = `"<request_id> <JSON>"`. Ошибка — сессия не
-    /// активна, `caps::HTTP_LOCAL` не согласован, URL (`BadUrl`) или метод/заголовки/тело (`BadRequest`) некорректны.
-    pub fn http_local(&mut self, req: &HttpLocalReq) -> Result<(), LaunchError> {
-        if self.state != State::Active {
-            return Err(LaunchError::NotActive);
-        }
-        if self.negotiated_caps & caps::HTTP_LOCAL == 0 {
-            return Err(LaunchError::Unsupported);
-        }
-        match req.check() {
-            Ok(()) => {}
-            Err(HttpLocalInvalid::Url) => return Err(LaunchError::BadUrl),
-            Err(HttpLocalInvalid::Request) => return Err(LaunchError::BadRequest),
-        }
-        self.send_packet(req.to_packet());
-        Ok(())
-    }
-
-    /// Отправляет команду компаньону на телефоне; ответ придёт событием `Event::CommandResult` с тем же `req`.
-    pub fn command(&mut self, req: u32, body: &str) {
-        if self.state == State::Active {
-            self.send_packet(command_packet(req, body));
-        }
-    }
-
-    // ----- команды ввода (PROTOCOL.md §8) -----
-
-    fn with_input<R>(&mut self, f: impl FnOnce(&mut Input, &mut Vec<ControlRequest>) -> R) -> R {
+    fn with_input(&mut self, f: impl FnOnce(&mut Input, &mut Vec<ControlRequest>) -> Result<(), InputError>) -> Result<(), InputError> {
         let mut ctrl = Vec::new();
-        let result = f(&mut self.input, &mut ctrl);
-        self.queue_controls(ctrl);
-        result
+        f(&mut self.input, &mut ctrl)?;
+        if self.queue_controls(ctrl) { Ok(()) } else { Err(InputError::QueueFull) }
     }
 
     /// Включает или отключает устройство ввода (отключение снимает его с телефона).
-    pub fn device_enable(&mut self, kind: DeviceKind, enabled: bool) {
-        self.with_input(|i, out| i.set_enabled(kind, enabled, out));
+    pub fn device_enable(&mut self, kind: DeviceKind, enabled: bool) -> Result<(), InputError> {
+        self.with_input(|i, out| {
+            i.set_enabled(kind, enabled, out);
+            Ok(())
+        })
     }
 
     pub fn touch(&mut self, point: TouchPoint) -> Result<(), InputError> {
@@ -688,7 +577,10 @@ impl Session {
     }
 
     /// Отпускает всё нажатое (например, при потере фокуса окна).
-    pub fn release_all(&mut self) {
-        self.with_input(|i, out| i.release_all(out));
+    pub fn release_all(&mut self) -> Result<(), InputError> {
+        self.with_input(|i, out| {
+            i.release_all(out);
+            Ok(())
+        })
     }
 }

@@ -41,7 +41,6 @@ struct Slot {
     session: Session,
     watching: bool,
     last_frame: Option<LastFrame>,
-    frame_seq: u64,
 }
 
 /// Ошибки фермы: либо нет такой трубки, либо ввод отклонило ядро.
@@ -74,11 +73,12 @@ impl From<InputError> for FarmError {
 #[derive(Debug, Default)]
 pub struct Registry {
     phones: HashMap<PhoneId, Slot>,
+    frame_sequences: HashMap<PhoneId, u64>,
 }
 
 impl Registry {
     pub fn new() -> Self {
-        Self { phones: HashMap::new() }
+        Self::default()
     }
 
     pub fn len(&self) -> usize {
@@ -114,7 +114,6 @@ impl Registry {
                 session: Session::new(Config::default()),
                 watching: false,
                 last_frame: None,
-                frame_seq: 0,
             },
         );
         Ok(())
@@ -128,11 +127,7 @@ impl Registry {
     }
 
     pub fn set_name(&mut self, id: PhoneId, name: &str) -> Result<(), FarmError> {
-        let slot = self.slot_mut(id)?;
-        let mut cfg = slot.session.config().clone();
-        cfg.name = name.to_owned();
-        slot.session = Session::new(cfg);
-        slot.last_frame = None;
+        self.slot_mut(id)?.session.set_name(name);
         Ok(())
     }
 
@@ -170,17 +165,27 @@ impl Registry {
     }
 
     pub fn close(&mut self, id: PhoneId) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.close();
+        let slot = self.slot_mut(id)?;
+        slot.session.close();
+        slot.last_frame = None;
         Ok(())
     }
 
     pub fn handle_input(&mut self, id: PhoneId, now_ms: u64, data: &[u8]) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.handle_input(now_ms, data);
+        let slot = self.slot_mut(id)?;
+        slot.session.handle_input(now_ms, data);
+        if slot.session.state() == State::Idle {
+            slot.last_frame = None;
+        }
         Ok(())
     }
 
     pub fn handle_timeout(&mut self, id: PhoneId, now_ms: u64) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.handle_timeout(now_ms);
+        let slot = self.slot_mut(id)?;
+        slot.session.handle_timeout(now_ms);
+        if slot.session.state() == State::Idle {
+            slot.last_frame = None;
+        }
         Ok(())
     }
 
@@ -194,26 +199,28 @@ impl Registry {
 
     /// Забирает следующее событие трубки. Кадры `Video` заодно кэшируются в слот.
     pub fn poll_event(&mut self, id: PhoneId) -> Result<Option<Event>, FarmError> {
-        let slot = self.slot_mut(id)?;
-        let ev = slot.session.poll_event();
-        if let Some(Event::Video(f)) = ev.clone() {
-            slot.frame_seq += 1;
-            slot.last_frame = Some(LastFrame {
-                seq: slot.frame_seq,
-                codec: f.codec,
-                key_frame: f.key_frame,
-                pts_us: f.pts_us,
-                data: f.data,
-            });
+        let slot = self.phones.get_mut(&id).ok_or(FarmError::UnknownPhone(id))?;
+        let event = slot.session.poll_event();
+        if let Some(Event::Video(frame)) = &event {
+            let seq = self.frame_sequences.entry(id).or_default();
+            *seq += 1;
+            if slot.session.state() == State::Active {
+                slot.last_frame = Some(LastFrame {
+                    seq: *seq,
+                    codec: frame.codec,
+                    key_frame: frame.key_frame,
+                    pts_us: frame.pts_us,
+                    data: frame.data.clone(),
+                });
+            }
         }
-        Ok(ev)
+        Ok(event)
     }
 
     // ----- ввод (маршрутизация в сессию трубки) -----
 
     pub fn device_enable(&mut self, id: PhoneId, kind: DeviceKind, on: bool) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.device_enable(kind, on);
-        Ok(())
+        Ok(self.slot_mut(id)?.session.device_enable(kind, on)?)
     }
 
     pub fn touch(&mut self, id: PhoneId, point: TouchPoint) -> Result<(), FarmError> {
@@ -274,24 +281,20 @@ impl Registry {
     }
 
     pub fn release_all(&mut self, id: PhoneId) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.release_all();
-        Ok(())
+        Ok(self.slot_mut(id)?.session.release_all()?)
     }
 
     pub fn request_frame(&mut self, id: PhoneId) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.request_frame();
-        Ok(())
+        Ok(self.slot_mut(id)?.session.request_frame()?)
     }
 
     pub fn wake(&mut self, id: PhoneId) -> Result<(), FarmError> {
-        self.slot_mut(id)?.session.wake();
-        Ok(())
+        Ok(self.slot_mut(id)?.session.wake()?)
     }
 
     pub fn set_stream(&mut self, id: PhoneId, video: bool, audio: bool) -> Result<(), FarmError> {
         let s = SetStream { video, audio, ..SetStream::default() };
-        self.slot_mut(id)?.session.set_stream(s);
-        Ok(())
+        Ok(self.slot_mut(id)?.session.set_stream(s)?)
     }
 }
 

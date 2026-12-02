@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -10,73 +9,166 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::avi::Avi;
 use crate::backend::Backend;
 use crate::events::Sink;
+
+const MAX_RECORDING_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_RECORDING_DURATION: Duration = Duration::from_secs(15 * 60);
 
 /// Идущая запись одного телефона.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    frames: PathBuf,
-    out: PathBuf,
-    fps: f64,
+    thread: Option<JoinHandle<Result<(Vec<PathBuf>, Option<String>), String>>>,
 }
 
-/// Начинает запись: кадры идут в `<папка>/rec-<телефон>/NNNNN.jpg` не чаще `fps` в секунду.
+struct FrameWatch<'a>(&'a dyn Backend, u32);
+
+impl Drop for FrameWatch<'_> {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
+}
+
+/// Записывает JPEG-кадры сразу в контейнер AVI/MJPEG.
 pub fn start(backend: Arc<dyn Backend>, phone: u32, fps: f64, dir: &Path) -> Recorder {
-    let frames = dir.join(format!("rec-{phone}"));
+    let dir = dir.to_path_buf();
     let stop = Arc::new(AtomicBool::new(false));
-    let (f2, s2) = (frames.clone(), stop.clone());
+    let worker_stop = stop.clone();
     let thread = std::thread::Builder::new()
         .name(format!("rec-{phone}"))
         .spawn(move || {
-            if fs::create_dir_all(&f2).is_err() || backend.acquire(phone).is_err() {
-                return;
+            let period = Duration::try_from_secs_f64(1.0 / fps).map_err(|e| e.to_string())?;
+            if period.is_zero() || period > MAX_RECORDING_DURATION {
+                return Err("частота кадров выходит за пределы записи".into());
             }
-            let step = Duration::from_secs_f64(1.0 / fps);
-            let (mut n, mut last_seq, mut next) = (0u32, None, Instant::now());
-            while !s2.load(Ordering::SeqCst) {
-                if let Some(fr) = backend.wait_frame(phone, last_seq, Duration::from_millis(500)) {
-                    if Instant::now() >= next {
-                        n += 1;
-                        let _ = fs::write(f2.join(format!("{n:05}.jpg")), fr.jpeg.as_slice());
-                        next = Instant::now() + step;
+            backend.acquire(phone)?;
+            let _watch = FrameWatch(backend.as_ref(), phone);
+            let deadline = Instant::now() + MAX_RECORDING_DURATION;
+            let (mut last_seq, mut next, mut avi) = (None, Instant::now(), None::<Avi>);
+            let mut previous = None::<Arc<Vec<u8>>>;
+            let mut dimensions = None;
+            let mut paths = Vec::new();
+            let mut remaining_bytes = MAX_RECORDING_BYTES;
+            let mut path = dir.join(format!("rec-{phone}.avi"));
+            let write_result = (|| -> std::io::Result<()> {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        log::info!("запись телефона {phone} достигла предела длительности");
+                        break;
                     }
-                    last_seq = Some(fr.seq + 1);
+                    let Some(frame) =
+                        backend.wait_frame(phone, last_seq, remaining.min(Duration::from_millis(500)))
+                    else {
+                        continue;
+                    };
+                    last_seq = Some(frame.seq);
+                    let now = Instant::now();
+                    if now < next {
+                        continue;
+                    }
+                    let Some((width, height)) = crate::jpeg::jpeg_size(&frame.jpeg) else { continue };
+                    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+                        continue;
+                    }
+                    if let (Some(video), Some(jpeg)) = (&mut avi, &previous) {
+                        while next + period <= now {
+                            if !video.frame(jpeg)? {
+                                return Ok(());
+                            }
+                            next += period;
+                        }
+                    } else {
+                        next = now;
+                    }
+                    if dimensions.is_some_and(|size| size != (width, height)) {
+                        let video = avi.take().unwrap();
+                        if video.finish()? > 0 {
+                            paths.push(path.clone());
+                            remaining_bytes = remaining_bytes.saturating_sub(fs::metadata(&path)?.len());
+                        } else {
+                            let _ = fs::remove_file(&path);
+                        }
+                        if remaining_bytes < 256 {
+                            return Ok(());
+                        }
+                        path = dir.join(format!("rec-{phone}-{}.avi", paths.len() + 1));
+                    }
+                    if avi.is_none() {
+                        dimensions = Some((width, height));
+                        avi = Some(Avi::create(
+                            &path,
+                            width as u16,
+                            height as u16,
+                            period,
+                            remaining_bytes,
+                        )?);
+                    }
+                    let video = avi.as_mut().unwrap();
+                    if !video.frame(&frame.jpeg)? {
+                        log::info!("запись телефона {phone} достигла предела размера");
+                        break;
+                    }
+                    previous = Some(frame.jpeg);
+                    next += period;
+                }
+                if let (Some(video), Some(jpeg)) = (&mut avi, &previous) {
+                    let end = Instant::now().min(deadline);
+                    while next < end {
+                        if !video.frame(jpeg)? {
+                            break;
+                        }
+                        next += period;
+                    }
+                }
+                Ok(())
+            })();
+            let frames = write_result.and_then(|()| avi.map_or(Ok(0), Avi::finish));
+            match frames {
+                Ok(n) if n > 0 => {
+                    paths.push(path);
+                    Ok((paths, None))
+                }
+                Ok(_) => {
+                    if paths.last() != Some(&path) {
+                        let _ = fs::remove_file(&path);
+                    }
+                    Ok((paths, None))
+                }
+                Err(error) => {
+                    if paths.last() != Some(&path) {
+                        let _ = fs::remove_file(&path);
+                    }
+                    Ok((paths, Some(error.to_string())))
                 }
             }
-            backend.release(phone);
         })
         .ok();
-    Recorder { stop, thread, frames, out: dir.join(format!("rec-{phone}.mp4")), fps }
+    Recorder { stop, thread }
 }
 
 impl Recorder {
-    /// Останавливает запись. Возвращает путь к mp4, если собрать его удалось; иначе кадры остаются JPEG-файлами.
-    pub fn finish(mut self) -> Result<Option<PathBuf>, String> {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+    pub fn finish(self) -> Result<Option<PathBuf>, String> {
+        let (paths, error) = self.finish_segments()?;
+        match error {
+            Some(error) => Err(format!("{error}; завершённые сегменты: {paths:?}")),
+            None => Ok(paths.into_iter().next()),
         }
-        let has_frames = fs::read_dir(&self.frames).map(|d| d.count() > 0).unwrap_or(false);
-        if !has_frames {
-            return Err("кадров не было".into());
-        }
-        let status = Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error", "-framerate"])
-            .arg(self.fps.to_string())
-            .arg("-i")
-            .arg(self.frames.join("%05d.jpg"))
-            .args(["-pix_fmt", "yuv420p"])
-            .arg(&self.out)
-            .status();
-        match status {
-            Ok(s) if s.success() => {
-                let _ = fs::remove_dir_all(&self.frames);
-                Ok(Some(self.out.clone()))
-            }
-            Ok(_) => Err(format!("ffmpeg не собрал видео, кадры в {}", self.frames.display())),
-            Err(_) => Err(format!("ffmpeg не найден, кадры в {}", self.frames.display())),
+    }
+
+    pub fn finish_segments(mut self) -> Result<(Vec<PathBuf>, Option<String>), String> {
+        self.stop.store(true, Ordering::Release);
+        let thread = self.thread.take().ok_or("не удалось запустить запись экрана")?;
+        thread.join().map_err(|_| "поток записи экрана аварийно завершился")?
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -100,6 +192,14 @@ pub fn save_device_logs(
     };
     save(format!("phone-{phone}-logcat.txt"), json!({"op": "Logcat", "lines": 2000}));
     for p in packages {
+        if p.starts_with('.')
+            || !p.contains('.')
+            || p.len() > 90
+            || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            sink.emit("log", json!({"level": "warn", "text": "ExitInfo: недопустимое имя пакета"}));
+            continue;
+        }
         save(format!("phone-{phone}-exit-{p}.txt"), json!({"op": "ExitInfo", "package": p}));
     }
 }

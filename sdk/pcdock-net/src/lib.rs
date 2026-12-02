@@ -11,11 +11,12 @@
 mod hub;
 mod outbox;
 
-pub use hub::{Client, Handler, Hub};
-pub use outbox::Outbox;
+pub use hub::{Client, Handler, Hub, WeakHub};
+pub use outbox::{Outbox, MAX_JSON_PACKET};
 
 /// Тип пакета: JSON.
 pub const KIND_JSON: u8 = 0;
+pub const MAX_PACKET_SIZE: usize = 32 * 1024 * 1024;
 
 /// Собирает конверт потоковой трубы.
 pub fn envelope(kind: u8, payload: &[u8]) -> Vec<u8> {

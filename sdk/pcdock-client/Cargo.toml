@@ -2,6 +2,7 @@
 name = "pcdock-client"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Rust client for the PC Dock daemon protocol (TCP and local pipe)."
 license.workspace = true
 repository.workspace = true

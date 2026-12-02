@@ -4,16 +4,40 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use pcdock_autod::backend::{FarmTarget, ReconnectBackend};
 use pcdock_autod::runs::Runs;
 use pcdock_autod::service;
 use pcdock_autod::store::ScriptStore;
 
+fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let lock = options.open(dir.join(".pcdock-autod.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // Дескриптор остаётся открыт до остановки демона. Файл блокировки не удаляется.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(lock)
+}
+
 /// Демон автоматизации PC Dock.
 #[derive(Debug, Parser)]
 #[command(name = "pcdock-autod", version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Где `pcdockd`: `host:port`, `tcp://host:port` или `local:имя` (локальная труба).
     #[arg(long, default_value = "127.0.0.1:9001")]
     farm: String,
@@ -30,7 +54,15 @@ struct Args {
     #[arg(long, default_value = "pcdock-autod-data")]
     data: PathBuf,
 
-    /// Пароль для клиентов (или переменная `PCDOCK_TOKEN`). Без него слушать можно только на localhost.
+    /// Лимит памяти Lua на прогон (МиБ).
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u16).range(1..=2048))]
+    lua_memory_mib: u16,
+
+    /// Срок прогона по умолчанию, в секундах.
+    #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    run_timeout_secs: u64,
+
+    /// Пароль для клиентов (или переменная `PCDOCK_TOKEN`). Для любого слушателя нужен токен.
     #[arg(long)]
     token: Option<String>,
 
@@ -46,6 +78,10 @@ struct Args {
     #[arg(long = "no-ws")]
     no_ws: bool,
 
+    /// Дополнительный Origin для WebSocket, например https://dock.example.com. Можно повторять.
+    #[arg(long)]
+    ws_origin: Vec<String>,
+
     /// Локальная труба. Пусто = не слушать.
     #[arg(long, default_value = "pcdock-autod")]
     local: Option<String>,
@@ -57,40 +93,56 @@ struct Args {
     verbose: u8,
 }
 
-/// Адрес только для этого компьютера.
-fn is_loopback(addr: &str) -> bool {
-    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
-    matches!(host.trim_matches(['[', ']']), "127.0.0.1" | "localhost" | "::1") || host.starts_with("127.")
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Выполнить один локальный файл Lua и записать JUnit XML.
+    Run {
+        file: PathBuf,
+        #[arg(long)]
+        junit: PathBuf,
+        /// Параметры сценария в виде JSON-объекта.
+        #[arg(long, default_value = "{}")]
+        args: serde_json::Value,
+        /// Выделить конкретный телефон. Можно повторять.
+        #[arg(long = "phone")]
+        phones: Vec<u32>,
+    },
 }
+
+mod oneshot;
 
 fn main() {
     let args = Args::parse();
-    if std::env::var("RUST_LOG").is_err() {
-        let level = match args.verbose {
-            0 => "info",
-            1 => "debug",
-            _ => "trace",
-        };
-        // SAFETY: однопоточный старт, гонок нет.
-        unsafe { std::env::set_var("RUST_LOG", level) };
-    }
-    env_logger::init();
+    let level = match args.verbose {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).init();
 
+    if let Some(Command::Run { file, junit, args: params, phones }) = &args.command {
+        std::process::exit(oneshot::run(&args, file, junit, params, phones));
+    }
     let token = args.token.clone().or_else(|| std::env::var("PCDOCK_TOKEN").ok()).filter(|t| !t.is_empty());
-    if token.is_none() {
-        for (name, addr, on) in [("--tcp", &args.tcp, !args.no_tcp), ("--ws", &args.ws, !args.no_ws)] {
-            if let (true, Some(a)) = (on, addr.as_deref()) {
-                if !a.is_empty() && !is_loopback(a) {
-                    log::error!("{name} {a}: слушать не на localhost можно только с паролем (--token или PCDOCK_TOKEN)");
-                    std::process::exit(2);
-                }
-            }
-        }
+    if token.is_none()
+        && [(!args.no_tcp, &args.tcp), (!args.no_ws, &args.ws), (!args.no_local, &args.local)]
+            .iter()
+            .any(|(on, addr)| *on && addr.as_ref().is_some_and(|a| !a.is_empty()))
+    {
+        log::error!("для TCP, WebSocket и локальной трубы нужен токен (--token или PCDOCK_TOKEN)");
+        std::process::exit(2);
     }
     let target = match FarmTarget::parse(&args.farm) {
         Ok(t) => t,
         Err(e) => {
             log::error!("--farm: {e}");
+            std::process::exit(2);
+        }
+    };
+    let _data_lock = match lock_data_dir(&args.data) {
+        Ok(lock) => lock,
+        Err(error) => {
+            log::error!("не удалось заблокировать папку данных {}: {error}", args.data.display());
             std::process::exit(2);
         }
     };
@@ -104,7 +156,13 @@ fn main() {
     let farm_token =
         args.farm_token.clone().or_else(|| std::env::var("PCDOCK_FARM_TOKEN").ok()).filter(|t| !t.is_empty());
     let backend = ReconnectBackend::start(target, farm_token, args.frame_fps);
-    let runs = match Runs::new(&args.data, store.clone(), backend.clone()) {
+    let runs = match Runs::new_with_limits(
+        &args.data,
+        store.clone(),
+        backend.clone(),
+        usize::from(args.lua_memory_mib) * 1024 * 1024,
+        std::time::Duration::from_secs(args.run_timeout_secs),
+    ) {
         Ok(r) => r,
         Err(e) => {
             log::error!("{e}");
@@ -118,13 +176,30 @@ fn main() {
             std::process::exit(2);
         }
     };
-    scheduler.spawn(std::time::Duration::from_secs(5));
+    for origin in &args.ws_origin {
+        if let Err(e) = hub.allow_ws_origin(origin) {
+            log::error!("--ws-origin: {e}");
+            std::process::exit(2);
+        }
+    }
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    if let Err(e) = ctrlc::set_handler(move || {
+        let _ = stop_tx.send(());
+    }) {
+        log::error!("не удалось установить обработчик завершения: {e}");
+        std::process::exit(2);
+    }
+    let (stop_scheduler, scheduler_worker) = scheduler.spawn(std::time::Duration::from_secs(5));
 
+    let mut listening = false;
     if !args.no_tcp {
         match args.tcp.as_deref().unwrap_or("") {
             "" => {}
             addr => match hub.run_tcp(addr) {
-                Ok(bound) => log::info!("TCP: {bound}"),
+                Ok(bound) => {
+                    listening = true;
+                    log::info!("TCP: {bound}");
+                }
                 Err(e) => log::error!("TCP {addr} не встал: {e}"),
             },
         }
@@ -133,7 +208,10 @@ fn main() {
         match args.ws.as_deref().unwrap_or("") {
             "" => {}
             addr => match hub.run_ws(addr) {
-                Ok(bound) => log::info!("WS: {bound}"),
+                Ok(bound) => {
+                    listening = true;
+                    log::info!("WS: {bound}");
+                }
                 Err(e) => log::error!("WS {addr} не встал: {e}"),
             },
         }
@@ -142,41 +220,26 @@ fn main() {
         match args.local.as_deref().unwrap_or("") {
             "" => {}
             name => match hub.run_local(name) {
-                Ok(()) => log::info!("local: {name}"),
+                Ok(()) => {
+                    listening = true;
+                    log::info!("local: {name}");
+                }
                 Err(e) => log::error!("local {name} не встал: {e}"),
             },
         }
     }
+    if !listening {
+        log::error!("ни один клиентский интерфейс не запущен");
+        std::process::exit(2);
+    }
+
     log::info!("pcdock-autod работает, данные: {}", args.data.display());
 
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    // Родитель умер (pynelo закрылся аварийно или не успел остановить нас) — завершаемся сами, как по SIGTERM:
-    // иначе сирота держит USB телефонов и следующий запуск родителя их не видит. Включается переменной
-    // PCDOCK_PARENT_PID=<pid родителя>; опрос раз в 2 с (getppid меняется, когда родителя не стало).
-    #[cfg(unix)]
-    if let Some(want) = std::env::var("PCDOCK_PARENT_PID").ok().and_then(|s| s.parse::<u32>().ok()) {
-        let tx = stop_tx.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            if std::os::unix::process::parent_id() != want {
-                log::warn!("родитель {want} завершился — завершаюсь");
-                let _ = tx.send(());
-                return;
-            }
-        });
-    }
-    if ctrlc::set_handler(move || {
-        let _ = stop_tx.send(());
-    })
-    .is_err()
-    {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
-    }
     let _ = stop_rx.recv();
     log::info!("завершаюсь: останавливаю идущие прогоны");
+    let _ = stop_scheduler.send(());
+    let _ = scheduler_worker.join();
     chains.stop_all();
-    runs.stop_all();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    runs.shutdown();
+    chains.shutdown();
 }

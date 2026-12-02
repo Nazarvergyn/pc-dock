@@ -12,13 +12,13 @@
   <h1>Телефоны Android под управлением компьютера</h1>
   <p class="lead">Экран, звук, касания, клавиатура и файлы нескольких телефонов через USB. Два небольших демона и один открытый протокол: интерфейс, автотесты и скрипты пишите на чём угодно.</p>
   <a class="btn" href="#install">Установить</a><a class="btn alt" href="docs/getting-started.html">Быстрый старт</a>
-  <p style="color:var(--dim);font-size:14px">Альфа-версия 0.1.0-alpha.3. Linux, macOS, Windows. Лицензия MIT или Apache-2.0.</p>
+  <p style="color:var(--dim);font-size:14px">Альфа-версия. Linux, macOS, Windows. Лицензия MIT или Apache-2.0.</p>
 </section>
 
 <section>
 <div class="grid">
   <div class="card"><h3>Ферма телефонов</h3><p><code>pcdockd</code> держит подключения, находит телефоны сам (hotplug) и выбирает путь: USB-аксессуар, ADB или serial. Подключил кабель и работает.</p></div>
-  <div class="card"><h3>Автотесты на Lua</h3><p><code>pcdock-autod</code> запускает сценарии с проверками, логами и отчётом в JSON. Ход прогона виден в прямом эфире.</p></div>
+  <div class="card"><h3>Автотесты на Lua</h3><p><code>pcdock-autod</code> запускает сценарии с проверками и отчётом. Одноразовый запуск формирует JUnit XML.</p></div>
   <div class="card"><h3>Один протокол</h3><p>JSON и бинарные кадры по TCP, WebSocket и локальной трубе. Пример клиента для браузера и для Python в репозитории.</p></div>
   <div class="card"><h3>Оригинальное разрешение</h3><p>Кадры без уменьшения, видео по спросу: подписчик сам выбирает частоту. Передача файлов в разрешённые папки.</p></div>
 </div>

@@ -5,8 +5,6 @@ import android.util.Log
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.util.ArrayDeque
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Канал к ПК поверх USB-аксессуара: отдельные потоки чтения и записи.
@@ -22,15 +20,7 @@ class Link(
     private val tag = "DeviceMedia"
     private val input = FileInputStream(pfd.fileDescriptor)
     private val output = FileOutputStream(pfd.fileDescriptor)
-    private val lock = Object()
-    private val control = ArrayDeque<ByteArray>()
-    private var latestVideo: ByteArray? = null
-    private val audio = ArrayDeque<ByteArray>()
-    private var audioBytes = 0
-
-    /** Очередь звука держим короткой (~200мс PCM 48кГц стерео 16бит = ~38КБ): старое отбрасываем. */
-    private val audioMaxBytes = 64 * 1024
-    private val closed = AtomicBoolean(false)
+    private val outbox = LinkOutbox()
 
     @Volatile
     override var bytesWritten = 0L; private set
@@ -38,11 +28,8 @@ class Link(
     @Volatile
     override var packetsWritten = 0L; private set
 
-    @Volatile
-    override var videoDropped = 0L; private set
-
-    @Volatile
-    override var audioDropped = 0L; private set
+    override val videoDropped: Long get() = outbox.videoDropped
+    override val audioDropped: Long get() = outbox.audioDropped
 
     @Volatile
     override var maxWriteMs = 0L; private set
@@ -58,41 +45,19 @@ class Link(
         writer.start()
     }
 
-    override val isClosed: Boolean get() = closed.get()
+    override val isClosed: Boolean get() = outbox.closed
 
-    /** Управляющий пакет или любые байты, которые нельзя терять. */
     override fun sendControl(bytes: ByteArray) {
-        synchronized(lock) {
-            control.addLast(bytes)
-            lock.notifyAll()
-        }
+        if (!outbox.offerControl(bytes)) close("переполнена очередь управляющих пакетов")
     }
 
-    /** Кадр экрана: заменяет предыдущий, ещё не отправленный. */
-    override fun offerVideo(bytes: ByteArray) {
-        synchronized(lock) {
-            if (latestVideo != null) videoDropped++
-            latestVideo = bytes
-            lock.notifyAll()
-        }
-    }
-
-    /** Звук: очередь FIFO, при переполнении самые старые пакеты отбрасываются (PROTOCOL.md §9). */
-    override fun offerAudio(bytes: ByteArray) {
-        synchronized(lock) {
-            audio.addLast(bytes)
-            audioBytes += bytes.size
-            while (audioBytes > audioMaxBytes && audio.isNotEmpty()) {
-                val dropped = audio.removeFirst()
-                audioBytes -= dropped.size
-                audioDropped++
-            }
-            lock.notifyAll()
-        }
-    }
+    override fun offerVideo(bytes: ByteArray) = outbox.offerVideo(bytes)
+    override fun discardAudio() = outbox.discardAudio()
+    override fun discardVideo() = outbox.discardVideo()
+    override fun offerAudio(bytes: ByteArray) = outbox.offerAudio(bytes)
 
     override fun close(reason: String) {
-        if (!closed.compareAndSet(false, true)) return
+        if (!outbox.close()) return
         Log.w(tag, "Канал USB закрыт: $reason")
         try {
             input.close()
@@ -106,15 +71,14 @@ class Link(
             pfd.close()
         } catch (_: IOException) {
         }
-        synchronized(lock) { lock.notifyAll() }
-        listener.onClosed(reason)
+        listener.onClosed(this, reason)
     }
 
     private fun readLoop() {
         val packets = PacketReader()
         val buf = ByteArray(16 * 1024)
         try {
-            while (!closed.get()) {
+            while (!isClosed) {
                 val n = input.read(buf)
                 if (n < 0) {
                     close("конец потока чтения")
@@ -124,7 +88,7 @@ class Link(
                 packets.push(buf, n)
                 while (true) {
                     val p = packets.next() ?: break
-                    listener.onPacket(p)
+                    listener.onPacket(this, p)
                 }
             }
         } catch (e: IOException) {
@@ -138,23 +102,7 @@ class Link(
     private fun writeLoop() {
         try {
             while (true) {
-                val item: ByteArray = synchronized(lock) {
-                    while (!closed.get() && control.isEmpty() && latestVideo == null && audio.isEmpty()) lock.wait()
-                    if (closed.get()) return
-                    // Приоритет: управляющие пакеты (нельзя терять) > звук (маленький, срочный)
-                    // > видео (большое, хранится только последнее). USB быстрый, голодания нет.
-                    if (control.isNotEmpty()) {
-                        control.removeFirst()
-                    } else if (audio.isNotEmpty()) {
-                        val a = audio.removeFirst()
-                        audioBytes -= a.size
-                        a
-                    } else {
-                        val v = latestVideo!!
-                        latestVideo = null
-                        v
-                    }
-                }
+                val item = outbox.take() ?: return
                 val t0 = System.nanoTime()
                 output.write(item)
                 output.flush()

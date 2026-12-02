@@ -49,6 +49,10 @@ struct Args {
 fn main() {
     let args = Args::parse();
     let mut report = Report::new();
+    if args.no_usb && args.no_adb {
+        report.add(Check::fail("ферма", "включите обнаружение по USB или ADB"));
+        return finish(report, &args);
+    }
     environment(&mut report);
 
     let cfg = FarmConfig {
@@ -66,6 +70,12 @@ fn main() {
             return finish(report, &args);
         }
     };
+    if args.no_adb && !warnings.is_empty() {
+        for w in warnings {
+            report.add(Check::fail("инициализация USB", w));
+        }
+        return finish(report, &args);
+    }
     for w in warnings {
         report.add(Check::warn("ферма", w));
     }
@@ -80,26 +90,36 @@ fn main() {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(args.wait.min(15)) {
         farm.drain();
-        if !farm.phones().is_empty() {
+        if farm.phones_info().iter().any(|phone| opts.only_serial.as_ref().is_none_or(|s| phone.serial.as_ref() == Some(s))) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     run_phone_checks(&mut farm, &opts, &mut report);
-    drop(farm); // возвращает телефоны в обычный режим
+    if !farm.shutdown_with_timeout(Duration::from_secs(5)) {
+        report.add(Check::fail("завершение фермы", "потоки телефона не завершились штатно"));
+    }
     finish(report, &args);
 }
 
 fn finish(report: Report, args: &Args) {
     print!("{}", report.render());
+    let mut output_failed = false;
     if let Some(p) = &args.json {
-        match std::fs::write(p, serde_json::to_string_pretty(&report.to_json()).unwrap()) {
+        match serde_json::to_vec_pretty(&report.to_json())
+            .map_err(std::io::Error::other)
+            .and_then(|json| std::fs::write(p, json))
+        {
             Ok(()) => println!("отчёт записан: {}", p.display()),
-            Err(e) => eprintln!("отчёт не записан ({}): {e}", p.display()),
+            Err(e) => {
+                output_failed = true;
+                eprintln!("отчёт не записан ({}): {e}", p.display());
+            }
         }
     }
     let code = match report.overall() {
         Status::Fail => 1,
+        _ if output_failed => 1,
         _ => 0,
     };
     std::process::exit(code);

@@ -1,11 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 
 /// Сколько событий JSON (штук и байт) может накопиться у клиента, прежде чем он будет отключён как не читающий.
 const JSON_QUEUE_LIMIT: usize = 4096;
-const JSON_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+const JSON_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_JSON_PACKET: usize = 7 * 1024 * 1024;
 /// Сколько пакетов «с потерями» (звук) держим для клиента; лишние отбрасываются с начала.
 const LOSSY_QUEUE_LIMIT: usize = 256;
+const LOSSY_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+const LATEST_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Сколько пакетов «надёжных данных» (файлы) может ждать отправки; производитель ждёт, пока клиент прочитает.
 const BULK_QUEUE_LIMIT: usize = 8;
 
@@ -20,17 +23,23 @@ pub enum Out {
 struct State {
     json: VecDeque<String>,
     json_bytes: usize,
-    bulk: VecDeque<(u8, Vec<u8>)>,
-    latest: Option<(u8, Vec<u8>)>,
-    lossy: VecDeque<(u8, Vec<u8>)>,
+    json_issued: u64,
+    json_sent: u64,
+    json_streak: u8,
+    bulk: VecDeque<(u64, u8, Vec<u8>)>,
+    latest: VecDeque<(u32, u64, u8, Vec<u8>)>,
+    latest_bytes: usize,
+    frame_sequences: HashMap<u32, u64>,
+    lossy: VecDeque<(u64, u8, Vec<u8>)>,
+    lossy_bytes: usize,
+    media_turn: usize,
     closed: bool,
 }
 
 /// Исходящий ящик клиента. Порядок выдачи: события JSON, надёжные данные, последний кадр, пакеты с потерями.
 ///
 /// - JSON не теряется; клиент, у которого он копится без чтения, отключается;
-/// - «последний кадр» хранится одним слотом: незабранный кадр заменяется новым (быстрый клиент получает
-///   каждый кадр, медленный всегда самый свежий);
+/// - у каждого телефона свой слот кадра, выдаваемый в порядке ожидания;
 /// - пакеты «с потерями» (звук) идут очередью ограниченной длины, лишние отбрасываются;
 /// - «надёжные данные» (файлы) идут очередью с ожиданием: производитель блокируется, пока клиент не прочитает.
 #[derive(Default)]
@@ -51,13 +60,32 @@ impl Outbox {
         if st.closed {
             return false;
         }
-        if st.json.len() >= JSON_QUEUE_LIMIT || st.json_bytes + text.len() > JSON_QUEUE_BYTES {
+        if st.json.len() >= JSON_QUEUE_LIMIT || text.len() > MAX_JSON_PACKET
+            || st.json_bytes + text.len() > JSON_QUEUE_BYTES {
             st.closed = true;
             self.ready.notify_all();
             self.space.notify_all();
             return false;
         }
         st.json_bytes += text.len();
+        st.json_issued += 1;
+        st.json.push_back(text);
+        self.ready.notify_one();
+        true
+    }
+
+    pub fn json_wait(&self, text: String, timeout: std::time::Duration) -> bool {
+        if text.len() > MAX_JSON_PACKET {
+            return false;
+        }
+        let (mut st, _) = self.space.wait_timeout_while(self.state.lock().unwrap(), timeout, |st| {
+            !st.closed && (st.json.len() >= JSON_QUEUE_LIMIT || st.json_bytes + text.len() > JSON_QUEUE_BYTES)
+        }).unwrap();
+        if st.closed || st.json.len() >= JSON_QUEUE_LIMIT || st.json_bytes + text.len() > JSON_QUEUE_BYTES {
+            return false;
+        }
+        st.json_bytes += text.len();
+        st.json_issued += 1;
         st.json.push_back(text);
         self.ready.notify_one();
         true
@@ -65,62 +93,158 @@ impl Outbox {
 
     /// Заменяет слот «последний кадр».
     pub fn latest(&self, kind: u8, payload: Vec<u8>) {
+        self.queue_latest(0, None, kind, payload);
+    }
+
+    /// Заменяет кадр телефона, сохраняя его место в очереди.
+    pub fn latest_for(&self, phone: u32, seq: u64, kind: u8, payload: Vec<u8>) -> bool {
+        self.queue_latest(phone, Some(seq), kind, payload)
+    }
+
+    fn queue_latest(&self, phone: u32, seq: Option<u64>, kind: u8, payload: Vec<u8>) -> bool {
         let mut st = self.state.lock().unwrap();
-        if st.closed {
-            return;
+        if st.closed || payload.len() > LATEST_QUEUE_BYTES {
+            return false;
         }
-        st.latest = Some((kind, payload));
+        let barrier = st.json_issued;
+        if seq.is_some_and(|seq| st.frame_sequences.get(&phone).is_some_and(|high| seq < *high)) {
+            return false;
+        }
+        if let Some(i) = st.latest.iter().position(|(id, ..)| *id == phone) {
+            // Не переносим ожидающий кадр за каждое новое сообщение JSON.
+            // Клиент повторит публикацию свежего кадра после выдачи предыдущего.
+            if barrier > st.latest[i].1 && st.json_sent < barrier {
+                return false;
+            }
+            let old_size = st.latest[i].3.len();
+            let bytes = st.latest_bytes - old_size + payload.len();
+            if bytes > LATEST_QUEUE_BYTES {
+                return false;
+            }
+            st.latest[i] = (phone, barrier, kind, payload);
+            st.latest_bytes = bytes;
+        } else {
+            if st.latest_bytes + payload.len() > LATEST_QUEUE_BYTES {
+                return false;
+            }
+            st.latest_bytes += payload.len();
+            st.latest.push_back((phone, barrier, kind, payload));
+        }
+        if let Some(seq) = seq {
+            st.frame_sequences.insert(phone, seq);
+        }
         self.ready.notify_one();
+        true
+    }
+
+    pub fn discard_latest(&self, phone: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.frame_sequences.remove(&phone);
+        if let Some(i) = st.latest.iter().position(|(id, ..)| *id == phone) {
+            let (_, _, _, payload) = st.latest.remove(i).unwrap();
+            st.latest_bytes -= payload.len();
+        }
     }
 
     /// Кладёт пакет в очередь с потерями.
     pub fn lossy(&self, kind: u8, payload: Vec<u8>) {
         let mut st = self.state.lock().unwrap();
-        if st.closed {
+        if st.closed || payload.len() > LOSSY_QUEUE_BYTES {
             return;
         }
-        if st.lossy.len() >= LOSSY_QUEUE_LIMIT {
-            st.lossy.pop_front();
+        while st.lossy.len() >= LOSSY_QUEUE_LIMIT || st.lossy_bytes + payload.len() > LOSSY_QUEUE_BYTES {
+            let (_, _, old) = st.lossy.pop_front().unwrap();
+            st.lossy_bytes -= old.len();
         }
-        st.lossy.push_back((kind, payload));
+        st.lossy_bytes += payload.len();
+        let barrier = st.json_issued;
+        st.lossy.push_back((barrier, kind, payload));
         self.ready.notify_one();
     }
 
     /// Кладёт надёжный пакет и ждёт, если очередь полна. `false` — ящик закрыт.
     pub fn bulk(&self, kind: u8, payload: Vec<u8>) -> bool {
+        self.push_bulk(kind, payload, None, || false)
+    }
+
+    pub fn bulk_until(
+        &self,
+        kind: u8,
+        payload: Vec<u8>,
+        end: std::time::Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> bool {
+        self.push_bulk(kind, payload, Some(end), cancelled)
+    }
+
+    fn push_bulk(
+        &self,
+        kind: u8,
+        payload: Vec<u8>,
+        end: Option<std::time::Instant>,
+        cancelled: impl Fn() -> bool,
+    ) -> bool {
         let mut st = self.state.lock().unwrap();
         loop {
-            if st.closed {
+            if st.closed || cancelled() {
                 return false;
             }
             if st.bulk.len() < BULK_QUEUE_LIMIT {
-                break;
+                let barrier = st.json_issued;
+                st.bulk.push_back((barrier, kind, payload));
+                self.ready.notify_one();
+                return true;
             }
-            st = self.space.wait(st).unwrap();
+            st = match end {
+                None => self.space.wait(st).unwrap(),
+                Some(end) => {
+                    let left = end.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    self.space.wait_timeout(st, left.min(std::time::Duration::from_millis(100))).unwrap().0
+                }
+            };
         }
-        st.bulk.push_back((kind, payload));
-        self.ready.notify_one();
-        true
     }
 
-    /// Ждёт, пока все надёжные пакеты будут выданы писателю (после этого событие JSON уйдёт строго за ними).
-    /// `false` — ящик закрыт или время вышло.
+    /// Ждёт, пока надёжные пакеты будут выданы писателю.
     pub fn wait_bulk_drained(&self, timeout: std::time::Duration) -> bool {
+        self.wait_bulk_where(timeout, |_, _| true, || false)
+    }
+
+    pub fn wait_bulk_where(
+        &self,
+        timeout: std::time::Duration,
+        matches: impl Fn(u8, &[u8]) -> bool,
+        cancelled: impl Fn() -> bool,
+    ) -> bool {
         let end = std::time::Instant::now() + timeout;
         let mut st = self.state.lock().unwrap();
         loop {
-            if st.closed {
+            if st.closed || cancelled() {
                 return false;
             }
-            if st.bulk.is_empty() {
+            if !st.bulk.iter().any(|(_, kind, payload)| matches(*kind, payload)) {
                 return true;
             }
             let left = end.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return false;
             }
-            st = self.space.wait_timeout(st, left).unwrap().0;
+            st = self.space.wait_timeout(st, left.min(std::time::Duration::from_millis(100))).unwrap().0;
         }
+    }
+
+    pub fn discard_lossy(&self, matches: impl Fn(u8, &[u8]) -> bool) {
+        let mut st = self.state.lock().unwrap();
+        st.lossy.retain(|(_, kind, payload)| !matches(*kind, payload));
+        st.lossy_bytes = st.lossy.iter().map(|(_, _, bytes)| bytes.len()).sum();
+    }
+
+    pub fn discard_bulk(&self, matches: impl Fn(u8, &[u8]) -> bool) {
+        self.state.lock().unwrap().bulk.retain(|(_, kind, payload)| !matches(*kind, payload));
+        self.space.notify_all();
     }
 
     pub fn close(&self) {
@@ -134,18 +258,44 @@ impl Outbox {
     }
 
     fn take(&self, st: &mut State) -> Option<Out> {
-        if let Some(j) = st.json.pop_front() {
-            st.json_bytes -= j.len();
-            return Some(Out::Json(j));
+        if st.json.is_empty() || st.json_streak >= 8 {
+            // Бинарные данные можно выдать, когда отправлены предшествующие им метаданные.
+            for _ in 0..3 {
+                let turn = st.media_turn;
+                st.media_turn = (turn + 1) % 3;
+                let packet = match turn {
+                    0 if st.bulk.front().is_some_and(|p| p.0 <= st.json_sent) => {
+                        self.space.notify_all();
+                        st.bulk.pop_front().map(|(_, kind, data)| (kind, data))
+                    }
+                    1 if st.latest.front().is_some_and(|p| p.1 <= st.json_sent) => {
+                        st.latest.pop_front().map(|(_, _, kind, data)| {
+                            st.latest_bytes -= data.len();
+                            (kind, data)
+                        })
+                    }
+                    2 if st.lossy.front().is_some_and(|p| p.0 <= st.json_sent) => {
+                        st.lossy.pop_front().map(|(_, kind, data)| {
+                            st.lossy_bytes -= data.len();
+                            (kind, data)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((kind, payload)) = packet {
+                    st.json_streak = 0;
+                    return Some(Out::Binary { kind, payload });
+                }
+            }
         }
-        if let Some((kind, payload)) = st.bulk.pop_front() {
+        if let Some(text) = st.json.pop_front() {
+            st.json_bytes -= text.len();
+            st.json_sent += 1;
+            st.json_streak = st.json_streak.saturating_add(1);
             self.space.notify_all();
-            return Some(Out::Binary { kind, payload });
+            return Some(Out::Json(text));
         }
-        if let Some((kind, payload)) = st.latest.take() {
-            return Some(Out::Binary { kind, payload });
-        }
-        st.lossy.pop_front().map(|(kind, payload)| Out::Binary { kind, payload })
+        None
     }
 
     /// Ждёт сообщение. `None` — ящик закрыт.

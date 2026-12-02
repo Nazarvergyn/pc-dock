@@ -11,7 +11,7 @@ pub mod server;
 pub mod ui;
 
 pub use device::{AdbDevice, DeviceBackend, DeviceOp};
-pub use files::{FileBackend, FileOptions, FileWriter};
+pub use files::{FileBackend, FileOptions, FileTransferState, FileWriter};
 pub use protocol::{ClientMsg, ServerMsg};
 pub use server::{Serve, PROTOCOL_VERSION};
 pub use ui::Selector;

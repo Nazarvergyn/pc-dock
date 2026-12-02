@@ -1,12 +1,10 @@
 package com.device.media
 
+import android.net.LocalSocket
 import android.util.Log
-import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.net.Socket
-import java.util.ArrayDeque
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Канал к ПК: USB-аксессуар ([Link]) или TCP-сокет через ADB-проброс ([TcpLink]).
@@ -15,13 +13,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 interface HostLink {
     interface Listener {
         /** Вызывается из потока чтения. */
-        fun onPacket(packet: Packet)
+        fun onPacket(source: HostLink, packet: Packet)
 
         /** Вызывается один раз при закрытии канала, из любого потока. */
-        fun onClosed(reason: String)
+        fun onClosed(source: HostLink, reason: String)
 
         /** HID-команда из ADB-канала (по USB её глотает ядро, сюда не приходит). */
-        fun onHid(cmd: HidCommand) {}
+        fun onHid(source: HostLink, cmd: HidCommand) {}
     }
 
     val isClosed: Boolean
@@ -35,6 +33,8 @@ interface HostLink {
     fun start()
     fun sendControl(bytes: ByteArray)
     fun offerVideo(bytes: ByteArray)
+    fun discardVideo()
+    fun discardAudio()
     fun offerAudio(bytes: ByteArray)
     fun close(reason: String)
 }
@@ -50,26 +50,24 @@ data class HidCommand(val request: Int, val hidId: Int, val payload: ByteArray)
  * HID идёт control-пакетами с шапкой 0xC0 (по USB их глотает ядро, здесь их видит приложение
  * и переводит во ввод через accessibility-мост).
  */
-class TcpLink(
+class TcpLink private constructor(
     inputStream: java.io.InputStream,
     outputStream: java.io.OutputStream,
     private val closeable: java.io.Closeable,
     private val listener: HostLink.Listener,
+    readTimeout: (Int) -> Unit,
 ) : HostLink {
     constructor(socket: Socket, listener: HostLink.Listener) :
-        this(socket.getInputStream(), socket.getOutputStream(), socket, listener)
+        this(socket.getInputStream(), socket.getOutputStream(), socket, listener, { socket.soTimeout = it })
+
+    constructor(socket: LocalSocket, listener: HostLink.Listener) :
+        this(socket.inputStream, socket.outputStream, socket, listener, { socket.soTimeout = it })
 
     private val tag = "DeviceMedia"
 
-    private val input = DataInputStream(inputStream)
+    private val input = SocketPacketReader(inputStream, readTimeout)
     private val output = DataOutputStream(outputStream)
-    private val lock = Object()
-    private val control = ArrayDeque<ByteArray>()
-    private var latestVideo: ByteArray? = null
-    private val audio = ArrayDeque<ByteArray>()
-    private var audioBytes = 0
-    private val audioMaxBytes = 64 * 1024
-    private val closed = AtomicBoolean(false)
+    private val outbox = LinkOutbox()
 
     @Volatile
     override var bytesWritten = 0L; private set
@@ -77,11 +75,8 @@ class TcpLink(
     @Volatile
     override var packetsWritten = 0L; private set
 
-    @Volatile
-    override var videoDropped = 0L; private set
-
-    @Volatile
-    override var audioDropped = 0L; private set
+    override val videoDropped: Long get() = outbox.videoDropped
+    override val audioDropped: Long get() = outbox.audioDropped
 
     @Volatile
     override var maxWriteMs = 0L; private set
@@ -97,101 +92,39 @@ class TcpLink(
         writer.start()
     }
 
-    override val isClosed: Boolean get() = closed.get()
+    override val isClosed: Boolean get() = outbox.closed
 
     override fun sendControl(bytes: ByteArray) {
-        synchronized(lock) {
-            control.addLast(bytes)
-            lock.notifyAll()
-        }
+        if (!outbox.offerControl(bytes)) close("переполнена очередь управляющих пакетов")
     }
 
-    override fun offerVideo(bytes: ByteArray) {
-        synchronized(lock) {
-            if (latestVideo != null) videoDropped++
-            latestVideo = bytes
-            lock.notifyAll()
-        }
-    }
-
-    override fun offerAudio(bytes: ByteArray) {
-        synchronized(lock) {
-            audio.addLast(bytes)
-            audioBytes += bytes.size
-            while (audioBytes > audioMaxBytes && audio.isNotEmpty()) {
-                val dropped = audio.removeFirst()
-                audioBytes -= dropped.size
-                audioDropped++
-            }
-            lock.notifyAll()
-        }
-    }
+    override fun offerVideo(bytes: ByteArray) = outbox.offerVideo(bytes)
+    override fun discardAudio() = outbox.discardAudio()
+    override fun discardVideo() = outbox.discardVideo()
+    override fun offerAudio(bytes: ByteArray) = outbox.offerAudio(bytes)
 
     override fun close(reason: String) {
-        if (!closed.compareAndSet(false, true)) return
+        if (!outbox.close()) return
         Log.w(tag, "Канал TCP закрыт: $reason")
         try {
             closeable.close()
         } catch (_: IOException) {
         }
-        synchronized(lock) { lock.notifyAll() }
-        listener.onClosed(reason)
+        listener.onClosed(this, reason)
     }
 
     private fun readLoop() {
-        val packets = PacketReader()
         try {
-            while (!closed.get()) {
-                val first = input.read()
-                if (first < 0) {
+            while (!isClosed) {
+                val message = input.next()
+                if (message == null) {
                     close("конец потока чтения")
                     return
                 }
-                when (first) {
-                    Proto.MAGIC_P.toInt() and 0xFF -> {
-                        // Пакет v2: первый байт уже прочитан, дочитываем остаток шапки и тело.
-                        val rest = ByteArray(Proto.HEADER_LEN - 1)
-                        input.readFully(rest)
-                        val header = byteArrayOf(first.toByte()) + rest
-                        val payloadLen = ((header[4].toInt() and 0xFF) shl 24) or
-                                ((header[5].toInt() and 0xFF) shl 16) or
-                                ((header[6].toInt() and 0xFF) shl 8) or
-                                (header[7].toInt() and 0xFF)
-                        if (payloadLen < 0 || payloadLen > Proto.MAX_PAYLOAD) {
-                            Log.w(tag, "Плохая длина пакета: $payloadLen")
-                            close("плохая длина пакета")
-                            return
-                        }
-                        val payload = ByteArray(payloadLen)
-                        if (payloadLen > 0) input.readFully(payload)
-                        bytesRead += Proto.HEADER_LEN + payloadLen
-                        val type = header[2].toInt() and 0xFF
-                        val flags = header[3].toInt() and 0xFF
-                        listener.onPacket(Packet(type, flags, payload))
-                        packets.clear()
-                    }
-                    0xC0 -> {
-                        // Control-пакет демона: request u8, value/index/len u16LE, данные.
-                        val h = ByteArray(7)
-                        input.readFully(h)
-                        val request = h[0].toInt() and 0xFF
-                        val value = (h[1].toInt() and 0xFF) or ((h[2].toInt() and 0xFF) shl 8)
-                        val index = (h[3].toInt() and 0xFF) or ((h[4].toInt() and 0xFF) shl 8)
-                        val len = (h[5].toInt() and 0xFF) or ((h[6].toInt() and 0xFF) shl 8)
-                        val data = ByteArray(len)
-                        if (len > 0) input.readFully(data)
-                        bytesRead += 1 + 7 + len
-                        listener.onHid(HidCommand(request, value, data))
-                        packets.clear()
-                    }
-                    else -> {
-                        // Мусор: отдаём в перестройщик v2, он сам найдёт следующую метку.
-                        packets.push(byteArrayOf(first.toByte()), 1)
-                        while (true) {
-                            val p = packets.next() ?: break
-                            listener.onPacket(p)
-                        }
-                    }
+                bytesRead += message.size
+                when (message) {
+                    is SocketPacketReader.Message.Data -> listener.onPacket(this, message.packet)
+                    is SocketPacketReader.Message.Hid -> listener.onHid(this, message.command)
                 }
             }
         } catch (e: IOException) {
@@ -205,21 +138,7 @@ class TcpLink(
     private fun writeLoop() {
         try {
             while (true) {
-                val item: ByteArray = synchronized(lock) {
-                    while (!closed.get() && control.isEmpty() && latestVideo == null && audio.isEmpty()) lock.wait()
-                    if (closed.get()) return
-                    if (control.isNotEmpty()) {
-                        control.removeFirst()
-                    } else if (audio.isNotEmpty()) {
-                        val a = audio.removeFirst()
-                        audioBytes -= a.size
-                        a
-                    } else {
-                        val v = latestVideo!!
-                        latestVideo = null
-                        v
-                    }
-                }
+                val item = outbox.take() ?: return
                 val t0 = System.nanoTime()
                 output.write(item)
                 output.flush()

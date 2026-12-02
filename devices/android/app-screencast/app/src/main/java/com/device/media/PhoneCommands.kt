@@ -1,6 +1,5 @@
 package com.device.media
 
-import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
@@ -31,7 +30,7 @@ object PhoneCommands {
         val data = when (val op = j.getString("op")) {
             "Info" -> info(ctx)
             "LaunchApp" -> launch(ctx, j.getString("package"), j.optString("activity").ifEmpty { null })
-            "ForceStop" -> forceStop(ctx, j.getString("package"))
+            "ForceStop" -> error("полная остановка приложения требует ADB")
             "ListApps" -> listApps(ctx, j.optBoolean("all", false))
             "AppInfo" -> appInfo(ctx, j.getJSONArray("packages"))
             "ForegroundApp" -> foreground(ctx)
@@ -40,6 +39,13 @@ object PhoneCommands {
             "Button" -> button(ctx, j.getString("name"))
             "ScreenState" -> screenState(ctx)
             "NetworkInfo" -> network(ctx)
+            "ScreenTree" -> {
+                val after = j.optLong("after", -1)
+                val snapshot = ScreenTreeCache.read(after, j.optLong("wait_ms", 0))
+                check(snapshot.active) { "включите службу PC Dock в настройках специальных возможностей" }
+                JSONObject().put("revision", snapshot.revision)
+                    .put("xml", if (snapshot.revision != after) snapshot.xml else JSONObject.NULL)
+            }
             else -> throw IllegalArgumentException("компаньон не умеет $op")
         }
         CommandResultData(true, data.toString())
@@ -79,12 +85,6 @@ object PhoneCommands {
         return JSONObject().put("package", pkg)
     }
 
-    private fun forceStop(ctx: Context, pkg: String): JSONObject {
-        // Без системных прав можно только убить фоновые процессы; приложение на экране так не закрыть.
-        (ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).killBackgroundProcesses(pkg)
-        return JSONObject().put("note", "убиты фоновые процессы (полная остановка требует ADB)")
-    }
-
     private fun listApps(ctx: Context, all: Boolean): JSONObject {
         val pm = ctx.packageManager
         val names = if (all) {
@@ -117,6 +117,11 @@ object PhoneCommands {
         return JSONObject().put("apps", apps)
     }
 
+    private var lastForegroundQuery = 0L
+    private var lastForegroundPackage: String? = null
+    private var lastForegroundActivity: String? = null
+
+    @Synchronized
     private fun foreground(ctx: Context): JSONObject {
         val ops = ctx.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
         @Suppress("DEPRECATION")
@@ -126,24 +131,37 @@ object PhoneCommands {
         }
         val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val now = System.currentTimeMillis()
-        val events = usm.queryEvents(now - 60_000, now)
+        if (lastForegroundQuery > now) {
+            lastForegroundQuery = 0L
+            lastForegroundPackage = null
+            lastForegroundActivity = null
+        }
+        val since = if (lastForegroundQuery == 0L) now - 86_400_000 else lastForegroundQuery
+        val events = usm.queryEvents(since, now)
         val e = UsageEvents.Event()
-        var pkg: String? = null
-        var cls: String? = null
+        var pkg = lastForegroundPackage
+        var cls = lastForegroundActivity
         while (events.hasNextEvent()) {
             events.getNextEvent(e)
             if (e.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
                 pkg = e.packageName
                 cls = e.className
+            } else if (e.eventType == UsageEvents.Event.ACTIVITY_PAUSED &&
+                pkg == e.packageName && cls == e.className
+            ) {
+                pkg = null
+                cls = null
             }
         }
+        lastForegroundQuery = now
+        lastForegroundPackage = pkg
+        lastForegroundActivity = cls
         return JSONObject().put("package", pkg ?: JSONObject.NULL).put("activity", cls ?: JSONObject.NULL)
     }
 
     private fun getClipboard(ctx: Context): String {
-        // Android 10+: читать буфер может только приложение в фокусе; иначе придёт пусто.
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = cm.primaryClip ?: return ""
+        val clip = cm.primaryClip ?: error("Android не предоставил содержимое буфера обмена")
         return if (clip.itemCount > 0) clip.getItemAt(0).coerceToText(ctx).toString() else ""
     }
 
@@ -167,9 +185,10 @@ object PhoneCommands {
 
     private fun network(ctx: Context): JSONObject {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        val network = cm.activeNetwork
+        val caps = cm.getNetworkCapabilities(network)
         val online = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        val iface = cm.getLinkProperties(cm.activeNetwork)
+        val iface = cm.getLinkProperties(network)
         val ip = iface?.linkAddresses?.map { it.address }?.firstOrNull { !it.isLoopbackAddress && it.address.size == 4 }
         return JSONObject().put("online", online).put("local_ip", ip?.hostAddress ?: JSONObject.NULL)
             .put("interface", iface?.interfaceName ?: JSONObject.NULL)

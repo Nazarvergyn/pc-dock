@@ -9,16 +9,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::ui::Selector;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WatchRegion {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Команда клиента. `phone` — трубка-получатель.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "op")]
+#[serde(tag = "op", deny_unknown_fields)]
 pub enum ClientMsg {
     /// Пароль. Если демон запущен с токеном, это должно быть первое сообщение клиента.
     Auth {
         token: String,
     },
     /// Список трубок.
-    List,
+    List {},
     /// Подписаться на кадры телефона. `fps` — не чаще стольких кадров в секунду (без него: все кадры),
     /// `on_change` — только кадры, отличающиеся от предыдущего, `audio` — присылать и звук. Повторный
     /// `Watch` меняет условия подписки.
@@ -30,6 +39,8 @@ pub enum ClientMsg {
         on_change: bool,
         #[serde(default)]
         audio: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<WatchRegion>,
     },
     /// Один последний кадр телефона, только этому клиенту (подписка не нужна).
     Snapshot {
@@ -43,6 +54,8 @@ pub enum ClientMsg {
         size: u64,
         #[serde(default)]
         media: bool,
+        #[serde(default)]
+        paced: bool,
     },
     /// Прочитать файл с телефона: после `FileInfo` сервер шлёт данные пакетами типа 3, затем `FileDone`.
     FileGet {
@@ -63,6 +76,8 @@ pub enum ClientMsg {
     FileCancel {
         transfer: u32,
     },
+    /// Отмена передачи по id исходного запроса, если её номер ещё неизвестен.
+    FileCancelRequest { request: u64 },
     /// Сведения о телефоне (модель, Android, ABI, экран). Ответ: `DeviceResult`.
     DeviceInfo {
         phone: u32,
@@ -206,6 +221,17 @@ pub enum ClientMsg {
         phone: u32,
         on: bool,
     },
+    SyncRunSettings { phone: u32 },
+    GetRunSetting { phone: u32, setting: String },
+    /// Восстановить настройку, временно изменённую автоматизацией.
+    RestoreRunSetting {
+        phone: u32,
+        setting: String,
+        previous: Option<u8>,
+        enabled: Option<bool>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
     /// Правила выбора пути на ходу. `prefer`: `usb`/`adb`/`serial` предпочесть, `auto` сбросить; с `serial` для одного
     /// телефона. `fallback_secs`: через сколько секунд пробовать другой путь (0: не переключаться); `scan_secs`: период поиска.
     SetConnectPolicy {
@@ -263,9 +289,13 @@ pub enum ClientMsg {
     /// Снимок записи телефона (`RecordState`).
     RecordState {
         phone: u32,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     /// Снимки всех идущих записей (`RecordList`).
-    RecordList,
+    RecordList {},
     /// Заменить шаги: порядок как в списке, `id: 0` новый шаг, не названные удалены.
     RecordSetSteps {
         phone: u32,
@@ -286,8 +316,9 @@ pub enum ClientMsg {
         phone: u32,
     },
     /// Состояние демона: версия, протокол, телефоны. Ответ `Health`.
-    Health,
+    Health {},
     /// Выход в сеть (`online`), локальный адрес и интерфейс.
+    MobileNetworkInfo { phone: u32, subscription: i32, url: Option<String> },
     NetworkInfo {
         phone: u32,
     },
@@ -301,6 +332,8 @@ pub enum ClientMsg {
         phone: u32,
         on: bool,
     },
+    /// Изменение мобильных данных для подписки, сохранённой в начале операции.
+    SetMobileDataScoped { phone: u32, subscription: i32, on: bool },
     /// Не давать экрану гаснуть (при выключении вернуть прежнее значение из ответа `previous`).
     StayAwake {
         phone: u32,
@@ -384,89 +417,6 @@ pub enum ClientMsg {
         video: bool,
         audio: bool,
     },
-    /// Запросы к приложению на телефоне (возможности 7–14). Ответ — событие `Status` (коды 18, 19, 20, 22–26) с
-    /// `detail`, начинающимся с `request`; приходит запросившему клиенту, даже без `Watch`.
-    /// Закрепить телефон (`usb:1-2.3`, `usb:СЕРИЙНИК`, `adb:СЕРИЙНИК`, `serial:ПУТЬ`): ферма его возьмёт при ближайшем
-    /// обнаружении (событие `Appeared`). Нужен демон с обнаружением (`--auto`, `--phone` или `--manual`).
-    Pin {
-        spec: String,
-    },
-    /// Снять закрепление: телефон отключается (USB-аксессуар возвращается в обычный режим), придёт `Lost`.
-    Unpin {
-        spec: String,
-    },
-    /// Получать сообщения приложения телефона (`Status`: передний план, ответы) без подписки на кадры.
-    AppEvents {
-        phone: u32,
-        on: bool,
-    },
-    AppLaunch {
-        phone: u32,
-        request: u32,
-        package: String,
-    },
-    AppListApps {
-        phone: u32,
-        request: u32,
-    },
-    AppUiDump {
-        phone: u32,
-        request: u32,
-    },
-    AppExitInfo {
-        phone: u32,
-        request: u32,
-        since_ms: u64,
-        package: String,
-    },
-    IpCheck {
-        phone: u32,
-        request: u32,
-        url: String,
-    },
-    /// HTTP-запрос к устройству локальной Wi-Fi-сети телефона (возможность 12): `method` — `GET` (по умолчанию) или
-    /// `POST`, `url` — `http(s)://` с IPv4 частной сети, `body` — только у `POST`, `timeout_ms` — 0/нет = 10 с, до 30 с.
-    HttpLocal {
-        phone: u32,
-        request: u32,
-        #[serde(default = "default_http_method")]
-        method: String,
-        url: String,
-        #[serde(default)]
-        headers: std::collections::BTreeMap<String, String>,
-        #[serde(default)]
-        body: String,
-        #[serde(default)]
-        timeout_ms: u32,
-    },
-    /// Ввести текст (любой язык, эмодзи; не пустой, ≤ 16 КБ UTF-8) в поле с курсором (возможность 13). Ответ `Status`
-    /// 25 `"<request> <JSON>"`: `{"ok":true,"method":"paste"|"set_text"|"clipboard","ms"}` или `{"ok":false,"error"}`;
-    /// `"clipboard"` — текст только в буфере обмена телефона, клиент жмёт Ctrl+V сам (`Key` 0xE0 + 0x19).
-    AppTypeText {
-        phone: u32,
-        request: u32,
-        text: String,
-    },
-    /// Включить (`on: true`) или выключить Wi-Fi телефона (возможность 14). Ответ `Status` 26 `"<request> <JSON>"`:
-    /// `{"ok":true,"enabled":true,"method":"api"|"quick_settings"|"already","ms"}` или
-    /// `{"ok":false,"error":"no_service"|"tile_not_found"|"timeout"|…,"enabled":false,"ms"}`.
-    AppSetWifi {
-        phone: u32,
-        request: u32,
-        on: bool,
-    },
-    /// Положить текст в буфер обмена телефона (возможность 15; те же правила текста, что у `TypeText`), не вставляя в
-    /// поле. Ответ `Status` 27 `"<request> <JSON>"`: `{"ok":true,"ms"}` или `{"ok":false,"error":"bad_request"|
-    /// "clipboard: …"|"not_negotiated"}`; старый телефон — `"<request> error unsupported"`.
-    AppSetClipboard {
-        phone: u32,
-        request: u32,
-        text: String,
-    },
-}
-
-fn default_http_method() -> String {
-    "GET".into()
 }
 
 /// Запрос клиента: команда и необязательный номер `id`. Если `id` есть, ответ на эту команду несёт тот же `id`.
@@ -532,6 +482,8 @@ pub enum ServerMsg {
     /// Ответ на `SetConnectPolicy` для одного телефона: `same` (уже так), `switching` (переключаем путь), `connecting` (подключаем).
     ConnectPolicy {
         chosen: Option<String>,
+        prefer: Option<String>,
+        skipped: bool,
     },
     RecordList {
         records: Vec<serde_json::Value>,
@@ -708,11 +660,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_undeclared_command_fields() {
+        for command in [
+            r#"{"op":"List","typo":true}"#,
+            r#"{"op":"Snapshot","phone":1,"typo":true}"#,
+            r#"{"op":"Watch","phone":1,"region":{"x":0,"y":0,"width":1,"height":1,"typo":true}}"#,
+        ] {
+            assert!(serde_json::from_str::<ClientMsg>(command).is_err(), "{command}");
+        }
+    }
+
+    #[test]
     fn json_commands_roundtrip() {
         let msgs = vec![
-            ClientMsg::List,
-            ClientMsg::Health,
-            ClientMsg::Watch { phone: 7, fps: Some(5.0), on_change: true, audio: false },
+            ClientMsg::List {},
+            ClientMsg::Health {},
+            ClientMsg::Watch { phone: 7, fps: Some(5.0), on_change: true, audio: false, region: None },
             ClientMsg::TouchEx {
                 phone: 7,
                 cid: 0,

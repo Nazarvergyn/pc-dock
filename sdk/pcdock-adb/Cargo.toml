@@ -2,6 +2,7 @@
 name = "pcdock-adb"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "ADB transport: talks to the ADB server, forwards a port, pumps packets over TCP."
 license.workspace = true
 repository.workspace = true
@@ -12,3 +13,4 @@ path = "src/lib.rs"
 
 [dependencies]
 pcdock-core = { path = "../pcdock-core" }
+getrandom = "0.2"

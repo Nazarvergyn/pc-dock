@@ -10,11 +10,12 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use pcdock_core::input::TouchPoint;
+use pcdock_core::input::{TouchPhase, TouchPoint};
 use pcdock_core::link::{InputCmd, LinkError, PhoneLink};
-use pcdock_core::session::{Config, Event, Session, Transmit};
+use pcdock_core::packet::{caps, Packet, PacketType, SetStream};
+use pcdock_core::session::{Config, Event, Session, State, Transmit};
 
 /// Таймауты по умолчанию.
 pub const IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -76,11 +77,25 @@ impl Adb {
         &self.addr
     }
 
+    fn connect_until(&self, deadline: Instant) -> std::io::Result<TcpStream> {
+        let addresses: Vec<_> = self.addr.to_socket_addrs()?.collect();
+        let mut error = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "нет адреса ADB-сервера");
+        for (index, addr) in addresses.iter().enumerate() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let share = left / (addresses.len() - index) as u32;
+            match TcpStream::connect_timeout(addr, share.max(Duration::from_nanos(1))) {
+                Ok(stream) => return Ok(stream),
+                Err(cause) => error = cause,
+            }
+        }
+        Err(error)
+    }
+
     fn open(&self) -> std::io::Result<TcpStream> {
-        let addr = self.addr.to_socket_addrs()?.next().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "плохой адрес ADB-сервера")
-        })?;
-        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        let s = self.connect_until(Instant::now() + Duration::from_secs(3))?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(s)
@@ -93,6 +108,10 @@ impl Adb {
     /// Шлёт сервис и читает статус `OKAY`/`FAIL<причина>`.
     fn call(s: &mut TcpStream, service: &str) -> Result<(), String> {
         send_msg(s, service).map_err(|e| format!("запрос {service}: {e}"))?;
+        Self::read_status(s, service)
+    }
+
+    fn read_status(s: &mut TcpStream, service: &str) -> Result<(), String> {
         let status = read_n(s, 4).map_err(|e| format!("статус {service}: {e}"))?;
         match &status[..] {
             b"OKAY" => Ok(()),
@@ -108,15 +127,11 @@ impl Adb {
         read_msg(&mut s).map_err(|e| format!("тело {service}: {e}"))
     }
 
-    /// Запрос без тела, на который сервер отвечает `OKAY`, иногда дважды (проброс портов):
-    /// второй `OKAY` читаем, если он пришёл.
+    /// Проброс ADB подтверждает выбор сервиса и результат операции отдельными статусами.
     fn command(&self, service: &str) -> Result<(), String> {
         let mut s = self.connect()?;
         Self::call(&mut s, service)?;
-        s.set_read_timeout(Some(Duration::from_millis(300))).map_err(|e| e.to_string())?;
-        let mut more = [0u8; 4];
-        let _ = s.read(&mut more); // второй OKAY (если есть) или таймаут: оба нормальные
-        Ok(())
+        Self::read_status(&mut s, service)
     }
 
     /// Серийники и состояния всех устройств ADB (`device`, `unauthorized`, `offline`…).
@@ -141,6 +156,23 @@ impl Adb {
         self.command(&format!("host-serial:{serial}:forward:tcp:{local_port};{remote}"))
     }
 
+    /// ADB держит локальный порт за нами до снятия проброса.
+    fn reserve_forward(&self, serial: &str, port: u16, remote: &str) -> Result<u16, String> {
+        let service = format!("host-serial:{serial}:forward:norebind:tcp:{port};{remote}");
+        let mut stream = self.connect()?;
+        Self::call(&mut stream, &service)?;
+        Self::read_status(&mut stream, &service)?;
+        if port != 0 {
+            return Ok(port);
+        }
+        read_msg(&mut stream)
+            .map_err(|e| format!("номер порта ADB: {e}"))?
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| "ADB не вернул номер выделенного порта".into())
+    }
+
     /// Проброс `tcp:local -> tcp:remote`.
     pub fn forward(&self, serial: &str, local_port: u16, remote_port: u16) -> Result<(), String> {
         self.forward_to(serial, local_port, &format!("tcp:{remote_port}"))
@@ -159,6 +191,34 @@ impl Adb {
         Ok(s)
     }
 
+    fn open_service_until(&self, serial: &str, service: &str, deadline: Instant) -> Result<TcpStream, String> {
+        let mut stream = self.connect_until(deadline.min(Instant::now() + Duration::from_secs(3)))
+            .map_err(|error| error.to_string())?;
+        let transport = format!("host:transport:{serial}");
+        for request in [transport.as_str(), service] {
+            let left = time_left(deadline)?.min(Duration::from_secs(5));
+            stream.set_read_timeout(Some(left)).map_err(|error| error.to_string())?;
+            stream.set_write_timeout(Some(left)).map_err(|error| error.to_string())?;
+            Self::call(&mut stream, request)?;
+        }
+        Ok(stream)
+    }
+
+    pub fn push_until(&self, serial: &str, remote_path: &str, mut data: &[u8], deadline: Instant) -> Result<(), String> {
+        check_remote_path(remote_path)?;
+        let mut stream = self.open_service_until(serial, &format!("exec:cat > {remote_path}"), deadline)?;
+        while !data.is_empty() {
+            stream.set_write_timeout(Some(time_left(deadline)?)).map_err(|error| error.to_string())?;
+            match stream.write(data) {
+                Ok(0) => return Err("запись ADB остановилась".into()),
+                Ok(n) => data = &data[n..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        PushWriter { stream, path: remote_path.to_owned() }.finish_until(deadline).map(|_| ())
+    }
+
     /// Кладёт файл на телефон (`cat > путь`). Путь без пробелов и кавычек.
     pub fn push(&self, serial: &str, remote_path: &str, data: &[u8]) -> Result<(), String> {
         let mut w = self.open_push(serial, remote_path)?;
@@ -169,9 +229,14 @@ impl Adb {
     /// Открывает запись файла на телефоне: данные пишутся кусками, `finish` завершает и сообщает вывод команды.
     pub fn open_push(&self, serial: &str, remote_path: &str) -> Result<PushWriter, String> {
         check_remote_path(remote_path)?;
-        let s = self.open_service(serial, &format!("exec:cat > {remote_path}"))?;
+        self.open_push_command(serial, &format!("cat > {remote_path}"), remote_path)
+    }
+
+    /// Открывает поток записи для команды, сформированной доверенным вызывающим кодом.
+    pub fn open_push_command(&self, serial: &str, command: &str, label: &str) -> Result<PushWriter, String> {
+        let s = self.open_service(serial, &format!("exec:{command}"))?;
         s.set_write_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
-        Ok(PushWriter { stream: s, path: remote_path.to_string() })
+        Ok(PushWriter { stream: s, path: label.to_string() })
     }
 
     /// Открывает чтение файла с телефона (`cat путь`): читайте поток до конца. Ошибки команды приходят в том же
@@ -185,14 +250,35 @@ impl Adb {
 
     /// Выполняет команду на телефоне и возвращает её вывод (stdout вместе со stderr).
     pub fn exec_text(&self, serial: &str, command: &str) -> Result<String, String> {
-        let mut s = self.open_service(serial, &format!("exec:{command}"))?;
-        s.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+        self.exec_text_with_timeout(serial, command, Duration::from_secs(30))
+    }
+
+    pub fn exec_text_with_timeout(
+        &self,
+        serial: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let started = Instant::now();
+        let deadline = started.checked_add(timeout).ok_or("слишком большой таймаут ADB")?;
+        let mut s = self.open_service_until(serial, &format!("exec:{command}"), deadline)?;
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(format!("{command}: вышло время команды ADB"));
+            }
+            s.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
             match s.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
+                {
+                    return Err(format!("{command}: вышло время команды ADB"));
+                }
                 Err(e) => return Err(format!("{command}: {e}")),
             }
             if out.len() > 8 * 1024 * 1024 {
@@ -290,18 +376,34 @@ pub struct PushWriter {
     path: String,
 }
 
+fn time_left(deadline: Instant) -> Result<Duration, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err("вышло время команды ADB".into())
+    } else {
+        Ok(remaining)
+    }
+}
+
 impl PushWriter {
     pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
         self.stream.write_all(data).map_err(|e| format!("загрузка {}: {e}", self.path))
     }
 
     /// Завершает запись и возвращает вывод команды (пустой, если всё прошло гладко).
-    pub fn finish(mut self) -> Result<String, String> {
+    pub fn finish(self) -> Result<String, String> {
+        self.finish_until(Instant::now() + Duration::from_secs(30))
+    }
+
+    fn finish_until(mut self, deadline: Instant) -> Result<String, String> {
         self.stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
-        self.stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         let mut buf = [0u8; 256];
         loop {
+            if out.len() >= 8 * 1024 {
+                return Err(format!("загрузка {}: слишком длинный вывод", self.path));
+            }
+            self.stream.set_read_timeout(Some(time_left(deadline)?)).map_err(|e| e.to_string())?;
             match self.stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => out.extend_from_slice(&buf[..n]),
@@ -318,6 +420,9 @@ impl PushWriter {
 }
 
 fn send_msg(s: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    if body.len() > u16::MAX as usize {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "запрос ADB длиннее 65535 байт"));
+    }
     s.write_all(format!("{:04X}{body}", body.len()).as_bytes())
 }
 
@@ -341,12 +446,17 @@ pub struct AdbLink {
     adb: Adb,
     serial: String,
     local_port: u16,
+    port_count: u16,
+    forwarded_port: Option<u16>,
+    remote_apk: Option<String>,
     /// Серверный процесс на телефоне (решение 32): APK кладётся и запускается с ПК.
     server: Option<ServerSpec>,
     /// Поток процесса сервера: пока открыт, сервер жив.
     held: Option<TcpStream>,
     stream: Option<TcpStream>,
     buf: Vec<u8>,
+    next_input: u32,
+    rotation_ack: Option<(u32, std::time::Instant)>,
     t0: std::time::Instant,
 }
 
@@ -359,22 +469,28 @@ pub struct ServerSpec {
     pub socket: String,
 }
 
-/// Куда кладётся сервер на телефоне.
+/// Путь APK для ручного запуска сервера. AdbLink создаёт отдельный файл на сессию.
 pub const REMOTE_APK: &str = "/data/local/tmp/pcdock-server.apk";
 /// Главный класс сервера.
 pub const SERVER_MAIN: &str = "com.device.server.Main";
 
 impl AdbLink {
-    pub fn new(config: Config, serial: impl Into<String>, local_port: u16) -> Self {
+    pub fn new(mut config: Config, serial: impl Into<String>, local_port: u16) -> Self {
+        config.capabilities |= caps::ADB_INPUT_ACK;
         Self {
             session: Session::new(config),
             adb: Adb::local(),
             serial: serial.into(),
             local_port,
+            port_count: 1,
+            forwarded_port: None,
+            remote_apk: None,
             server: None,
             held: None,
             stream: None,
             buf: vec![0u8; 65536],
+            next_input: 0,
+            rotation_ack: None,
             t0: std::time::Instant::now(),
         }
     }
@@ -386,17 +502,40 @@ impl AdbLink {
         self
     }
 
-    /// Кладёт сервер на телефон, запускает и пробрасывает его сокет. Возвращает порт на ПК.
-    fn start_server(&mut self, spec: &ServerSpec) -> Result<(), LinkError> {
+    /// Для явно заданного первого порта использовать свободный порт в этом диапазоне.
+    pub fn with_port_count(mut self, count: u16) -> Self {
+        self.port_count = count.max(1);
+        self
+    }
+
+    /// Запускает сервер и выбирает прямой сервис ADB или локальный проброс.
+    fn start_server(&mut self, spec: &ServerSpec) -> Result<(String, Option<u16>), LinkError> {
+        let socket = session_socket(&spec.socket)?;
         let apk = std::fs::read(&spec.apk)
             .map_err(|e| LinkError::Fatal(format!("нет APK сервера {}: {e}", spec.apk.display())))?;
-        self.adb.push(&self.serial, REMOTE_APK, &apk).map_err(LinkError::Gone)?;
-        let cmd = format!("CLASSPATH={REMOTE_APK} app_process / {SERVER_MAIN} {}", spec.socket);
-        self.held = Some(self.adb.spawn(&self.serial, &cmd).map_err(LinkError::Gone)?);
-        self.adb
-            .forward_to(&self.serial, self.local_port, &format!("localabstract:{}", spec.socket))
-            .map_err(LinkError::Gone)?;
-        Ok(())
+        let remote_apk = format!("/data/local/tmp/pcdock-{socket}.apk");
+        self.remote_apk = Some(remote_apk.clone());
+        self.adb.push(&self.serial, &remote_apk, &apk).map_err(LinkError::Gone)?;
+        let cmd = format!("CLASSPATH={remote_apk} app_process / {SERVER_MAIN} {socket}");
+        let held = self.adb.spawn(&self.serial, &cmd).map_err(LinkError::Gone)?;
+        let local_adb = held.peer_addr().map_err(|e| LinkError::Gone(e.to_string()))?.ip().is_loopback();
+        self.held = Some(held);
+        let remote = format!("localabstract:{socket}");
+        if !local_adb {
+            return Ok((remote, None));
+        }
+        for offset in 0..self.port_count {
+            let Some(local) = self.local_port.checked_add(offset) else { break };
+            match self.adb.reserve_forward(&self.serial, local, &remote) {
+                Ok(port) => {
+                    self.forwarded_port = Some(port);
+                    return Ok((remote, Some(port)));
+                }
+                Err(e) if local != 0 && (e.contains("cannot bind") || e.contains("cannot rebind")) => {}
+                Err(e) => return Err(LinkError::Gone(e)),
+            }
+        }
+        Err(LinkError::Gone("нет свободного порта в диапазоне ADB".into()))
     }
 
     /// Конструктор для тестов: готовый сокет вместо проброса.
@@ -407,10 +546,15 @@ impl AdbLink {
             adb: Adb::local(),
             serial: "test".into(),
             local_port: 0,
+            port_count: 1,
+            forwarded_port: None,
+            remote_apk: None,
             server: None,
             held: None,
             stream: Some(stream),
             buf: vec![0u8; 65536],
+            next_input: 0,
+            rotation_ack: None,
             t0: std::time::Instant::now(),
         }
     }
@@ -421,6 +565,11 @@ impl AdbLink {
 
     /// Отправляет всё, что накопило ядро.
     fn flush(&mut self) -> Result<(), LinkError> {
+        self.flush_reports(false)
+    }
+
+    fn flush_reports(&mut self, confirm_rotation: bool) -> Result<(), LinkError> {
+        let mut release = Vec::new();
         while let Some(tx) = self.session.poll_transmit() {
             let s = self.stream.as_mut().ok_or_else(|| LinkError::Gone("нет сокета".into()))?;
             match tx {
@@ -428,6 +577,12 @@ impl AdbLink {
                     s.write_all(&bytes).map_err(|e| LinkError::Gone(format!("запись: {e}")))?;
                 }
                 Transmit::Control(req) => {
+                    if confirm_rotation && req.request == pcdock_core::hid::AOA_SEND_HID_EVENT {
+                        release.push(req.value as u8);
+                        release.extend_from_slice(&(req.data.len() as u16).to_be_bytes());
+                        release.extend_from_slice(&req.data);
+                        continue;
+                    }
                     // Control-запросы (HID) по ADB идут тем же каналом:
                     // телефонная сторона выполняет их как HID-события.
                     // Формат: [0xC0][request u8][value u16LE][index u16LE][len u16LE][data].
@@ -442,6 +597,19 @@ impl AdbLink {
                 }
             }
         }
+        if !release.is_empty() {
+            if self.rotation_ack.is_some() || self.session.negotiated_capabilities() & caps::ADB_INPUT_ACK == 0 {
+                return Err(LinkError::Gone("не удалось подтвердить отпускание после поворота".into()));
+            }
+            self.next_input = self.next_input.wrapping_add(1);
+            let req = self.next_input;
+            let mut payload = req.to_be_bytes().to_vec();
+            payload.extend_from_slice(&release);
+            let packet = Packet::new(PacketType::AdbInput, payload).encode();
+            self.stream.as_mut().ok_or_else(|| LinkError::Gone("нет сокета".into()))?
+                .write_all(&packet).map_err(|error| LinkError::Gone(format!("отпускание после поворота: {error}")))?;
+            self.rotation_ack = Some((req, std::time::Instant::now() + Duration::from_secs(3)));
+        }
         Ok(())
     }
 }
@@ -455,60 +623,46 @@ impl PhoneLink for AdbLink {
         if self.stream.is_some() {
             return Ok(());
         }
-        let addr = format!("127.0.0.1:{}", self.local_port);
-        let spec = self.server.clone().ok_or_else(|| {
-            LinkError::Fatal("для ADB нужен APK сервера (`server-adb`): ServerSpec не задан".into())
-        })?;
-        self.start_server(&spec)?;
-        // Серверу нужно время, чтобы подняться и открыть сокет.
-        let tries = 25;
-        let mut attempt = 0;
-        let s = loop {
-            attempt += 1;
-            let sock_addr = addr
-                .to_socket_addrs()
-                .map_err(|e| LinkError::Fatal(format!("проброс {addr}: {e}")))?
-                .next()
-                .ok_or_else(|| LinkError::Fatal(format!("проброс {addr}: нет адреса")))?;
-            match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5)) {
-                // Порт проброса принимает соединение всегда, даже если сервер на телефоне ещё не открыл
-                // сокет: тогда ADB сразу закрывает его. Живое соединение молчит (сервер ждёт нашего HELLO),
-                // мёртвое даёт конец потока.
-                Ok(s) if !is_alive(&s) => {
-                    if attempt >= tries {
-                        self.held = None;
-                        return Err(LinkError::Gone("сервер на телефоне не открыл сокет".into()));
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                Ok(s) => break s,
-                Err(e) if attempt >= tries => {
-                    self.held = None;
-                    return Err(LinkError::Gone(format!("телефон не слушает {addr}: {e}")));
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
-            }
-        };
-        s.set_read_timeout(Some(IO_TIMEOUT)).map_err(|e| LinkError::Fatal(e.to_string()))?;
-        s.set_write_timeout(Some(IO_TIMEOUT)).map_err(|e| LinkError::Fatal(e.to_string()))?;
-        self.stream = Some(s);
-        self.session.start(self.now_ms());
-        self.flush()?;
-        Ok(())
+        let result = self.connect_inner();
+        if result.is_err() {
+            self.shutdown_inner();
+        }
+        result
     }
 
     fn poll(&mut self) -> Result<Vec<Event>, LinkError> {
         let r = self.poll_inner();
-        if matches!(r, Err(LinkError::Gone(_))) {
+        if matches!(r, Err(LinkError::Gone(_))) || self.session.state() == pcdock_core::session::State::Idle {
             // Канал потерян: следующий `connect` поднимет его заново (и сервер на телефоне тоже).
-            self.stream = None;
-            self.held = None;
+            self.shutdown_inner();
         }
         r
     }
 
     fn input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
-        self.input_inner(cmd)
+        if needs_input_ack(cmd) || self.rotation_ack.is_some() {
+            self.input_confirmed(cmd)
+        } else {
+            self.input_inner(cmd)
+        }
+    }
+
+    fn input_confirmed(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        let result = self.wait_rotation_ack().and_then(|()| if needs_input_ack(cmd) {
+            self.confirm_input(cmd)
+        } else {
+            if matches!(cmd, InputCmd::RequestFrame | InputCmd::Wake | InputCmd::Command { .. } | InputCmd::SetStream { .. })
+                && self.session.state() != State::Active
+            {
+                return Err(LinkError::Fatal("сессия телефона ещё не готова".into()));
+            }
+            self.input_inner(cmd)?;
+            self.flush()
+        });
+        if matches!(&result, Err(LinkError::Gone(_))) {
+            self.shutdown_inner();
+        }
+        result
     }
 
     fn shutdown(&mut self) {
@@ -517,10 +671,102 @@ impl PhoneLink for AdbLink {
 }
 
 impl AdbLink {
+    fn connect_inner(&mut self) -> Result<(), LinkError> {
+        let spec = self.server.clone().ok_or_else(|| {
+            LinkError::Fatal("для ADB нужен APK сервера (`server-adb`): ServerSpec не задан".into())
+        })?;
+        let (service, port) = self.start_server(&spec)?;
+        let addr = port.map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        // Холодный запуск Android и обработка DEX на медленном устройстве занимают несколько секунд.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let stream = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let output = self.held.as_mut().and_then(startup_output);
+                let detail = output.map_or_else(String::new, |output| format!(": {output}"));
+                return Err(LinkError::Gone(format!("сервер на телефоне не открыл сокет {service}{detail}")));
+            }
+            if let Some(addr) = addr {
+                if let Ok(stream) = TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(250))) {
+                    // Проброс принимает TCP и до старта процесса на телефоне.
+                    if is_alive(&stream) {
+                        break stream;
+                    }
+                }
+            } else if let Ok(stream) = self.adb.open_service(&self.serial, &service) {
+                break stream;
+            }
+            std::thread::sleep(Duration::from_millis(100).min(remaining));
+        };
+        stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(|e| LinkError::Fatal(e.to_string()))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|e| LinkError::Fatal(e.to_string()))?;
+        stream.set_nodelay(true).map_err(|e| LinkError::Fatal(e.to_string()))?;
+        self.stream = Some(stream);
+        self.session.start(self.now_ms());
+        self.flush()
+    }
+
+    fn confirm_input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        if self.session.state() != State::Active {
+            return Err(LinkError::Fatal("сессия телефона ещё не готова".into()));
+        }
+        if self.session.negotiated_capabilities() & caps::ADB_INPUT_ACK == 0 {
+            return Err(LinkError::Fatal("для подтверждения ввода обновите APK сервера ADB".into()));
+        }
+        self.flush()?;
+        self.input_inner(cmd)?;
+
+        self.next_input = self.next_input.wrapping_add(1);
+        let req = self.next_input;
+        let mut payload = req.to_be_bytes().to_vec();
+        let release_all = matches!(cmd, InputCmd::ReleaseAll);
+        while let Some(tx) = self.session.poll_transmit() {
+            if let Transmit::Control(report) = tx {
+                if !release_all && report.request == pcdock_core::hid::AOA_SEND_HID_EVENT {
+                    payload.push(report.value as u8);
+                    payload.extend_from_slice(&(report.data.len() as u16).to_be_bytes());
+                    payload.extend_from_slice(&report.data);
+                }
+            }
+        }
+        let packet = Packet::new(PacketType::AdbInput, payload).with_flags(u8::from(release_all));
+        self.stream.as_mut().ok_or_else(|| LinkError::Gone("нет сокета".into()))?
+            .write_all(&packet.encode()).map_err(|e| LinkError::Gone(format!("запись ввода: {e}")))?;
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while self.session.state() == State::Active && std::time::Instant::now() < end {
+            self.poll_wire()?;
+            if let Some(reply) = self.session.take_command_result(req) {
+                if reply.ok {
+                    return self.wait_rotation_ack();
+                }
+                // Телефон мог применить часть отчётов. Закрытие канала инициирует releaseAll.
+                return Err(LinkError::Gone(reply.body));
+            }
+        }
+        Err(LinkError::Gone("ADB-сервер не подтвердил применение ввода".into()))
+    }
+
     fn poll_inner(&mut self) -> Result<Vec<Event>, LinkError> {
+        self.poll_wire()?;
+        let mut events = Vec::new();
+        while let Some(ev) = self.session.poll_event() {
+            events.push(ev);
+        }
+        Ok(events)
+    }
+
+    fn wait_rotation_ack(&mut self) -> Result<(), LinkError> {
+        while self.rotation_ack.is_some() {
+            self.poll_wire()?;
+        }
+        Ok(())
+    }
+
+    fn poll_wire(&mut self) -> Result<(), LinkError> {
         self.flush()?;
         let s = self.stream.as_mut().ok_or_else(|| LinkError::Gone("нет сокета".into()))?;
         let n = match s.read(&mut self.buf) {
+            Ok(0) => return Err(LinkError::Gone("сокет телефона закрыт".into())),
             Ok(n) => n,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -536,20 +782,25 @@ impl AdbLink {
         if self.session.next_timeout().is_some_and(|t| now >= t) {
             self.session.handle_timeout(now);
         }
-        self.flush()?;
-        let mut events = Vec::new();
-        while let Some(ev) = self.session.poll_event() {
-            events.push(ev);
+        if let Some((req, end)) = self.rotation_ack {
+            if let Some(reply) = self.session.take_command_result(req) {
+                self.rotation_ack = None;
+                if !reply.ok {
+                    return Err(LinkError::Gone(format!("отпускание после поворота: {}", reply.body)));
+                }
+            } else if self.session.state() != State::Active || std::time::Instant::now() >= end {
+                return Err(LinkError::Gone("Android не подтвердил отпускание после поворота".into()));
+            }
         }
-        Ok(events)
+        let confirm_rotation = self.session.take_rotation_release();
+        self.flush_reports(confirm_rotation)
     }
 
     fn input_inner(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
         let s = &mut self.session;
         let r = match cmd {
             InputCmd::DeviceEnable { kind, on } => {
-                s.device_enable(*kind, *on);
-                Ok(())
+                s.device_enable(*kind, *on).map_err(|e| e.to_string())
             }
             InputCmd::Touch { cid, phase, x, y, width, height, pressure } => {
                 let mut pt = TouchPoint::new(*cid, *phase, *x, *y);
@@ -571,39 +822,85 @@ impl AdbLink {
             InputCmd::ScrollH { ticks } => s.scroll_h(*ticks).map_err(|e| e.to_string()),
             InputCmd::Key { usage, down } => s.key(*usage, *down).map_err(|e| e.to_string()),
             InputCmd::ReleaseAll => {
-                s.release_all();
-                Ok(())
+                s.release_all().map_err(|e| e.to_string())
             }
             InputCmd::RequestFrame => {
-                s.request_frame();
-                Ok(())
+                s.request_frame().map_err(|e| e.to_string())
             }
             InputCmd::Wake => {
-                s.wake();
-                Ok(())
-            }
-            InputCmd::App(req) => {
-                s.app_request(req);
-                Ok(())
+                s.wake().map_err(|e| e.to_string())
             }
             InputCmd::Command { req, body } => {
-                s.command(*req, body);
-                Ok(())
+                s.command(*req, body).map_err(|e| e.to_string())
             }
             InputCmd::SetStream { video, audio, max_fps } => {
-                s.set_stream_switches(*video, *audio, *max_fps);
-                Ok(())
+                s.set_stream(SetStream {
+                    video: *video,
+                    audio: *audio,
+                    max_fps: *max_fps,
+                    ..SetStream::default()
+                }).map_err(|e| e.to_string())
             }
         };
         r.map_err(LinkError::Fatal)
     }
 
     fn shutdown_inner(&mut self) {
+        self.rotation_ack = None;
         self.session.close();
+        while self.session.poll_event().is_some() {}
         self.stream = None;
         self.held = None; // сервер на телефоне видит закрытый поток и завершается
-        let _ = self.adb.kill_forward(&self.serial, self.local_port);
+        if let Some(apk) = self.remote_apk.take() {
+            let _ = self.adb.exec_text_with_timeout(&self.serial, &format!("rm -f -- {apk}"), Duration::from_secs(2));
+        }
+        if let Some(port) = self.forwarded_port.take() {
+            let _ = self.adb.kill_forward(&self.serial, port);
+        }
     }
+}
+
+fn needs_input_ack(cmd: &InputCmd) -> bool {
+    matches!(cmd,
+        InputCmd::Touch { phase: TouchPhase::Down | TouchPhase::Up | TouchPhase::Cancel, .. }
+            | InputCmd::Key { .. }
+            | InputCmd::MouseButton { .. }
+            | InputCmd::DeviceEnable { on: false, .. }
+            | InputCmd::ReleaseAll
+    )
+}
+
+fn startup_output(stream: &mut TcpStream) -> Option<String> {
+    stream.set_nonblocking(true).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf).ok()?;
+    let output = String::from_utf8_lossy(&buf[..n]);
+    let output = output.trim();
+    (!output.is_empty()).then(|| output.to_owned())
+}
+
+impl Drop for AdbLink {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn session_socket(prefix: &str) -> Result<String, LinkError> {
+    use std::fmt::Write;
+    if prefix.is_empty()
+        || prefix.len() > 64
+        || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(LinkError::Fatal("неверный префикс сокета ADB".into()));
+    }
+    let mut random = [0; 16];
+    getrandom::getrandom(&mut random)
+        .map_err(|e| LinkError::Fatal(format!("случайное имя сокета ADB: {e}")))?;
+    let mut name = format!("{prefix}-");
+    for byte in random {
+        let _ = write!(name, "{byte:02x}");
+    }
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -712,6 +1009,15 @@ mod tests {
                         } else if svc.starts_with("exec:am broadcast") {
                             let _ = s.write_all(b"OKAYBroadcasting: Intent\n");
                             return;
+                        } else if svc == "exec:test-dribble" {
+                            let _ = s.write_all(b"OKAY");
+                            for _ in 0..8 {
+                                std::thread::sleep(Duration::from_millis(25));
+                                if s.write_all(b"x").is_err() {
+                                    break;
+                                }
+                            }
+                            return;
                         } else if svc.starts_with("exec:") {
                             let _ = s.write_all(b"OKAY");
                             seen.lock().unwrap().spawned_open += 1;
@@ -724,7 +1030,10 @@ mod tests {
                             }
                             seen.lock().unwrap().spawned_open -= 1;
                             return;
-                        } else if svc.contains(":forward:") {
+                        } else if svc.contains(":forward:norebind:tcp:0;") {
+                            let _ = s.write_all(b"OKAYOKAY000546531");
+                            return;
+                        } else if svc.contains(":forward:") || svc.contains(":killforward:") {
                             let _ = s.write_all(b"OKAYOKAY");
                             return;
                         } else {
@@ -752,6 +1061,59 @@ mod tests {
         assert!(got.contains("host-serial:ABC123:forward:tcp:45631;tcp:47631"), "{got}");
         assert!(got.contains("host-serial:ABC123:forward:tcp:45632;localabstract:pcdock"), "{got}");
         assert!(got.contains("host-serial:ABC123:killforward:tcp:45631"), "{got}");
+    }
+
+    #[test]
+    fn adb_text_deadline_does_not_reset_on_each_read() {
+        let (addr, _) = fake_adb("");
+        let adb = Adb::new(addr);
+        assert!(adb
+            .exec_text_with_timeout("TEST", "test-dribble", Duration::from_millis(90))
+            .unwrap_err()
+            .contains("вышло время"));
+        assert_eq!(
+            adb.exec_text_with_timeout("TEST", "test-dribble", Duration::from_secs(2)).unwrap(),
+            "xxxxxxxx"
+        );
+    }
+
+    #[test]
+    fn collects_server_failure_output_without_waiting_for_an_open_process() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut process, _) = listener.accept().unwrap();
+        assert_eq!(startup_output(&mut client), None);
+        process.write_all(b"  boot failed\n").unwrap();
+        process.shutdown(std::net::Shutdown::Write).unwrap();
+        client.set_nonblocking(false).unwrap();
+        let mut ready = [0u8; 1];
+        assert_ne!(client.peek(&mut ready).unwrap(), 0);
+        assert_eq!(startup_output(&mut client).as_deref(), Some("boot failed"));
+    }
+
+    #[test]
+    fn connection_releases_the_port_assigned_by_adb() {
+        let (addr, mock) = fake_adb("ABC123\tdevice\n");
+        let adb = Adb::new(addr);
+        let apk = std::env::temp_dir().join(format!("pcdock-forward-test-{}.apk", std::process::id()));
+        std::fs::write(&apk, b"test apk").unwrap();
+        let spec = ServerSpec { apk: apk.clone(), socket: "pcdock-test".into() };
+        let mut link = AdbLink::new(Config::default(), "ABC123", 0).with_server(adb, spec.clone());
+        assert_eq!(link.start_server(&spec).unwrap().1, Some(46531));
+        link.shutdown();
+        assert_eq!(link.start_server(&spec).unwrap().1, Some(46531));
+        drop(link);
+        let history = mock.lock().unwrap().services.join("\n");
+        let prefix = ":forward:norebind:tcp:0;localabstract:";
+        let sockets: Vec<_> =
+            history.lines().filter_map(|s| s.split_once(prefix).map(|(_, socket)| socket)).collect();
+        assert_eq!(sockets.len(), 2);
+        assert_ne!(sockets[0], sockets[1]);
+        assert!(sockets
+            .iter()
+            .all(|s| s.starts_with("pcdock-test-") && history.contains(&format!("{SERVER_MAIN} {s}"))));
+        assert_eq!(history.matches(":killforward:tcp:46531").count(), 2);
+        std::fs::remove_file(apk).unwrap();
     }
 
     #[test]
@@ -810,6 +1172,7 @@ mod tests {
             "/sdcard/$HOME",
             "/sdcard/`x`",
             "/sdcard/a\nb",
+            r"/sdcard/a\b",
             "/sdcard/*",
             "",
         ] {

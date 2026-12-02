@@ -34,7 +34,6 @@ object Keymap {
         0x50 -> KeyEvent.KEYCODE_DPAD_LEFT
         0x51 -> KeyEvent.KEYCODE_DPAD_DOWN
         0x52 -> KeyEvent.KEYCODE_DPAD_UP
-        0xF1 -> KeyEvent.KEYCODE_BACK // Back (ядро Linux: KEY_BACK)
         0xE0 -> KeyEvent.KEYCODE_CTRL_LEFT
         0xE1 -> KeyEvent.KEYCODE_SHIFT_LEFT
         0xE2 -> KeyEvent.KEYCODE_ALT_LEFT

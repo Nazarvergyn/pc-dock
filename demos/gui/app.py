@@ -12,6 +12,7 @@
 import argparse
 import io
 import sys
+from collections import OrderedDict
 
 import pygame
 
@@ -38,12 +39,59 @@ def main():
 
     try:
         daemon = Daemon(args.addr, args.token)
-    except (OSError, RemoteError) as e:
+    except (OSError, RemoteError, ValueError) as e:
         sys.exit(f"не удалось подключиться к {args.addr}: {e}")
 
+    try:
+        run_gui(daemon, args.fps)
+    except (OSError, RemoteError, ValueError) as e:
+        sys.exit(f"соединение с {args.addr}: {e}")
+    finally:
+        daemon.close()
+        pygame.quit()
+
+
+# Безопасный верхний предел временного декодирования и общего кэша поверхностей.
+MAX_PIXELS = 8 * 1024 * 1024
+MAX_TEXTURE_BYTES = 64 * 1024 * 1024
+JPEG_SOF = {0xC0, 0xC1, 0xC2}
+JPEG_OTHER_SOF = {0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+
+
+def jpeg_dimensions(data):
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    pos, dimensions = 2, None
+    while pos < len(data) and data[pos] == 0xff:
+        while pos < len(data) and data[pos] == 0xff:
+            pos += 1
+        if pos + 3 > len(data):
+            return None
+        marker = data[pos]
+        pos += 1
+        size = int.from_bytes(data[pos:pos + 2], "big")
+        if size < 2 or pos + size > len(data):
+            return None
+        if marker in JPEG_SOF:
+            if size < 8 or dimensions is not None:
+                return None
+            height = int.from_bytes(data[pos + 3:pos + 5], "big")
+            width = int.from_bytes(data[pos + 5:pos + 7], "big")
+            if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= MAX_PIXELS):
+                return None
+            dimensions = (width, height)
+        elif marker in JPEG_OTHER_SOF or marker in {0x00, 0xD8, 0xD9, 0xDC}:
+            return None
+        elif marker == 0xDA:
+            return dimensions
+        pos += size
+    return None
+
+
+def run_gui(daemon, fps):
     phones = {}          # номер -> сведения
     watched = set()
-    notice = {"text": ""}     # последнее предупреждение фермы (например, «путь adb сейчас недоступен»)
+    notice = ""     # последнее предупреждение фермы (например, «путь adb сейчас недоступен»)
     TRANSPORT_KEYS = {pygame.K_F1: "usb", pygame.K_F2: "adb", pygame.K_F3: "serial"}
 
     def refresh():
@@ -51,18 +99,23 @@ def main():
             phones[d["phone"]] = d
 
     def on_event(v):
+        nonlocal notice, selected, dragging
         p = v.get("phone")
         if v["ev"] == "Appeared":
             phones.setdefault(p, {"phone": p}).update(transport=v["transport"], serial=v["serial"])
         elif v["ev"] == "State":
             phones.setdefault(p, {"phone": p}).update(state=v["state"], hint=v["detail"])
         elif v["ev"] == "Warning":
-            notice["text"] = v.get("detail", "")
+            notice = v.get("detail", "")
         elif v["ev"] == "Lost":
             phones.pop(p, None)
             watched.discard(p)
+            textures.pop(p, None)
+            if selected == p:
+                selected = None
+            if dragging and dragging[0] == p:
+                dragging = None
 
-    daemon.on_event = on_event
     refresh()
 
     pygame.init()
@@ -70,7 +123,7 @@ def main():
     pygame.display.set_caption("PC Dock: демо")
     font = pygame.font.Font(None, 22)
     selected = None
-    textures = {}        # номер -> (номер кадра, Surface)
+    textures = OrderedDict()  # номер -> последний Surface
     dragging = None      # (телефон, прямоугольник плитки)
     clock = pygame.time.Clock()
 
@@ -84,11 +137,15 @@ def main():
 
     running = True
     while running:
+        if daemon.closed:
+            raise RemoteError(daemon.read_error or "соединение закрыто")
+        for event in daemon.drain_events():
+            on_event(event)
         layout = tiles()
         for pid, d in phones.items():
             if d.get("state") == "ready" and pid not in watched:
                 try:
-                    daemon.request("Watch", phone=pid, fps=args.fps)
+                    daemon.watch(pid, fps)
                     watched.add(pid)
                 except RemoteError:
                     pass
@@ -102,13 +159,13 @@ def main():
             elif ev.type == pygame.KEYDOWN and ev.key in TRANSPORT_KEYS and selected is not None:
                 try:
                     daemon.request("SetTransport", phone=selected, transport=TRANSPORT_KEYS[ev.key])
-                    notice["text"] = ""
+                    notice = ""
                 except RemoteError as e:
-                    notice["text"] = str(e)
+                    notice = str(e)
+            elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_SPACE and ev.mod & pygame.KMOD_CTRL and selected is not None:
+                daemon.send("Wake", phone=selected)
             elif ev.type in (pygame.KEYDOWN, pygame.KEYUP) and selected is not None and ev.key in KEYMAP:
                 daemon.send("Key", phone=selected, usage=KEYMAP[ev.key], down=ev.type == pygame.KEYDOWN)
-            elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_SPACE and ev.mod & pygame.KMOD_CTRL and selected:
-                daemon.send("Wake", phone=selected)
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
                 for pid, r in layout.items():
                     if r.collidepoint(ev.pos):
@@ -127,19 +184,27 @@ def main():
 
         screen.fill((20, 20, 20))
         for pid, r in layout.items():
-            frame = daemon.frames.get(pid)
-            if frame and (pid not in textures or textures[pid][0] != frame[0]):
+            frame = daemon.take_frame(pid)
+            if frame and (dimensions := jpeg_dimensions(frame[1])):
                 try:
-                    textures[pid] = (frame[0], pygame.image.load(io.BytesIO(frame[1]), "x.jpg").convert())
+                    surface = pygame.image.load(io.BytesIO(frame[1]), "x.jpg")
+                    if surface.get_size() == dimensions:
+                        surface = surface.convert()
+                        textures.pop(pid, None)
+                        textures[pid] = surface
+                        total = sum(tex.get_pitch() * tex.get_height() for tex in textures.values())
+                        while total > MAX_TEXTURE_BYTES:
+                            _, old = textures.popitem(last=False)
+                            total -= old.get_pitch() * old.get_height()
                 except pygame.error:
                     pass
             tex = textures.get(pid)
             body = r.inflate(-8, -34)
             body.top = r.top + 30
-            if tex:
-                s = tex[1]
-                k = min(body.width / s.get_width(), body.height / s.get_height())
-                scaled = pygame.transform.smoothscale(s, (int(s.get_width() * k), int(s.get_height() * k)))
+            if tex and body.width > 0 and body.height > 0:
+                w, h = tex.get_size()
+                k = min(body.width / w, body.height / h)
+                scaled = pygame.transform.smoothscale(tex, (max(1, int(w * k)), max(1, int(h * k))))
                 screen.blit(scaled, scaled.get_rect(center=body.center))
             d = phones.get(pid, {})
             state = d.get("state", "?")
@@ -149,26 +214,25 @@ def main():
             if d.get("hint"):
                 hint = font.render(d["hint"][:80], True, (230, 150, 40))
                 screen.blit(hint, (r.left + 8, r.bottom - 22))
-        if notice["text"]:
-            screen.blit(font.render(notice["text"][:120], True, (230, 150, 40)), (8, screen.get_height() - 22))
+        if notice:
+            screen.blit(font.render(notice[:120], True, (230, 150, 40)), (8, screen.get_height() - 22))
         if not phones:
             screen.blit(font.render("Телефонов нет. Подключите телефон: ферма найдёт его сама.", True, (200, 200, 200)), (20, 20))
         pygame.display.flip()
         clock.tick(60)
-    daemon.close()
 
 
 def rel(pos, rect, tex):
     """Доли 0..1 в картинке, вписанной в плитку (если кадра ещё нет, от плитки)."""
     body = rect.inflate(-8, -34)
     body.top = rect.top + 30
-    if tex:
-        s = tex[1]
-        k = min(body.width / s.get_width(), body.height / s.get_height())
-        w, h = s.get_width() * k, s.get_height() * k
+    if tex and body.width > 0 and body.height > 0:
+        width, height = tex.get_size()
+        k = min(body.width / width, body.height / height)
+        w, h = width * k, height * k
         left, top = body.centerx - w / 2, body.centery - h / 2
     else:
-        w, h, left, top = body.width, body.height, body.left, body.top
+        w, h, left, top = max(1, body.width), max(1, body.height), body.left, body.top
     return min(1.0, max(0.0, (pos[0] - left) / w)), min(1.0, max(0.0, (pos[1] - top) / h))
 
 

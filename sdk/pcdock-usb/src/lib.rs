@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 /// VID производителей, телефоны которых мы пробуем (Google, Samsung, HTC, Huawei, Xiaomi, ...).
 /// Производители телефонов (USB VID). Сюда не входят производители чипов, адаптеров и периферии (Intel,
-/// Qualcomm, MediaTek, Sony, ASUS, Lenovo…): их устройства чаще не телефоны, и каждое пришлось бы открывать
+/// Qualcomm, MediaTek, Lenovo…): их устройства чаще не телефоны, и каждое пришлось бы открывать
 /// ради серийника. Своего производителя добавляют в настройках (`vendor_ids`, `pcdockd --vid`).
-pub const ANDROID_VIDS: [u16; 15] = [
+pub const ANDROID_VIDS: [u16; 18] = [
     0x18D1, // Google
     0x04E8, // Samsung
     0x0BB4, // HTC
@@ -40,7 +40,10 @@ pub const ANDROID_VIDS: [u16; 15] = [
     0x2E04, // HMD (Nokia)
     0x0FCE, // Sony Ericsson (телефоны Sony)
     0x1004, // LG
-    0x19D2, // ZTE
+    0x19D2, // ZTE, Nubia / RedMagic
+    0x0B05, // ASUS
+    0x2A45, // Meizu
+    0x2993, // TECNO Mobile
 ];
 /// PID телефона в режиме аксессуара.
 pub const ACCESSORY_PIDS: std::ops::RangeInclusive<u16> = 0x2D00..=0x2D05;
@@ -58,6 +61,9 @@ pub enum Error {
     NoBulkEndpoints,
     /// Адаптер не подключён к телефону (вызовите `connect`).
     NotConnected,
+    /// Bulk-пакет мог уйти частично. Продолжать по этому каналу нельзя.
+    IncompleteBulkWrite(rusb::Error),
+    HostSerial(String),
 }
 
 impl fmt::Display for Error {
@@ -69,6 +75,8 @@ impl fmt::Display for Error {
             Self::AoaTooOld(v) => write!(f, "версия AOA {v} не поддерживает HID (нужна 2)"),
             Self::NoBulkEndpoints => write!(f, "не найдены bulk-эндпоинты аксессуара"),
             Self::NotConnected => write!(f, "нет подключения к телефону"),
+            Self::IncompleteBulkWrite(e) => write!(f, "USB-пакет отправлен не полностью: {e}"),
+            Self::HostSerial(e) => write!(f, "серийник хоста AOA: {e}"),
         }
     }
 }
@@ -110,7 +118,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             vendor_ids: ANDROID_VIDS.to_vec(),
-            connect_timeout: Duration::from_secs(40),
+            connect_timeout: Duration::from_secs(10),
             handshake_grace: Duration::from_secs(5),
             read_timeout: Duration::from_millis(15),
             write_timeout: Duration::from_millis(1000),
@@ -148,6 +156,20 @@ fn is_gone(e: &rusb::Error) -> bool {
     matches!(e, rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Pipe | rusb::Error::NotFound)
 }
 
+fn write_bulk_packet(
+    mut bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> Result<usize, rusb::Error>,
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        match write(bytes) {
+            Ok(0) => return Err(Error::IncompleteBulkWrite(rusb::Error::Io)),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) => return Err(Error::IncompleteBulkWrite(e)),
+        }
+    }
+    Ok(())
+}
+
 /// Физический адрес устройства: номер шины и цепочка портов от корневого хаба
 /// (`Device::bus_number()` + `Device::port_numbers()`). Пишется как в Linux sysfs: `1-2.3`.
 ///
@@ -158,22 +180,30 @@ fn is_gone(e: &rusb::Error) -> bool {
 /// переподключения виртуальный порт может смениться. На этот случай `Dock` запоминает ещё и
 /// серийник телефона (см. [`PhoneSelector`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct UsbPort {
-    pub bus: u8,
-    pub ports: Vec<u8>,
+pub enum UsbPort {
+    Topology { bus: u8, ports: Vec<u8> },
+    DeviceAddress { bus: u8, address: u8 },
 }
 
 impl UsbPort {
     /// Адрес устройства. Открывать устройство для этого не нужно.
     pub fn of<T: UsbContext>(device: &Device<T>) -> Self {
-        Self { bus: device.bus_number(), ports: device.port_numbers().unwrap_or_default() }
+        let bus = device.bus_number();
+        match device.port_numbers() {
+            Ok(ports) if !ports.is_empty() => Self::Topology { bus, ports },
+            _ => Self::DeviceAddress { bus, address: device.address() },
+        }
     }
 }
 
 impl fmt::Display for UsbPort {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.bus)?;
-        for (i, p) in self.ports.iter().enumerate() {
+        let (bus, ports) = match self {
+            Self::Topology { bus, ports } => (bus, ports),
+            Self::DeviceAddress { bus, address } => return write!(f, "{bus}@{address}"),
+        };
+        write!(f, "{bus}")?;
+        for (i, p) in ports.iter().enumerate() {
             write!(f, "{}{p}", if i == 0 { '-' } else { '.' })?;
         }
         Ok(())
@@ -186,18 +216,18 @@ impl FromStr for UsbPort {
     /// Разбирает `1-2.3` (шина 1, порт 2 корневого хаба, порт 3 следующего хаба).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bad = || format!("ожидался порт вида 1-2.3, а не {s:?}");
+        if let Some((bus, address)) = s.split_once('@') {
+            return Ok(Self::DeviceAddress { bus: bus.parse().map_err(|_| bad())?, address: address.parse().map_err(|_| bad())? });
+        }
         let (bus, path) = s.split_once('-').ok_or_else(bad)?;
         let bus = bus.parse().map_err(|_| bad())?;
         let ports = path.split('.').map(|p| p.parse().map_err(|_| bad())).collect::<Result<Vec<u8>, _>>()?;
-        Ok(Self { bus, ports })
+        Ok(Self::Topology { bus, ports })
     }
 }
 
-/// Какой телефон брать. Порт сверяется без открытия устройства (на macOS открытие телефона через
-/// libusb может мешать adb), серийник — запасной ключ: чтобы его прочитать, устройство приходится
-/// открыть, поэтому он читается, только если на заданном порту никого нет (а сразу после handshake —
-/// не раньше чем через пару секунд и только у телефонов в режиме аксессуара). Поля работают как «или»:
-/// телефон подходит, если он на этом порту **или** с этим серийником. Пустой селектор подходит любому.
+/// Какой телефон брать. Если известен серийник, порт помогает выбрать порядок поиска.
+/// Без серийника селектор выбирает устройство в указанном гнезде. Пустой селектор подходит любому.
 ///
 /// Серийник телефон обычно отдаёт один и тот же в обычном режиме и в режиме аксессуара: это
 /// `ro.serialno`, он же серийник для adb.
@@ -223,12 +253,9 @@ impl PhoneSelector {
     /// Подходит ли устройство на порту `port`. `serial` читает серийник (открывает устройство) и
     /// вызывается, только если без него не решить.
     pub fn matches(&self, port: &UsbPort, serial: impl FnOnce() -> Option<String>) -> bool {
-        if self.is_empty() || self.port.as_ref() == Some(port) {
-            return true;
-        }
         match &self.serial {
             Some(want) => serial().as_deref() == Some(want.as_str()),
-            None => false,
+            None => self.port.as_ref().is_none_or(|want| want == port),
         }
     }
 }
@@ -266,11 +293,37 @@ fn scan(ctx: &Context, vendor_ids: &[u16]) -> Result<Vec<(Device<Context>, Phone
     for device in ctx.devices()?.iter() {
         let Ok(desc) = device.device_descriptor() else { continue };
         let (vid, pid) = (desc.vendor_id(), desc.product_id());
-        let Some(mode) = classify(vendor_ids, vid, pid) else { continue };
+        let accessory = vid == 0x18D1 && ACCESSORY_PIDS.contains(&pid);
+        let mode = if accessory {
+            Mode::Accessory
+        } else {
+            let Ok(config) = device.active_config_descriptor().or_else(|_| device.config_descriptor(0))
+            else {
+                continue;
+            };
+            let interfaces = config
+                .interfaces()
+                .flat_map(|interface| interface.descriptors())
+                .map(|desc| (desc.class_code(), desc.sub_class_code(), desc.protocol_code()));
+            if !has_android_interface(android_media_device(vendor_ids, vid, pid), interfaces) {
+                continue;
+            }
+            Mode::Normal
+        };
         let port = UsbPort::of(&device);
         out.push((device, PhoneInfo { vid, pid, mode, port, serial: None }));
     }
     Ok(out)
+}
+
+fn android_media_device(vendor_ids: &[u16], vid: u16, pid: u16) -> bool {
+    // Штатная конфигурация MTP у некоторых TECNO и Infinix использует VID платформы MediaTek.
+    vendor_ids.contains(&vid) || (vid, pid) == (0x0E8D, 0x2008)
+}
+
+fn has_android_interface(known_vendor: bool, mut interfaces: impl Iterator<Item = (u8, u8, u8)>) -> bool {
+    interfaces
+        .any(|interface| interface == (0xff, 0x42, 0x01) || (known_vendor && interface == (0x06, 0x01, 0x01)))
 }
 
 /// Серийник уже открытого устройства; `None`, если его нет или телефон не ответил.
@@ -356,9 +409,7 @@ fn prefer_accessory<D>(cands: &[(D, PhoneInfo)], mut ok: impl FnMut(&PhoneInfo) 
 /// Выбор телефона для `connect`: сначала режим аксессуара, потом обычный (без селектора — как раньше:
 /// первый аксессуар, иначе первый обычный). Возвращает индекс в `cands`.
 ///
-/// С селектором сначала смотрим порт: устройство на нём берём, никого не открывая. Серийник —
-/// только если на порту пусто, и только у тех, кого разрешает `lookup` (сначала аксессуары, чтобы
-/// при совпадении не открывать телефоны в обычном режиме).
+/// На предпочтительном порту проверяем серийник сразу. Поиск на других портах регулирует `lookup`.
 fn pick<D>(
     cands: &[(D, PhoneInfo)],
     sel: Option<&PhoneSelector>,
@@ -366,10 +417,10 @@ fn pick<D>(
     mut serial_of: impl FnMut(&D, &PhoneInfo) -> Option<String>,
 ) -> Option<usize> {
     let Some(sel) = sel.filter(|s| !s.is_empty()) else { return prefer_accessory(cands, |_| true) };
-    if let Some(port) = &sel.port {
-        let on_port = prefer_accessory(cands, |info| &info.port == port);
-        if on_port.is_some() {
-            return on_port;
+    if let Some(i) = prefer_accessory(cands, |info| sel.port.as_ref() == Some(&info.port)) {
+        let (device, info) = &cands[i];
+        if sel.matches(&info.port, || serial_of(device, info)) {
+            return Some(i);
         }
     }
     let want = sel.serial.as_deref()?;
@@ -379,7 +430,10 @@ fn pick<D>(
         }
         let found = cands
             .iter()
-            .position(|(device, info)| info.mode == mode && serial_of(device, info).as_deref() == Some(want));
+            .position(|(device, info)| {
+                info.mode == mode && sel.port.as_ref() != Some(&info.port)
+                    && serial_of(device, info).as_deref() == Some(want)
+            });
         if found.is_some() {
             return found;
         }
@@ -387,31 +441,32 @@ fn pick<D>(
     None
 }
 
-/// Выбор телефона в режиме аксессуара, который `shutdown` вернёт в обычный режим. С селектором — то же
-/// правило, что в [`pick`]: если на своём порту кто-то есть, решаем по нему (ещё не аксессуар —
-/// сбрасывать некого), соседей ради серийника открываем, только если порт пуст.
+/// Выбор аксессуара для завершения начатого перехода в AOA.
 fn pick_for_reset<D>(
     cands: &[(D, PhoneInfo)],
     sel: Option<&PhoneSelector>,
     lookup: SerialLookup,
     mut serial_of: impl FnMut(&D, &PhoneInfo) -> Option<String>,
 ) -> Option<usize> {
+    let sel = sel?;
+    let want = sel.serial.as_deref()?;
     let accessory = |info: &PhoneInfo| info.mode == Mode::Accessory;
-    let Some(sel) = sel.filter(|s| !s.is_empty()) else {
-        return cands.iter().position(|(_, info)| accessory(info));
-    };
     if let Some(port) = &sel.port {
-        if let Some(i) = cands.iter().position(|(_, info)| &info.port == port) {
-            return accessory(&cands[i].1).then_some(i);
+        if let Some((i, (device, info))) = cands.iter().enumerate().find(|(_, (_, info))| &info.port == port) {
+            if serial_of(device, info).as_deref() == Some(want) {
+                return accessory(info).then_some(i);
+            }
         }
     }
-    let want = sel.serial.as_deref()?;
     if !lookup.allows(Mode::Accessory) {
         return None;
     }
     cands
         .iter()
-        .position(|(device, info)| accessory(info) && serial_of(device, info).as_deref() == Some(want))
+        .position(|(device, info)| {
+            accessory(info) && sel.port.as_ref() != Some(&info.port)
+                && serial_of(device, info).as_deref() == Some(want)
+        })
 }
 
 fn control_in(
@@ -428,7 +483,10 @@ fn control_in(
 
 fn control_out(handle: &DeviceHandle<Context>, req: &ControlRequest, timeout: Duration) -> rusb::Result<()> {
     let rt = rusb::request_type(rusb::Direction::Out, RequestType::Vendor, Recipient::Device);
-    handle.write_control(rt, req.request, req.value, req.index, &req.data, timeout)?;
+    let written = handle.write_control(rt, req.request, req.value, req.index, &req.data, timeout)?;
+    if written != req.data.len() {
+        return Err(rusb::Error::Io);
+    }
     Ok(())
 }
 
@@ -440,14 +498,18 @@ fn aoa_handshake(
     device: &Device<Context>,
     strings: &AoaStrings,
     timeout: Duration,
+    expected_serial: Option<&str>,
 ) -> Result<Option<String>, Error> {
     let handle = device.open()?;
+    let serial = serial_of_handle(&handle, timeout);
+    if expected_serial.is_some() && serial.as_deref() != expected_serial {
+        return Err(Error::NoDevice);
+    }
     let reply = control_in(&handle, &hid::get_protocol_request(), timeout)?;
     let version = hid::parse_protocol(&reply).unwrap_or(0);
     if version < 2 {
         return Err(Error::AoaTooOld(version));
     }
-    let serial = serial_of_handle(&handle, timeout);
     for req in hid::start_requests(strings) {
         control_out(&handle, &req, timeout)?;
     }
@@ -462,10 +524,17 @@ struct Phone {
     ep_out: u8,
 }
 
-fn open_accessory(device: &Device<Context>) -> Result<Phone, Error> {
+fn open_accessory(
+    device: &Device<Context>,
+    timeout: Duration,
+    expected_serial: Option<&str>,
+) -> Result<(Phone, Option<String>), Error> {
     let config = device.active_config_descriptor()?;
     for interface in config.interfaces() {
         for desc in interface.descriptors() {
+            if (desc.class_code(), desc.sub_class_code(), desc.protocol_code()) != (0xff, 0xff, 0) {
+                continue;
+            }
             let (mut ep_in, mut ep_out) = (None, None);
             for ep in desc.endpoint_descriptors() {
                 if ep.transfer_type() != TransferType::Bulk {
@@ -478,10 +547,17 @@ fn open_accessory(device: &Device<Context>) -> Result<Phone, Error> {
             }
             if let (Some(ep_in), Some(ep_out)) = (ep_in, ep_out) {
                 let handle = device.open()?;
+                let serial = serial_of_handle(&handle, timeout);
+                if expected_serial.is_some() && serial.as_deref() != expected_serial {
+                    return Err(Error::NoDevice);
+                }
                 let _ = handle.set_auto_detach_kernel_driver(true);
                 let iface = desc.interface_number();
                 handle.claim_interface(iface)?;
-                return Ok(Phone { handle, iface, ep_in, ep_out });
+                if desc.setting_number() != 0 {
+                    handle.set_alternate_setting(iface, desc.setting_number())?;
+                }
+                return Ok((Phone { handle, iface, ep_in, ep_out }, serial));
             }
         }
     }
@@ -506,7 +582,10 @@ pub struct Dock {
 }
 
 impl Dock {
-    pub fn new(config: Config, settings: Settings) -> Result<Self, Error> {
+    pub fn new(mut config: Config, settings: Settings) -> Result<Self, Error> {
+        if config.aoa.serial.is_empty() {
+            config.aoa.serial = host_serial()?.clone();
+        }
         Ok(Self {
             ctx: Context::new()?,
             settings,
@@ -517,7 +596,7 @@ impl Dock {
             last_reset: None,
             resets: 0,
             warnings: Vec::new(),
-            shut_down: false,
+            shut_down: true,
             identity: None,
         })
     }
@@ -560,24 +639,29 @@ impl Dock {
         let mut saw_phone = false;
         let timeout = self.settings.control_timeout;
         // Серийники чужих телефонов читаем один раз за `connect`, а не каждые 300 мс: чтение открывает
-        // устройство. Ключ — порт и VID/PID: пока телефон не переподключился, это то же устройство.
-        let mut serials: HashMap<(UsbPort, u16, u16), Option<String>> = HashMap::new();
+        // устройство. Адрес USB отличает устройство, которое появилось на том же порту.
+        let mut serials: HashMap<(UsbPort, u16, u16, u8), String> = HashMap::new();
         loop {
             // Селектор и правило чтения серийников зависят от того, ждём ли мы телефон после handshake.
             let target = self.connect_selector();
+            let expected_serial = target.as_ref().and_then(|sel| sel.serial.as_deref());
             let lookup = SerialLookup::after_handshake(
                 self.last_handshake.map(|t| t.elapsed()),
                 self.settings.handshake_grace,
             );
             let mut cands = scan(&self.ctx, &self.settings.vendor_ids)?;
             let found = pick(&cands, target.as_ref(), lookup, |d, info| {
-                let key = (info.port.clone(), info.vid, info.pid);
-                serials.entry(key).or_insert_with(|| read_serial(d, timeout)).clone()
+                let key = (info.port.clone(), info.vid, info.pid, d.address());
+                if let Some(serial) = serials.get(&key) {
+                    return Some(serial.clone());
+                }
+                let serial = read_serial(d, timeout)?;
+                serials.insert(key, serial.clone());
+                Some(serial)
             });
             match found.map(|i| cands.swap_remove(i)) {
-                Some((device, info)) if info.mode == Mode::Accessory => match open_accessory(&device) {
-                    Ok(phone) => {
-                        let serial = serial_of_handle(&phone.handle, timeout);
+                Some((device, info)) if info.mode == Mode::Accessory => match open_accessory(&device, timeout, expected_serial) {
+                    Ok((phone, serial)) => {
                         self.identity = Some(PhoneSelector { port: Some(info.port), serial });
                         self.phone = Some(phone);
                         self.session.start(self.now_ms());
@@ -585,6 +669,11 @@ impl Dock {
                             Ok(()) => return Ok(()),
                             // Это был ещё не исчезнувший узел старого соединения: откатываемся и ждём дальше.
                             Err(Error::Usb(e)) if is_gone(&e) => self.abandon_phone(),
+                            Err(Error::IncompleteBulkWrite(e)) => {
+                                self.reset_partial_write();
+                                self.abandon_phone();
+                                return Err(Error::IncompleteBulkWrite(e));
+                            }
                             Err(e) => {
                                 self.abandon_phone();
                                 return Err(e);
@@ -601,7 +690,7 @@ impl Dock {
                     let transitioning =
                         self.last_handshake.is_some_and(|t| t.elapsed() < self.settings.handshake_grace);
                     if !transitioning {
-                        match aoa_handshake(&device, &self.session.config().aoa, timeout) {
+                        match aoa_handshake(&device, &self.session.config().aoa, timeout, expected_serial) {
                             Ok(serial) => {
                                 self.last_handshake = Some(Instant::now());
                                 // Узнали серийник: дальше ищем телефон и по нему (см. `connect_selector`).
@@ -625,9 +714,10 @@ impl Dock {
     /// касались (если в `target` серийника нет): после handshake телефон может вернуться на другом
     /// порту (usbip). Пока ждём переход в режим аксессуара, а в `target` нет порта (только серийник),
     /// подставляем порт, на котором был handshake: телефон там и появится, и соседей открывать не
-    /// придётся. Без `target` — как раньше, первый попавшийся телефон.
+    /// придётся. Без `target` первый поиск выбирает любой телефон, а повторный учитывает известный серийник.
     fn connect_selector(&self) -> Option<PhoneSelector> {
-        let mut sel = self.settings.target.clone().filter(|s| !s.is_empty())?;
+        let mut sel = self.settings.target.clone().filter(|s| !s.is_empty())
+            .or_else(|| self.identity.clone().filter(|id| id.serial.is_some()))?;
         let Some(id) = &self.identity else { return Some(sel) };
         if sel.serial.is_none() {
             sel.serial = id.serial.clone();
@@ -639,9 +729,7 @@ impl Dock {
         Some(sel)
     }
 
-    /// Какой телефон в режиме аксессуара сбрасывать при выходе: тот, с которым работали; если ни с
-    /// каким — подходящий под `target`; без `target` — первый (как раньше: телефон, оставшийся в
-    /// режиме аксессуара, при следующем подключении не запустит приложение сам).
+    /// Какой телефон искать для завершения перехода в AOA.
     fn reset_selector(&self) -> Option<PhoneSelector> {
         self.identity.clone().or_else(|| self.settings.target.clone())
     }
@@ -656,6 +744,11 @@ impl Dock {
         if let Err(e) = self.step(&mut events) {
             match e {
                 Error::Usb(ref u) if is_gone(u) => self.lost(&mut events),
+                Error::IncompleteBulkWrite(_) => {
+                    self.reset_partial_write();
+                    self.lost(&mut events);
+                    return Err(e);
+                }
                 other => return Err(other),
             }
         }
@@ -678,7 +771,19 @@ impl Dock {
         if self.session.next_timeout().is_some_and(|t| now >= t) {
             self.session.handle_timeout(now);
         }
-        self.flush()?;
+        if self.session.take_rotation_release() {
+            let warnings = self.warnings.len();
+            if let Err(error) = self.flush_with_control_ack(true) {
+                self.reset_partial_write();
+                return Err(error);
+            }
+            if self.warnings.len() != warnings {
+                self.reset_partial_write();
+                return Err(Error::Usb(rusb::Error::Io));
+            }
+        } else {
+            self.flush()?;
+        }
         while let Some(event) = self.session.poll_event() {
             match &event {
                 Event::Connected { .. } => self.resets = 0,
@@ -686,6 +791,9 @@ impl Dock {
                 _ => {}
             }
             events.push(event);
+        }
+        if self.session.state() == pcdock_core::session::State::Idle {
+            self.lost(events);
         }
         Ok(())
     }
@@ -720,6 +828,13 @@ impl Dock {
         while self.session.poll_transmit().is_some() {}
     }
 
+    fn reset_partial_write(&mut self) {
+        if let Some(phone) = &self.phone {
+            let _ = phone.handle.reset();
+            self.last_reset = Some(Instant::now());
+        }
+    }
+
     fn lost(&mut self, events: &mut Vec<Event>) {
         self.phone = None;
         self.last_handshake = None;
@@ -732,22 +847,17 @@ impl Dock {
 
     /// Отправляет всё, что накопило ядро. Нефатальные ошибки складываются в предупреждения.
     fn flush(&mut self) -> Result<(), Error> {
+        self.flush_with_control_ack(false)
+    }
+
+    fn flush_with_control_ack(&mut self, stop_on_rejection: bool) -> Result<(), Error> {
         while let Some(t) = self.session.poll_transmit() {
             let Some(p) = &self.phone else { return Ok(()) };
             match t {
                 Transmit::Stream(bytes) => {
-                    let mut sent = 0;
-                    while sent < bytes.len() {
-                        match p.handle.write_bulk(p.ep_out, &bytes[sent..], self.settings.write_timeout) {
-                            Ok(n) => sent += n,
-                            Err(rusb::Error::Timeout) => {
-                                self.warnings
-                                    .push("запись в USB не завершилась за таймаут, данные отброшены".into());
-                                break;
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
+                    write_bulk_packet(&bytes, |part| {
+                        p.handle.write_bulk(p.ep_out, part, self.settings.write_timeout)
+                    })?;
                 }
                 Transmit::Control(req) => {
                     let result = match req.direction {
@@ -759,7 +869,14 @@ impl Dock {
                     match result {
                         Ok(()) => {}
                         Err(e) if is_gone(&e) && !matches!(e, rusb::Error::Pipe) => return Err(e.into()),
-                        Err(e) => self.warnings.push(format!("запрос AOA {} отклонён: {e}", req.request)),
+                        Err(e) => {
+                            self.warnings.push(format!("запрос AOA {} отклонён: {e}", req.request));
+                            if stop_on_rejection {
+                                // В частности, не удаляем HID-устройство после неудачного отпускания.
+                                while self.session.poll_transmit().is_some() {}
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -775,47 +892,70 @@ impl Dock {
         }
         self.shut_down = true;
         if self.phone.is_some() {
-            self.session.release_all();
+            let configured = self.session.input().clone();
+            let _ = self.session.release_all();
             for kind in pcdock_core::input::DeviceKind::ALL {
-                self.session.device_enable(kind, false);
+                let _ = self.session.device_enable(kind, false);
             }
             let _ = self.flush();
+            self.session.restore_input(configured);
         }
         if let Some(p) = self.phone.take() {
             let _ = p.handle.release_interface(p.iface);
             let _ = p.handle.reset();
+            self.session.close();
+            return;
         }
         self.session.close();
         // Если выходим сразу после handshake, телефон ещё переходит в режим аксессуара: дождёмся его.
         // Сбрасываем только свой телефон: остальные могут принадлежать другим `Dock` (другим трубкам).
-        let wait_until = self.last_handshake.map(|t| t + Duration::from_secs(8));
+        let Some(wait_until) = self.last_handshake.map(|t| t + Duration::from_secs(8)) else { return };
         let sel = self.reset_selector();
+        if sel.as_ref().is_none_or(|sel| sel.serial.is_none()) {
+            return;
+        }
         let timeout = self.settings.control_timeout;
-        // Как в `connect`: серийник соседа читаем не чаще раза на устройство.
-        let mut serials: HashMap<(UsbPort, u16, u16), Option<String>> = HashMap::new();
         loop {
             let lookup = SerialLookup::after_handshake(
                 self.last_handshake.map(|t| t.elapsed()),
                 self.settings.handshake_grace,
             );
             if let Ok(cands) = scan(&self.ctx, &self.settings.vendor_ids) {
-                let found = pick_for_reset(&cands, sel.as_ref(), lookup, |d, info| {
-                    let key = (info.port.clone(), info.vid, info.pid);
-                    serials.entry(key).or_insert_with(|| read_serial(d, timeout)).clone()
-                });
+                let found = pick_for_reset(&cands, sel.as_ref(), lookup, |d, _| read_serial(d, timeout));
                 if let Some(i) = found {
                     if let Ok(handle) = cands[i].0.open() {
-                        let _ = handle.reset();
+                        if serial_of_handle(&handle, timeout).as_deref()
+                            == sel.as_ref().and_then(|sel| sel.serial.as_deref())
+                        {
+                            let _ = handle.reset();
+                        }
                     }
                     return;
                 }
             }
-            if wait_until.is_none_or(|t| Instant::now() >= t) {
+            if Instant::now() >= wait_until {
                 return;
             }
             sleep(Duration::from_millis(500));
         }
     }
+}
+
+fn host_serial() -> Result<&'static String, Error> {
+    use std::fmt::Write;
+    static SERIAL: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    SERIAL
+        .get_or_init(|| {
+            let mut bytes = [0; 12];
+            getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+            let mut serial = String::from("pcdock-");
+            for byte in bytes {
+                let _ = write!(serial, "{byte:02x}");
+            }
+            Ok(serial)
+        })
+        .as_ref()
+        .map_err(|e| Error::HostSerial(e.clone()))
 }
 
 impl Drop for Dock {
@@ -827,6 +967,16 @@ impl Drop for Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_transsion_media_devices_without_accepting_all_mediatek_products() {
+        let media = [(0x06, 0x01, 0x01)];
+        let known = |vid, pid| android_media_device(&ANDROID_VIDS, vid, pid);
+        assert!(has_android_interface(known(0x0E8D, 0x2008), media.into_iter()));
+        assert!(!has_android_interface(known(0x0E8D, 0x0003), media.into_iter()));
+        assert!(!has_android_interface(known(0x2993, 0x0001), [(0x03, 0, 0)].into_iter()));
+        assert!(has_android_interface(known(0x19D2, 0xffcf), media.into_iter()));
+    }
 
     #[test]
     fn classifies_phone_modes() {
@@ -887,7 +1037,7 @@ mod tests {
     #[test]
     fn usb_port_round_trips() {
         let p = port("1-2.3");
-        assert_eq!(p, UsbPort { bus: 1, ports: vec![2, 3] });
+        assert_eq!(p, UsbPort::Topology { bus: 1, ports: vec![2, 3] });
         assert_eq!(p.to_string(), "1-2.3");
         assert_eq!(port("20-1").to_string(), "20-1");
         assert!("1".parse::<UsbPort>().is_err());
@@ -940,8 +1090,8 @@ mod tests {
         let cands = [phone(0x2D01, "3-1", Some("OTHER")), phone(0x2D01, "3-2", Some("ABC"))];
         assert_eq!(
             pick(&cands, Some(&sel), SerialLookup::Any, serial_of),
-            Some(0),
-            "порт совпал — серийник не нужен"
+            Some(1),
+            "совпадение порта не заменяет совпадение серийника"
         );
         let moved = [phone(0x2D01, "3-5", Some("OTHER")), phone(0x2D01, "3-2", Some("ABC"))];
         assert_eq!(pick(&moved, Some(&sel), SerialLookup::Any, serial_of), Some(1));
@@ -964,8 +1114,9 @@ mod tests {
         // Свой дошёл до режима аксессуара.
         let cands = [phone(0x2D01, "1-2", Some("THEIRS")), phone(0x2D01, "1-4", Some("MINE"))];
         assert_eq!(pick_for_reset(&cands, Some(&own), SerialLookup::Any, serial_of), Some(1));
-        // Без селектора — как раньше: первый аксессуар.
-        assert_eq!(pick_for_reset(&cands, None, SerialLookup::Any, serial_of), Some(0));
+        assert_eq!(pick_for_reset(&cands, None, SerialLookup::Any, serial_of), None);
+        let replaced = [phone(0x2D01, "1-4", Some("THEIRS"))];
+        assert_eq!(pick_for_reset(&replaced, Some(&own), SerialLookup::Any, serial_of), None);
     }
 
     /// `serial_of`, который считает «открытия» устройств и запоминает, какие порты открывались.
@@ -1004,16 +1155,17 @@ mod tests {
         for lookup in [SerialLookup::Off, SerialLookup::AccessoryOnly, SerialLookup::Any] {
             let mut opened = Vec::new();
             assert_eq!(pick(&cands, Some(&sel), lookup, counting(&mut opened)), Some(2));
-            assert!(opened.is_empty(), "{lookup:?}: открыты {opened:?}");
+            assert_eq!(opened, ["1-4"], "{lookup:?}");
+            opened.clear();
             assert_eq!(pick_for_reset(&cands, Some(&sel), lookup, counting(&mut opened)), Some(2));
-            assert!(opened.is_empty(), "{lookup:?}: сброс открыл {opened:?}");
+            assert_eq!(opened, ["1-4"], "{lookup:?}");
         }
         // Свой телефон ещё в обычном режиме (не успел переключиться): соседний аксессуар не открываем.
         let switching = [phone(0x2D01, "1-1", Some("THEIRS")), phone(0xFF48, "1-4", Some("MINE"))];
         let mut opened = Vec::new();
         assert_eq!(pick(&switching, Some(&sel), SerialLookup::Any, counting(&mut opened)), Some(1));
         assert_eq!(pick_for_reset(&switching, Some(&sel), SerialLookup::Any, counting(&mut opened)), None);
-        assert!(opened.is_empty(), "открыты {opened:?}");
+        assert_eq!(opened, ["1-4", "1-4"]);
     }
 
     #[test]
@@ -1077,4 +1229,28 @@ mod tests {
         assert_eq!(legacy.reset_selector(), Some(PhoneSelector::port(port("1-2"))));
         legacy.shut_down = true;
     }
+}
+#[test]
+fn bulk_timeout_after_a_short_write_invalidates_the_packet() {
+    let mut calls = 0;
+    let error = write_bulk_packet(b"abcd", |pending| {
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(pending, b"abcd");
+            Ok(2)
+        } else {
+            assert_eq!(pending, b"cd");
+            Err(rusb::Error::Timeout)
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(error, Error::IncompleteBulkWrite(rusb::Error::Timeout)));
+}
+
+#[test]
+fn usb_candidates_require_adb_or_known_vendor_imaging() {
+    assert!(has_android_interface(false, [(0xff, 0x42, 0x01)].into_iter()));
+    assert!(has_android_interface(true, [(0x06, 0x01, 0x01)].into_iter()));
+    assert!(!has_android_interface(false, [(0x06, 0x01, 0x01)].into_iter()));
+    assert!(!has_android_interface(true, [(0x08, 0x06, 0x50), (0xff, 0x42, 0x03)].into_iter()));
 }

@@ -4,18 +4,22 @@
 //! Потоки, транспорты и ретраи внутри, снаружи их не видно. Sans-IO реестр сессий
 //! (`Farm`) живёт рядом и нужен тем, кто приносит ввод-вывод сам.
 
-use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pcdock_core::link::{
     Discovery, InputCmd, Issue, LinkError, LinkFactory, PhoneId, PhoneLink, PhoneState, Sighting, Transport,
 };
-use pcdock_core::session::Event;
+use pcdock_core::session::{Event, MAX_COMMAND_BYTES};
 
 /// Код STATUS «проекция остановлена» (PROTOCOL.md): приложение живо, захвата экрана нет.
 const STATUS_PROJECTION_STOPPED: u16 = 1;
+const STATUS_PROJECTION_STARTED: u16 = 4;
 
 /// Кадр с номером. Номер растёт на каждый кадр трубки: клиент сокетов
 /// видит пропуск при заторе.
@@ -114,14 +118,120 @@ pub enum FarmEvent {
     },
 }
 
-enum WorkerCmd {
-    Input(InputCmd),
-    Stop,
+const INPUT_QUEUE: usize = 128;
+const INITIAL_INPUT_AGE: Duration = Duration::from_secs(1);
+const STREAM_QUEUE: usize = 16;
+
+const EVENT_QUEUE: usize = 256;
+// Ячейки под события управления остаются свободны даже при непрерывном потоке кадров.
+const EVENT_CLASS_QUEUE: usize = EVENT_QUEUE / 2;
+const EVENT_CLASS_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct QueueBudget {
+    entries: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+#[derive(Default, Clone)]
+struct EventBudgets {
+    media: Arc<QueueBudget>,
+    control: Arc<QueueBudget>,
+}
+
+struct EventPermit {
+    budget: Arc<QueueBudget>,
+    bytes: usize,
+}
+
+impl EventPermit {
+    fn acquire(budget: &Arc<QueueBudget>, bytes: usize) -> Option<Self> {
+        budget.entries.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < EVENT_CLASS_QUEUE).then_some(n + 1)
+        }).ok()?;
+        if budget.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (bytes <= EVENT_CLASS_BYTES - n).then_some(n + bytes)
+        }).is_err() {
+            budget.entries.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self { budget: budget.clone(), bytes })
+    }
+}
+
+impl Drop for EventPermit {
+    fn drop(&mut self) {
+        self.budget.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget.entries.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+type WorkerEvent = (Arc<AtomicBool>, FarmEvent, EventPermit);
+
+struct QueuedInput {
+    queued: Instant,
+    cmd: InputCmd,
+    confirmation: Option<(Instant, SyncSender<Result<(), String>>)>,
+}
+
+/// События действующих воркеров. При замене канала пакеты от прежнего воркера пропускаются.
+pub struct FarmEvents(Receiver<WorkerEvent>);
+
+impl FarmEvents {
+    fn try_next(&self) -> Result<(FarmEvent, EventPermit), mpsc::TryRecvError> {
+        loop {
+            let (stopped, event, permit) = self.0.try_recv()?;
+            if !stopped.load(Ordering::Acquire) {
+                return Ok((event, permit));
+            }
+        }
+    }
+
+    pub fn try_recv(&self) -> Result<FarmEvent, mpsc::TryRecvError> {
+        self.try_next().map(|(event, _)| event)
+    }
+
+    pub fn recv(&self) -> Result<FarmEvent, mpsc::RecvError> {
+        loop {
+            let (stopped, event, _permit) = self.0.recv()?;
+            if !stopped.load(Ordering::Acquire) {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<FarmEvent, mpsc::RecvTimeoutError> {
+        let started = Instant::now();
+        loop {
+            let (stopped, event, _permit) = self.0.recv_timeout(timeout.saturating_sub(started.elapsed()))?;
+            if !stopped.load(Ordering::Acquire) {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub fn try_iter(&self) -> impl Iterator<Item = FarmEvent> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = FarmEvent> + '_ {
+        std::iter::from_fn(|| self.recv().ok())
+    }
 }
 
 struct Worker {
-    cmd_tx: Sender<WorkerCmd>,
-    handle: Option<JoinHandle<()>>,
+    cmd_tx: SyncSender<QueuedInput>,
+    stream: Arc<Mutex<VecDeque<InputCmd>>>,
+    stopped: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl Worker {
+    fn stop(self) -> JoinHandle<()> {
+        self.stopped.store(true, Ordering::Release);
+        self.handle.thread().unpark();
+        self.handle
+    }
 }
 
 /// Размер и поворот экрана телефона, как в `Display`.
@@ -155,17 +265,18 @@ struct Slot {
     meta: PhoneInfo,
     watching: bool,
     last_frame: Option<CachedFrame>,
-    frame_seq: u64,
 }
 
 /// Демон. Не потокобезопасен сам: держите в одном потоке-владельце.
 pub struct Farm {
     slots: HashMap<PhoneId, Slot>,
-    ev_tx: Sender<FarmEvent>,
-    ev_rx: Receiver<FarmEvent>,
+    ev_tx: SyncSender<WorkerEvent>,
+    event_budgets: EventBudgets,
+    frame_sequences: HashMap<PhoneId, Arc<AtomicU64>>,
+    ev_rx: FarmEvents,
+    link_gates: HashMap<PhoneId, Weak<Mutex<()>>>,
+    retiring: Vec<JoinHandle<()>>,
     auto: Option<Auto>,
-    /// Телефоны, снятые `unpin`: `Lost` о них отдаёт ближайший `drain`.
-    pending_lost: Vec<PhoneId>,
 }
 
 /// Закреплённый телефон: правило «этот телефон должен быть». Частный случай обнаружения: подходящие
@@ -228,6 +339,9 @@ impl PhoneSpec {
 
 /// Порт USB выглядит как `1-2` или `1-2.3`; всё остальное считаем серийником.
 fn looks_like_port(s: &str) -> bool {
+    if let Some((bus, address)) = s.split_once('@') {
+        return bus.parse::<u8>().is_ok() && address.parse::<u8>().is_ok();
+    }
     let Some((bus, ports)) = s.split_once('-') else { return false };
     !bus.is_empty()
         && bus.chars().all(|c| c.is_ascii_digit())
@@ -334,6 +448,23 @@ impl PhoneLink for ParkedLink {
     fn shutdown(&mut self) {}
 }
 
+fn make_candidate<'a>(
+    factory: &mut dyn LinkFactory,
+    candidates: impl IntoIterator<Item = &'a Sighting>,
+) -> Result<(&'a Sighting, Box<dyn PhoneLink>), String> {
+    let mut error = "нет доступного транспорта".to_string();
+    for candidate in candidates {
+        if let Some(issue) = candidate.issue {
+            return Ok((candidate, Box::new(ParkedLink(issue))));
+        }
+        match factory.make(candidate) {
+            Ok(link) => return Ok((candidate, link)),
+            Err(detail) => error = detail,
+        }
+    }
+    Err(error)
+}
+
 struct Auto {
     providers: Vec<Box<dyn Discovery>>,
     factory: Box<dyn LinkFactory>,
@@ -354,12 +485,21 @@ struct Auto {
 
 impl Farm {
     pub fn new() -> Self {
-        let (ev_tx, ev_rx) = mpsc::channel();
-        Self { slots: HashMap::new(), ev_tx, ev_rx, auto: None, pending_lost: Vec::new() }
+        let (ev_tx, ev_rx) = mpsc::sync_channel(EVENT_QUEUE);
+        Self {
+            slots: HashMap::new(),
+            ev_tx,
+            event_budgets: EventBudgets::default(),
+            frame_sequences: HashMap::new(),
+            ev_rx: FarmEvents(ev_rx),
+            link_gates: HashMap::new(),
+            retiring: Vec::new(),
+            auto: None,
+        }
     }
 
     /// Канал событий наружу. Неблокирующий опрос — через `try_recv`.
-    pub fn events(&self) -> &Receiver<FarmEvent> {
+    pub fn events(&self) -> &FarmEvents {
         &self.ev_rx
     }
 
@@ -374,16 +514,35 @@ impl Farm {
         if self.slots.contains_key(&id) {
             return Err(format!("трубка {id} уже есть"));
         }
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel(INPUT_QUEUE);
         let ev_tx = self.ev_tx.clone();
+        let event_budgets = self.event_budgets.clone();
+        let frame_sequence = self.frame_sequences.entry(id).or_default().clone();
+        let gate = self.link_gates.get(&id).and_then(Weak::upgrade).unwrap_or_default();
+        self.link_gates.insert(id, Arc::downgrade(&gate));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stream = Arc::new(Mutex::new(VecDeque::new()));
+        let (worker_stopped, worker_stream) = (stopped.clone(), stream.clone());
         let handle = thread::Builder::new()
             .name(format!("phone-{id}"))
-            .spawn(move || worker_loop(id, link, cmd_rx, ev_tx))
+            .spawn(move || {
+                let _gate = loop {
+                    if worker_stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match gate.try_lock() {
+                        Ok(guard) => break guard,
+                        Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                        Err(TryLockError::WouldBlock) => thread::park_timeout(Duration::from_millis(10)),
+                    }
+                };
+                worker_loop(id, link, cmd_rx, worker_stream, &worker_stopped, ev_tx, event_budgets, frame_sequence);
+            })
             .map_err(|e| format!("не встал поток трубки {id}: {e}"))?;
         self.slots.insert(
             id,
             Slot {
-                worker: Worker { cmd_tx, handle: Some(handle) },
+                worker: Worker { cmd_tx, stream, stopped, handle },
                 state: PhoneState::Connecting,
                 meta: PhoneInfo {
                     id,
@@ -396,7 +555,6 @@ impl Farm {
                 },
                 watching: false,
                 last_frame: None,
-                frame_seq: 0,
             },
         );
         Ok(())
@@ -404,19 +562,78 @@ impl Farm {
 
     /// Убирает трубку: поток останавливается, кэш выбрасывается.
     pub fn remove_phone(&mut self, id: PhoneId) -> Result<(), String> {
-        let mut slot = self.slots.remove(&id).ok_or_else(|| format!("нет трубки {id}"))?;
-        let _ = slot.worker.cmd_tx.send(WorkerCmd::Stop);
-        if let Some(h) = slot.worker.handle.take() {
-            let _ = h.join();
-        }
+        let slot = self.slots.remove(&id).ok_or_else(|| format!("нет трубки {id}"))?;
+        self.retiring.push(slot.worker.stop());
         Ok(())
+    }
+
+    /// Завершить все каналы и дождаться их остановки. Вызывать вне мьютекса фермы.
+    pub fn shutdown(mut self) {
+        self.stop_workers();
+        for handle in self.retiring.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    /// Остановить каналы и ограничить ожидание очистки общим сроком.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) -> bool {
+        self.stop_workers();
+        let start = Instant::now();
+        while self.retiring.iter().any(|worker| !worker.is_finished()) {
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            thread::sleep(left.min(Duration::from_millis(20)));
+        }
+        self.retiring.drain(..).fold(true, |ok, worker| worker.join().is_ok() && ok)
+    }
+
+    fn stop_workers(&mut self) {
+        self.retiring.extend(self.slots.drain().map(|(_, slot)| slot.worker.stop()));
     }
 
     /// Положить команду ввода в очередь трубки. Нет трубки = ошибка.
     pub fn command(&self, id: PhoneId, cmd: InputCmd) -> Result<(), String> {
+        self.queue_input(id, cmd, None)
+    }
+
+    /// Подтверждение от воркера после передачи команды транспорту.
+    pub fn command_confirmed(
+        &self,
+        id: PhoneId,
+        cmd: InputCmd,
+        deadline: Instant,
+    ) -> Result<Receiver<Result<(), String>>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queue_input(id, cmd, Some((deadline, tx)))?;
+        Ok(rx)
+    }
+
+    fn queue_input(
+        &self,
+        id: PhoneId,
+        cmd: InputCmd,
+        confirmation: Option<(Instant, SyncSender<Result<(), String>>)>,
+    ) -> Result<(), String> {
         let slot = self.slots.get(&id).ok_or_else(|| format!("нет трубки {id}"))?;
-        slot.worker.cmd_tx.send(WorkerCmd::Input(cmd)).map_err(|_| format!("поток трубки {id} мёртв"))?;
-        Ok(())
+        if let InputCmd::Command { body, .. } = &cmd {
+            if body.len() > MAX_COMMAND_BYTES {
+                return Err(format!("команда компаньону превышает {MAX_COMMAND_BYTES} байт"));
+            }
+        }
+        if confirmation.is_none() && matches!(cmd, InputCmd::SetStream { .. }) {
+            let mut stream = slot.worker.stream.lock().unwrap();
+            if stream.len() == STREAM_QUEUE {
+                stream.pop_back();
+            }
+            stream.push_back(cmd);
+            return Ok(());
+        }
+        slot.worker.cmd_tx.try_send(QueuedInput { queued: Instant::now(), cmd, confirmation }).map_err(|err| match err {
+            TrySendError::Full(_) => format!("busy: очередь ввода трубки {id} заполнена"),
+            TrySendError::Disconnected(_) => format!("поток трубки {id} мёртв"),
+        })
     }
 
     pub fn set_watching(&mut self, id: PhoneId, watching: bool) -> Result<(), String> {
@@ -466,15 +683,8 @@ impl Farm {
         Ok(())
     }
 
-    /// Закрепить телефон на ходу: с ближайшего обнаружения ферма его берёт (даже без автообнаружения).
-    /// Так приложение может подключать телефоны по одному по просьбе человека.
-    pub fn pin(&mut self, spec: PhoneSpec) -> Result<(), String> {
-        let auto = self.auto.as_mut().ok_or("обнаружение не включено")?;
-        if !auto.cfg.rules.pinned.contains(&spec) {
-            auto.cfg.rules.pinned.push(spec);
-        }
-        auto.last_scan = None;
-        Ok(())
+    pub fn preferred_transport(&self, serial: &str) -> Option<Transport> {
+        self.auto.as_ref()?.cfg.prefer.get(serial).copied()
     }
 
     /// Правила выбора пути на ходу. `prefer`: `Some(Some(t))` предпочесть путь, `Some(None)` сбросить предпочтение;
@@ -500,32 +710,36 @@ impl Farm {
         }
         // `if_unset`: у телефона уже есть выбор, ничего не меняем.
         let skip = if_unset && serial.is_some_and(|sn| auto.cfg.prefer.contains_key(sn));
-        let mut chosen = None;
-        if !skip {
-            match (serial, prefer) {
-                (Some(sn), Some(Some(t))) => {
-                    auto.cfg.prefer.insert(sn.to_string(), t);
-                }
-                (Some(sn), Some(None)) => {
-                    auto.cfg.prefer.remove(sn);
-                }
-                (None, Some(Some(t))) => {
-                    auto.cfg.order.retain(|x| *x != t);
-                    auto.cfg.order.insert(0, t);
-                }
-                (None, Some(None)) => {
-                    auto.cfg.order = vec![Transport::Usb, Transport::Adb, Transport::Serial];
-                }
-                (_, None) => {}
-            }
-            if let Some(f) = fallback_secs {
-                auto.cfg.fallback_after = (f > 0.0).then(|| Duration::from_secs_f64(f));
-            }
-            if let Some(e) = scan_secs {
-                auto.cfg.every = Duration::from_secs_f64(e);
-            }
-            auto.last_scan = None;
+        if skip {
+            return Ok(Some("unchanged"));
         }
+        let mut chosen = None;
+        match (serial, prefer) {
+            (Some(sn), Some(Some(t))) => {
+                auto.cfg.prefer.insert(sn.to_string(), t);
+                if let Some(tracked) = auto.tracked.get_mut(&format!("serial:{sn}")) {
+                    tracked.tried.retain(|&failed| failed != t);
+                }
+            }
+            (Some(sn), Some(None)) => {
+                auto.cfg.prefer.remove(sn);
+            }
+            (None, Some(Some(t))) => {
+                auto.cfg.order.retain(|x| *x != t);
+                auto.cfg.order.insert(0, t);
+            }
+            (None, Some(None)) => {
+                auto.cfg.order = vec![Transport::Usb, Transport::Adb, Transport::Serial];
+            }
+            (_, None) => {}
+        }
+        if let Some(f) = fallback_secs {
+            auto.cfg.fallback_after = (f > 0.0).then(|| Duration::from_secs_f64(f));
+        }
+        if let Some(e) = scan_secs {
+            auto.cfg.every = Duration::from_secs_f64(e);
+        }
+        auto.last_scan = None;
         if let (Some(sn), Some(Some(want))) = (serial, prefer) {
             let phone = infos.iter().find(|i| i.serial.as_deref() == Some(sn));
             chosen = Some(match phone {
@@ -537,38 +751,8 @@ impl Farm {
         Ok(chosen)
     }
 
-    /// Снять закрепление. Телефоны, которые правила больше не принимают, отключаются (USB-аксессуар возвращается
-    /// в обычный режим); возвращает их номера, событие `Lost` для каждого придёт из `drain`.
-    pub fn unpin(&mut self, spec: &PhoneSpec) -> Result<Vec<PhoneId>, String> {
-        let auto = self.auto.as_mut().ok_or("обнаружение не включено")?;
-        let before = auto.cfg.rules.pinned.len();
-        auto.cfg.rules.pinned.retain(|p| p != spec);
-        if auto.cfg.rules.pinned.len() == before {
-            return Err("такой телефон не закреплён".into());
-        }
-        let mut drop = Vec::new();
-        for (key, t) in &auto.tracked {
-            let meta = self.slots.get(&t.id).map(|s| &s.meta);
-            let sight = Sighting {
-                transport: t.transport,
-                address: meta.and_then(|m| m.address.clone()).unwrap_or_default(),
-                serial: meta.and_then(|m| m.serial.clone()),
-                issue: None,
-            };
-            if spec.matches(&sight) && !auto.cfg.rules.accepts(&sight) {
-                drop.push((key.clone(), t.id));
-            }
-        }
-        let mut ids = Vec::new();
-        for (key, id) in drop {
-            auto.tracked.remove(&key);
-            ids.push(id);
-        }
-        for id in &ids {
-            let _ = self.remove_phone(*id);
-            self.pending_lost.push(*id);
-        }
-        Ok(ids)
+    pub fn display(&self, phone: PhoneId) -> Option<DisplayMeta> {
+        self.slots.get(&phone)?.meta.display.clone()
     }
 
     /// Сведения обо всех телефонах (по возрастанию номера).
@@ -606,7 +790,14 @@ impl Farm {
             if slot.state != state {
                 slot.state = state;
                 slot.meta.state = state;
-                out.push(FarmEvent::State { phone, state, detail: state.hint().to_string() });
+                if state != PhoneState::Ready {
+                    slot.last_frame = None;
+                }
+                out.push(FarmEvent::State {
+                    phone,
+                    state,
+                    detail: state.hint_for_transport(slot.meta.transport).to_string(),
+                });
             }
         }
     }
@@ -624,12 +815,49 @@ impl Farm {
 
         // Факты, сгруппированные по телефону: один телефон может быть виден несколькими путями.
         let mut seen: HashMap<String, Vec<Sighting>> = HashMap::new();
-        for p in auto.providers.iter_mut() {
-            for s in p.scan() {
-                if auto.cfg.rules.accepts(&s) {
-                    seen.entry(s.key()).or_default().push(s);
+        let sightings: Vec<_> = auto.providers.iter_mut().flat_map(|p| p.scan()).collect();
+        let known_ports: HashMap<_, _> = sightings.iter().filter_map(|s| {
+            s.serial.as_ref().map(|serial| ((s.transport, s.address.as_str()), serial.as_str()))
+        }).collect();
+        auto.tracked.retain(|_, tracked| self.slots.contains_key(&tracked.id));
+        for observation in &sightings {
+            let mut s = observation.clone();
+            if s.serial.is_none() {
+                s.serial = known_ports.get(&(s.transport, s.address.as_str())).map(|v| (*v).to_owned());
+            }
+            if !auto.cfg.rules.accepts(&s) {
+                continue;
+            }
+            let key = s.key();
+            let port = format!("{}:{}", s.transport, s.address);
+            if s.serial.is_some() && key != port {
+                if let Some(tracked) = auto.tracked.remove(&port) {
+                    let id = tracked.id;
+                    auto.ids.remove(&port);
+                    auto.failed.remove(&port);
+                    let good = auto.good.remove(&port);
+                    if auto.tracked.contains_key(&key) {
+                        auto.switch.remove(&id);
+                        self.set_state(id, PhoneState::Lost, out);
+                        let _ = self.remove_phone(id);
+                        out.push(FarmEvent::Lost { phone: id });
+                    } else {
+                        auto.ids.insert(key.clone(), id);
+                        auto.tracked.insert(key.clone(), tracked);
+                        if let Some(good) = good {
+                            auto.good.insert(key.clone(), good);
+                        }
+                        self.note_found(id, s.transport, &s.address, &s.serial);
+                        out.push(FarmEvent::Appeared {
+                            phone: id, transport: s.transport, address: s.address.clone(), serial: s.serial.clone(),
+                        });
+                        if let Some(slot) = self.slots.get(&id) {
+                            out.push(FarmEvent::State { phone: id, state: slot.state, detail: String::new() });
+                        }
+                    }
                 }
             }
+            seen.entry(key).or_default().push(s);
         }
         // Сначала рабочие пути, потом заданный для телефона или вспомнивший успех, потом общий порядок.
         let good = auto.good.clone();
@@ -643,8 +871,9 @@ impl Farm {
             )
         };
 
-        for (key, group) in &seen {
-            let best = group.iter().min_by_key(|s| rank(s)).expect("группа не пуста").clone();
+        for (key, group) in &mut seen {
+            group.sort_by_key(|s| rank(s));
+            let best = &group[0];
             match auto.tracked.get_mut(key) {
                 Some(t) => {
                     t.last_seen = now;
@@ -686,6 +915,8 @@ impl Farm {
                             let _ = self.remove_phone(id);
                             if self.add_phone(id, Box::new(ParkedLink(issue))).is_ok() {
                                 t.parked = Some(issue);
+                                t.transport = best.transport;
+                                self.note_found(id, best.transport, &best.address, &best.serial);
                                 self.set_state(id, issue.state(), out);
                             }
                         }
@@ -693,12 +924,19 @@ impl Farm {
                     }
                     if t.parked.is_some() {
                         // Помеха исчезла (права выданы, отладка подтверждена): ставим настоящий канал.
-                        match auto.factory.make(&best) {
-                            Ok(link) => {
+                        match make_candidate(auto.factory.as_mut(), group.iter().filter(|s| s.issue.is_none())) {
+                            Ok((best, link)) => {
                                 let _ = self.remove_phone(id);
                                 if self.add_phone(id, link).is_ok() {
                                     t.parked = None;
                                     t.transport = best.transport;
+                                    self.note_found(id, best.transport, &best.address, &best.serial);
+                                    out.push(FarmEvent::Appeared {
+                                        phone: id,
+                                        transport: best.transport,
+                                        address: best.address.clone(),
+                                        serial: best.serial.clone(),
+                                    });
                                 }
                             }
                             Err(e) => out.push(FarmEvent::Warning { phone: id, detail: e }),
@@ -712,17 +950,17 @@ impl Farm {
                             t.failing_since = None;
                             auto.good.insert(key.clone(), t.transport);
                         }
-                        Some(PhoneState::NeedsApp | PhoneState::NeedsAccess) => {
+                        Some(PhoneState::NeedsApp | PhoneState::NeedsAccess | PhoneState::Connecting) => {
                             let since = *t.failing_since.get_or_insert(now);
                             if auto.cfg.fallback_after.is_some_and(|d| now.duration_since(since) >= d) {
-                                let alt = group
-                                    .iter()
-                                    .filter(|s| s.issue.is_none() && s.transport != t.transport)
-                                    .find(|s| !t.tried.contains(&s.transport))
-                                    .cloned();
-                                if let Some(alt) = alt {
-                                    match auto.factory.make(&alt) {
-                                        Ok(link) => {
+                                let alternatives = group.iter().filter(|s| s.issue.is_none() && s.transport != t.transport);
+                                if alternatives.clone().all(|s| t.tried.contains(&s.transport)) {
+                                    t.tried.clear();
+                                }
+                                let candidates = alternatives.filter(|s| !t.tried.contains(&s.transport));
+                                if candidates.clone().next().is_some() {
+                                    match make_candidate(auto.factory.as_mut(), candidates) {
+                                        Ok((alt, link)) => {
                                             let _ = self.remove_phone(id);
                                             if self.add_phone(id, link).is_ok() {
                                                 t.tried.push(t.transport);
@@ -746,12 +984,20 @@ impl Farm {
                         _ => t.failing_since = None,
                     }
                     let still_there = group.iter().any(|s| s.transport == t.transport && s.issue.is_none());
-                    if still_there {
+                    let preferred = best.serial.as_ref().and_then(|serial| auto.cfg.prefer.get(serial));
+                    let switch_to_preferred = best.issue.is_none()
+                        && preferred == Some(&best.transport)
+                        && best.transport != t.transport
+                        && !t.tried.contains(&best.transport);
+                    if still_there && !switch_to_preferred {
                         continue;
                     }
                     // Прежний путь пропал, а другой есть: переводим телефон на него под тем же номером.
-                    match auto.factory.make(&best) {
-                        Ok(link) => {
+                    let candidates = group.iter().filter(|s| {
+                        s.issue.is_none() && (!still_there || s.transport == best.transport)
+                    });
+                    match make_candidate(auto.factory.as_mut(), candidates) {
+                        Ok((best, link)) => {
                             let _ = self.remove_phone(id);
                             if self.add_phone(id, link).is_ok() {
                                 t.transport = best.transport;
@@ -775,12 +1021,8 @@ impl Farm {
                             .find(|n| !self.slots.contains_key(n) && !auto.ids.values().any(|v| v == n))
                             .expect("кончились номера"),
                     };
-                    let made: Result<Box<dyn PhoneLink>, String> = match best.issue {
-                        Some(issue) => Ok(Box::new(ParkedLink(issue))),
-                        None => auto.factory.make(&best),
-                    };
-                    match made {
-                        Ok(link) => {
+                    match make_candidate(auto.factory.as_mut(), group.iter()) {
+                        Ok((best, link)) => {
                             if self.add_phone(id, link).is_ok() {
                                 auto.ids.insert(key.clone(), id);
                                 auto.failed.remove(key);
@@ -837,12 +1079,15 @@ impl Farm {
     /// Разобрать входящие события воркеров: кэш кадров, фильтр просмотра, состояния, обнаружение.
     /// Возвращает события для фронтенда (сокеты, окно, скрипты).
     pub fn drain(&mut self) -> Vec<FarmEvent> {
+        // Drop только освобождает дескриптор потока, даже если тот закончил под замком фермы.
+        self.retiring.retain(|handle| !handle.is_finished());
+        self.link_gates.retain(|_, gate| gate.strong_count() > 0);
         let mut out = Vec::new();
-        for phone in std::mem::take(&mut self.pending_lost) {
-            out.push(FarmEvent::Lost { phone });
-        }
         self.run_discovery(false, &mut out);
-        while let Ok(ev) = self.ev_rx.try_recv() {
+        let mut permits = Vec::new();
+        for _ in 0..EVENT_QUEUE {
+            let Ok((ev, permit)) = self.ev_rx.try_next() else { break };
+            permits.push(permit);
             let phone = match &ev {
                 FarmEvent::Connected { phone, .. }
                 | FarmEvent::Display { phone, .. }
@@ -887,12 +1132,13 @@ impl Farm {
                 FarmEvent::Status { code, .. } if *code == STATUS_PROJECTION_STOPPED => {
                     self.set_state(phone, PhoneState::NeedsPermission, &mut out)
                 }
-                FarmEvent::Video { .. }
-                    if self.slots.get(&phone).is_some_and(|s| s.state == PhoneState::NeedsPermission) =>
-                {
+                FarmEvent::Status { code, .. } if *code == STATUS_PROJECTION_STARTED => {
                     self.set_state(phone, PhoneState::Ready, &mut out)
                 }
                 FarmEvent::LinkDown { .. } | FarmEvent::Disconnected { .. } => {
+                    if let Some(slot) = self.slots.get_mut(&phone) {
+                        slot.last_frame = None;
+                    }
                     // Пока человек не сделал нужное, «подключаемся» говорить неправда: оставляем причину.
                     let blocked = self.slots.get(&phone).is_some_and(|s| {
                         matches!(
@@ -920,12 +1166,14 @@ impl Farm {
             match ev {
                 FarmEvent::Video { frame, .. } => {
                     if let Some(slot) = self.slots.get_mut(&phone) {
-                        slot.frame_seq += 1;
-                        let mut cached = frame;
-                        cached.seq = slot.frame_seq;
-                        slot.last_frame = Some(cached.clone());
+                        if slot.state != PhoneState::Ready {
+                            continue;
+                        }
                         if watching {
-                            out.push(FarmEvent::Video { phone, frame: cached });
+                            slot.last_frame = Some(frame.clone());
+                            out.push(FarmEvent::Video { phone, frame });
+                        } else {
+                            slot.last_frame = Some(frame);
                         }
                     }
                 }
@@ -944,32 +1192,72 @@ impl Default for Farm {
 
 impl Drop for Farm {
     fn drop(&mut self) {
-        for (_, mut slot) in self.slots.drain() {
-            let _ = slot.worker.cmd_tx.send(WorkerCmd::Stop);
-            if let Some(h) = slot.worker.handle.take() {
-                let _ = h.join();
-            }
-        }
+        self.stop_workers();
     }
 }
 
 fn worker_loop(
     id: PhoneId,
     mut link: Box<dyn PhoneLink>,
-    cmd_rx: Receiver<WorkerCmd>,
-    ev_tx: Sender<FarmEvent>,
+    cmd_rx: Receiver<QueuedInput>,
+    stream: Arc<Mutex<VecDeque<InputCmd>>>,
+    stopped: &Arc<AtomicBool>,
+    ev_tx: SyncSender<WorkerEvent>,
+    event_budgets: EventBudgets,
+    frame_sequence: Arc<AtomicU64>,
 ) {
-    let send = |ev: FarmEvent| {
-        let _ = ev_tx.send(ev);
-    };
-    // Одну и ту же причину не повторяем каждую секунду: сообщаем, когда она сменилась.
-    let mut last_problem: Option<String> = None;
-    let mut report = |err: LinkError| {
-        let key = err.to_string();
-        if last_problem.as_deref() == Some(key.as_str()) {
+    let send = |mut ev: FarmEvent| {
+        if stopped.load(Ordering::Acquire) {
             return;
         }
-        last_problem = Some(key);
+        let (bytes, lossy) = match &mut ev {
+            FarmEvent::Video { frame, .. } => {
+                frame.seq = frame_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                (frame.data.len(), true)
+            }
+            FarmEvent::Audio { data, .. } => (data.len(), true),
+            FarmEvent::CommandResult { body, .. } => (body.len(), false),
+            FarmEvent::Connected { name, .. } => (name.len(), false),
+            FarmEvent::Disconnected { reason, .. } => (reason.len(), false),
+            FarmEvent::Status { detail, .. } | FarmEvent::State { detail, .. }
+            | FarmEvent::Malformed { detail, .. } | FarmEvent::Warning { detail, .. }
+            | FarmEvent::LinkDown { detail, .. } => (detail.len(), false),
+            _ => (0, false),
+        };
+        let budget = if lossy { &event_budgets.media } else { &event_budgets.control };
+        if bytes > EVENT_CLASS_BYTES {
+            return;
+        }
+        let permit = loop {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(permit) = EventPermit::acquire(budget, bytes) {
+                break permit;
+            }
+            if lossy {
+                return;
+            }
+            thread::park_timeout(Duration::from_millis(1));
+        };
+        let mut item = (stopped.clone(), ev, permit);
+        while !stopped.load(Ordering::Acquire) {
+            match ev_tx.try_send(item) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Full(_)) if lossy => break,
+                Err(TrySendError::Full(full)) => item = full,
+            }
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    };
+    // Одну и ту же причину не повторяем каждую секунду: сообщаем, когда она сменилась.
+    let last_problem = RefCell::new(None::<String>);
+    let report = |err: LinkError| {
+        let key = err.to_string();
+        if last_problem.borrow().as_deref() == Some(key.as_str()) {
+            return;
+        }
+        *last_problem.borrow_mut() = Some(key);
         match err {
             LinkError::Gone(detail) => send(FarmEvent::LinkDown { phone: id, detail }),
             LinkError::Fatal(detail) => send(FarmEvent::Warning { phone: id, detail }),
@@ -979,37 +1267,69 @@ fn worker_loop(
             }
         }
     };
-    loop {
-        // Команды забираем всегда, даже без связи: ввод копится в сессии.
-        match cmd_rx.try_recv() {
-            Ok(WorkerCmd::Stop) => {
-                link.shutdown();
-                return;
-            }
-            Ok(WorkerCmd::Input(cmd)) => {
-                if let Err(e) = link.input(&cmd) {
-                    send(FarmEvent::Warning { phone: id, detail: format!("ввод отклонён: {e}") });
-                }
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                link.shutdown();
-                return;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
+    let mut input_cutoff = None;
+    let mut reconnecting = false;
+    while !stopped.load(Ordering::Acquire) {
         if !link.is_connected() {
             match link.connect() {
-                Ok(()) => {}
+                Ok(()) => {
+                    let now = Instant::now();
+                    input_cutoff = if reconnecting { Some(now) } else { now.checked_sub(INITIAL_INPUT_AGE) };
+                }
                 Err(e) => {
+                    reconnecting = true;
                     report(e);
-                    thread::sleep(Duration::from_secs(1));
+                    if !stopped.load(Ordering::Acquire) {
+                        thread::park_timeout(Duration::from_secs(1));
+                    }
                     continue;
                 }
             }
         }
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let pending_stream = stream.lock().unwrap().pop_front();
+        if let Some(cmd) = pending_stream {
+            if let Err(e) = link.input(&cmd) {
+                send(FarmEvent::Warning { phone: id, detail: format!("ввод отклонён: {e}") });
+            }
+        }
+        if let Ok(QueuedInput { queued, cmd, confirmation }) = cmd_rx.try_recv() {
+            let expired = confirmation.as_ref().is_some_and(|(end, _)| Instant::now() >= *end);
+            let stale = input_cutoff.is_some_and(|cutoff| queued < cutoff)
+                && !matches!(cmd, InputCmd::DeviceEnable { .. });
+            let result = if expired || stale {
+                Err(LinkError::Fatal("команда ввода устарела".into()))
+            } else if confirmation.is_some() {
+                link.input_confirmed(&cmd)
+            } else {
+                link.input(&cmd)
+            };
+            if let Some((_, tx)) = confirmation {
+                let _ = tx.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            }
+            match result {
+                Err(e @ (LinkError::Gone(_) | LinkError::Blocked(_, _))) => {
+                    reconnecting = true;
+                    report(e);
+                }
+                Err(e) if !expired && !stale => {
+                    send(FarmEvent::Warning { phone: id, detail: format!("ввод отклонён: {e}") });
+                }
+                _ => {}
+            }
+        }
+        if !link.is_connected() {
+            continue;
+        }
         match link.poll() {
             Ok(events) => {
                 for ev in events {
+                    if matches!(ev, Event::Connected { .. }) {
+                        last_problem.replace(None);
+                    }
+                    reconnecting |= matches!(ev, Event::Disconnected(_));
                     send(map_event(id, ev));
                 }
             }
@@ -1017,11 +1337,15 @@ fn worker_loop(
                 let gone = !matches!(e, LinkError::Fatal(_));
                 report(e);
                 if gone {
-                    thread::sleep(Duration::from_secs(1));
+                    reconnecting = true;
+                    if !stopped.load(Ordering::Acquire) {
+                        thread::park_timeout(Duration::from_secs(1));
+                    }
                 }
             }
         }
     }
+    link.shutdown();
 }
 
 fn map_event(id: PhoneId, ev: Event) -> FarmEvent {
@@ -1114,6 +1438,93 @@ mod tests {
 
     fn hello() -> Event {
         Event::Connected { version: 2, capabilities: 0, peer_name: "fake".into() }
+    }
+
+    struct GatedLink {
+        fake: FakeLink,
+        entered: mpsc::Sender<()>,
+        proceed: Receiver<()>,
+        fail_once: bool,
+    }
+
+    impl PhoneLink for GatedLink {
+        fn is_connected(&self) -> bool {
+            self.fake.connected
+        }
+        fn connect(&mut self) -> Result<(), LinkError> {
+            self.entered.send(()).unwrap();
+            self.proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+            if std::mem::take(&mut self.fail_once) {
+                return Err(LinkError::Gone("temporary".into()));
+            }
+            self.fake.connect()
+        }
+        fn poll(&mut self) -> Result<Vec<Event>, LinkError> {
+            self.fake.poll()
+        }
+        fn input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+            self.fake.input(cmd)
+        }
+        fn shutdown(&mut self) {
+            self.fake.shutdown();
+        }
+    }
+
+    #[test]
+    fn removal_does_not_wait_for_connection_and_old_events_do_not_reach_the_replacement() {
+        let mut farm = Farm::new();
+        let (entered, waiting) = mpsc::channel();
+        let (proceed, allowed) = mpsc::channel();
+        let (old, _) = FakeLink::with_events(vec![display()]);
+        farm.add_phone(1, Box::new(GatedLink { fake: old, entered, proceed: allowed, fail_once: false }))
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let removing = Instant::now();
+        farm.remove_phone(1).unwrap();
+        assert!(removing.elapsed() < Duration::from_secs(1));
+        farm.add_phone(1, Box::new(FakeLink::with_events(vec![hello()]).0)).unwrap();
+        assert!(farm.events().recv_timeout(Duration::from_millis(30)).is_err());
+        proceed.send(()).unwrap();
+        assert!(matches!(
+            farm.events().recv_timeout(Duration::from_secs(1)).unwrap(),
+            FarmEvent::Connected { phone: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn a_stalled_connection_bounds_input_and_discards_it_on_recovery() {
+        let mut farm = Farm::new();
+        let (entered, waiting) = mpsc::channel();
+        let (proceed, allowed) = mpsc::channel();
+        let (fake, inputs) = FakeLink::with_events(vec![hello()]);
+        farm.add_phone(1, Box::new(GatedLink { fake, entered, proceed: allowed, fail_once: true })).unwrap();
+        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+        for _ in 0..INPUT_QUEUE {
+            farm.command(1, InputCmd::Wake).unwrap();
+        }
+        assert!(farm.command(1, InputCmd::Wake).unwrap_err().contains("busy:"));
+        proceed.send(()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        proceed.send(()).unwrap();
+        loop {
+            if matches!(
+                farm.events().recv_timeout(Duration::from_secs(1)).unwrap(),
+                FarmEvent::Connected { .. }
+            ) {
+                break;
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(1);
+        while farm.command(1, InputCmd::ReleaseAll).is_err() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        while inputs.lock().unwrap().is_empty() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        assert_eq!(*inputs.lock().unwrap(), ["ReleaseAll"]);
     }
 
     fn display() -> Event {
@@ -1266,22 +1677,6 @@ mod tests {
     }
 
     #[test]
-    fn phones_are_pinned_and_unpinned_at_runtime() {
-        let (mut f, seen) = auto_farm(Duration::from_secs(3600));
-        f.auto.as_mut().unwrap().cfg.rules.auto = false;
-        *seen.lock().unwrap() =
-            vec![sight(Transport::Usb, "1-2", Some("AAA")), sight(Transport::Adb, "BBB", Some("BBB"))];
-        assert!(appeared(&f.discover_now()).is_empty(), "без закрепления ничего не берём");
-        f.pin(PhoneSpec::parse("usb:1-2").unwrap()).unwrap();
-        assert_eq!(appeared(&f.discover_now()), vec![(1, Transport::Usb)]);
-        assert!(f.unpin(&PhoneSpec::parse("adb:BBB").unwrap()).is_err());
-        assert_eq!(f.unpin(&PhoneSpec::parse("usb:1-2").unwrap()).unwrap(), vec![1]);
-        assert!(f.phones().is_empty());
-        assert!(f.drain().iter().any(|e| matches!(e, FarmEvent::Lost { phone: 1 })));
-        assert!(appeared(&f.discover_now()).is_empty(), "снятый телефон не возвращается сам");
-    }
-
-    #[test]
     fn set_transport_moves_a_phone_to_another_path_and_reports_unavailable_ones() {
         let (mut f, seen) = auto_farm(Duration::from_secs(3600));
         *seen.lock().unwrap() =
@@ -1362,6 +1757,10 @@ mod tests {
             hello(),
             Event::Status(pcdock_core::packet::Status { code: 1, detail: "projection stopped".into() }),
             video(3),
+            Event::Status(pcdock_core::packet::Status {
+                code: STATUS_PROJECTION_STARTED,
+                detail: "projection started".into(),
+            }),
         ]);
         d.add_phone(5, Box::new(l)).unwrap();
         assert_eq!(d.state(5).unwrap(), PhoneState::Connecting);
@@ -1674,7 +2073,7 @@ mod tests {
 
     #[test]
     fn hotplug_event_triggers_a_scan_before_the_interval() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         let seen = Arc::new(Mutex::new(Vec::new()));
         let changed = Arc::new(AtomicBool::new(false));
         let scans = Arc::new(AtomicUsize::new(0));

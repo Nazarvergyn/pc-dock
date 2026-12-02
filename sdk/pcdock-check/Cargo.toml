@@ -2,6 +2,7 @@
 name = "pcdock-check"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Self-test for PC Dock: finds phones, checks video, input and the environment, prints a report."
 license.workspace = true
 repository.workspace = true

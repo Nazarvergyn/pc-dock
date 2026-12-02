@@ -9,19 +9,27 @@ $home_dir = if ($env:PCDOCK_HOME) { $env:PCDOCK_HOME } else { Join-Path $env:USE
 if (-not $Version) {
   $Version = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=1")[0].tag_name
 }
+if ($Version -notmatch '^v[0-9][a-zA-Z0-9._-]*$') { throw 'недопустимый тег релиза' }
 $name = "pcdock-$Version-windows-x86_64"
+$server = "pcdock-server-$Version.apk"
 $base = "https://github.com/$repo/releases/download/$Version"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
 try {
   Write-Host "Скачиваю $name"
   Invoke-WebRequest "$base/$name.zip" -OutFile "$tmp\$name.zip"
+  Invoke-WebRequest "$base/$server" -OutFile "$tmp\$server"
   Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS"
-  $line = Get-Content "$tmp\SHA256SUMS" | Where-Object { $_ -match " $([regex]::Escape($name)).zip$" } | Select-Object -First 1
-  if (-not $line) { throw "в SHA256SUMS нет $name.zip" }
-  $want = ($line -split '\s+')[0]
-  $have = (Get-FileHash "$tmp\$name.zip" -Algorithm SHA256).Hash
-  if ($want -ne $have.ToLower()) { throw 'контрольная сумма не совпала' }
+  foreach ($filename in "$name.zip", $server) {
+    $line = Get-Content "$tmp\SHA256SUMS" | Where-Object {
+      $fields = $_ -split '\s+', 2
+      $fields.Count -eq 2 -and $fields[1].TrimStart('*') -ceq $filename
+    } | Select-Object -First 1
+    if (-not $line) { throw "в SHA256SUMS нет $filename" }
+    $want = ($line -split '\s+')[0]
+    $have = (Get-FileHash -LiteralPath "$tmp\$filename" -Algorithm SHA256).Hash
+    if ($want -ne $have) { throw "контрольная сумма $filename не совпала" }
+  }
 
   Expand-Archive "$tmp\$name.zip" -DestinationPath $tmp
   $bin = Join-Path $home_dir 'bin'
@@ -30,15 +38,23 @@ try {
     Copy-Item "$tmp\$name\$b.exe" $bin -Force
   }
   $docs = Join-Path $home_dir 'docs'
-  if (Test-Path $docs) { Remove-Item -Recurse -Force $docs }
-  Copy-Item "$tmp\$name\docs" $docs -Recurse
+  New-Item -ItemType Directory -Force $docs | Out-Null
+  Copy-Item "$tmp\$name\docs\*" $docs -Recurse -Force
+  Copy-Item -LiteralPath "$tmp\$server" (Join-Path $home_dir 'server-adb.apk') -Force
 
   Write-Host "Установлено в $bin (версия $Version)"
-  $user_path = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if (($user_path -split ';') -notcontains $bin) {
-    [Environment]::SetEnvironmentVariable('Path', "$user_path;$bin", 'User')
-    Write-Host 'Каталог добавлен в PATH пользователя; откройте новое окно терминала.'
-  }
+  $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+  try {
+    $userPath = $envKey.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $kind = if ($null -eq $userPath) { [Microsoft.Win32.RegistryValueKind]::ExpandString } else { $envKey.GetValueKind('Path') }
+    if (([Environment]::ExpandEnvironmentVariables([string]$userPath) -split ';') -notcontains $bin) {
+      $newPath = (@($userPath, $bin) | Where-Object { $_ }) -join ';'
+      $envKey.SetValue('Path', $newPath, $kind)
+      Write-Host 'Каталог сохранён в PATH пользователя.'
+    }
+    if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
+  } finally { $envKey.Dispose() }
+  Write-Host "APK сервера ADB: $home_dir\server-adb.apk"
   Write-Host "Проверка телефонов: pcdock-check. Документация: $docs\README.md"
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

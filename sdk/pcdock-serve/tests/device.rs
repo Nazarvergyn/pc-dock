@@ -52,6 +52,8 @@ struct Fake {
 }
 
 impl DeviceBackend for Fake {
+    fn display_rotation(&self, _: &str) -> Option<u8> { Some(0) }
+
     fn input_lines(
         &self,
         _serial: &str,
@@ -101,7 +103,11 @@ impl Fake {
     }
 }
 
-fn serve(serial: Option<&str>, device: Option<Arc<Fake>>) -> std::net::SocketAddr {
+fn serve(serial: Option<&str>, device: Option<Arc<Fake>>) -> Serve {
+    device_server(serial, device.map(|d| d as Arc<dyn DeviceBackend>))
+}
+
+fn device_server(serial: Option<&str>, device: Option<Arc<dyn DeviceBackend>>) -> Serve {
     let mut farm = Farm::new();
     let sighting = Sighting {
         transport: Transport::Adb,
@@ -115,8 +121,7 @@ fn serve(serial: Option<&str>, device: Option<Arc<Fake>>) -> std::net::SocketAdd
         DiscoveryConfig { every: Duration::ZERO, ..Default::default() },
     );
     farm.discover_now();
-    let device = device.map(|d| d as Arc<dyn DeviceBackend>);
-    Serve::with_device(farm, None, None, device).run_tcp("127.0.0.1:0").unwrap()
+    Serve::with_device(farm, None, None, device)
 }
 
 struct Conn(TcpStream);
@@ -173,7 +178,8 @@ fn phone_id(c: &mut Conn) -> u64 {
 #[test]
 fn results_carry_the_operation_name_and_request_id() {
     let fake = Arc::new(Fake::default());
-    let mut c = Conn::open(serve(Some("SER1"), Some(fake.clone())));
+    let server = serve(Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "DeviceInfo", "phone": p}));
     assert_eq!(
@@ -190,7 +196,8 @@ fn results_carry_the_operation_name_and_request_id() {
 #[test]
 fn bad_arguments_never_reach_the_phone() {
     let fake = Arc::new(Fake::default());
-    let mut c = Conn::open(serve(Some("SER1"), Some(fake.clone())));
+    let server = serve(Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     for bad in [
         json!({"op": "ForceStop", "phone": p, "package": "x; reboot"}),
@@ -208,7 +215,8 @@ fn bad_arguments_never_reach_the_phone() {
 #[test]
 fn install_failure_is_reported_and_roots_are_passed() {
     let fake = Arc::new(Fake::default());
-    let mut c = Conn::open(serve(Some("SER1"), Some(fake.clone())));
+    let server = serve(Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "InstallApk", "phone": p, "path": "/data/local/tmp/a.apk"}));
     assert_eq!(r["ev"], "Error");
@@ -218,16 +226,19 @@ fn install_failure_is_reported_and_roots_are_passed() {
 
 #[test]
 fn disabled_backend_unknown_phone_and_missing_serial_are_errors() {
-    let mut c = Conn::open(serve(Some("SER1"), None));
+    let server = serve(Some("SER1"), None);
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "DeviceInfo", "phone": p}));
     assert!(r["detail"].as_str().unwrap().contains("выключены"), "{r}");
 
-    let mut c = Conn::open(serve(Some("SER1"), Some(Arc::new(Fake::default()))));
+    let server = serve(Some("SER1"), Some(Arc::new(Fake::default())));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let r = c.ask(json!({"op": "DeviceInfo", "phone": 99}));
     assert_eq!(r["ev"], "Error");
 
-    let mut c = Conn::open(serve(None, Some(Arc::new(Fake::default()))));
+    let server = serve(None, Some(Arc::new(Fake::default())));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "DeviceInfo", "phone": p}));
     assert!(r["detail"].as_str().unwrap().contains("компаньон"), "{r}");
@@ -236,7 +247,8 @@ fn disabled_backend_unknown_phone_and_missing_serial_are_errors() {
 #[test]
 fn blocklist_stops_launch_but_not_other_apps() {
     let fake = Arc::new(Fake::default());
-    let mut c = Conn::open(serve(Some("SER1"), Some(fake.clone())));
+    let server = serve(Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "SetBlocklist", "packages": ["com.bad.*", "*.cloner"]}));
     assert_eq!(r["ev"], "Ok");
@@ -244,6 +256,9 @@ fn blocklist_stops_launch_but_not_other_apps() {
         let r = c.ask(json!({"op": "LaunchApp", "phone": p, "package": pkg}));
         assert_eq!(r["ev"], "Error", "{pkg}: {r}");
         assert!(r["detail"].as_str().unwrap().contains("блок-лист"));
+        let r =
+            c.ask(json!({"op": "CompanionCall", "phone": p, "call": {"op": "LaunchApp", "package": pkg}}));
+        assert!(r["detail"].as_str().unwrap().contains("блок-лист"), "{r}");
     }
     let r = c.ask(json!({"op": "LaunchApp", "phone": p, "package": "com.good.app"}));
     assert_eq!(r["op"], "LaunchApp");
@@ -254,7 +269,8 @@ fn blocklist_stops_launch_but_not_other_apps() {
 #[test]
 fn selectors_reach_the_backend_and_bad_ones_are_rejected() {
     let fake = Arc::new(Fake::default());
-    let mut c = Conn::open(serve(Some("SER1"), Some(fake.clone())));
+    let server = serve(Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "UiFind", "phone": p,
         "selector": {"text": "OK", "any": [{"id": "a"}, {"desc_contains": "b"}]}}));
@@ -279,7 +295,8 @@ fn selectors_reach_the_backend_and_bad_ones_are_rejected() {
 
 #[test]
 fn health_reports_server_phones_and_recent_errors() {
-    let mut c = Conn::open(serve(Some("SER1"), Some(Arc::new(Fake::default()))));
+    let server = serve(Some("SER1"), Some(Arc::new(Fake::default())));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "Health"}));
     assert_eq!(r["ev"], "Health", "{r}");
@@ -301,6 +318,9 @@ fn health_reports_server_phones_and_recent_errors() {
 fn role_tokens_limit_commands() {
     let serve = Serve::with_device(Farm::new(), Some("boss".into()), None, None);
     serve.add_role_token("eyes", "view").unwrap();
+    serve.add_role_token("no-storage", "nofiles").unwrap();
+    assert!(serve.add_role_token("", "view").is_err());
+    assert!(serve.add_role_token("boss", "view").is_err());
     assert!(serve.add_role_token("x", "root").is_err());
     let addr = serve.run_tcp("127.0.0.1:0").unwrap();
     let mut c = Conn::open(addr);
@@ -310,11 +330,28 @@ fn role_tokens_limit_commands() {
     assert!(r["detail"].as_str().unwrap().contains("роль view"), "{r}");
     let r = c.ask(json!({"op": "FileList", "phone": 1, "path": "/sdcard"}));
     assert_eq!(r["ev"], "Error");
+    let r = c.ask(json!({"op": "SetStream", "phone": 1, "video": false}));
+    assert!(r["detail"].as_str().unwrap().contains("роль view"), "{r}");
+
+    let mut c = Conn::open(addr);
+    assert_eq!(c.ask(json!({"op": "Auth", "token": "no-storage"}))["ev"], "Authed");
+    for op in [
+        "InstallApk",
+        "CompanionInstall",
+        "UninstallApp",
+        "ClearAppData",
+        "SetPackageVerifier",
+        "SetBlocklist",
+    ] {
+        let r = c.ask(json!({"op": op}));
+        assert!(r["detail"].as_str().unwrap().contains("роль nofiles"), "{op}: {r}");
+    }
 }
 
 #[test]
 fn connect_policy_is_applied_and_validated() {
-    let mut c = Conn::open(serve(Some("SER1"), None));
+    let server = serve(Some("SER1"), None);
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let r = c.ask(json!({"op": "SetConnectPolicy", "serial": "SER1", "prefer": "adb", "fallback_secs": 0, "scan_secs": 5}));
     assert_eq!(r["ev"], "ConnectPolicy", "{r}");
     let r = c.ask(json!({"op": "SetConnectPolicy", "prefer": "auto"}));
@@ -327,9 +364,70 @@ fn connect_policy_is_applied_and_validated() {
 }
 
 #[test]
+fn sensitive_device_operations_require_explicit_opt_in() {
+    let fake = Arc::new(Fake::default());
+    let server = serve(Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
+    let p = phone_id(&mut c);
+    for m in [
+        json!({"op": "SetPackageVerifier", "phone": p, "on": false}),
+        json!({"op": "SystemDialog", "phone": p, "action": "allow"}),
+    ] {
+        let r = c.ask(m);
+        assert_eq!(r["ev"], "Error");
+        assert!(r["detail"].as_str().unwrap().contains("--allow-dangerous-device-ops"));
+    }
+    assert!(fake.calls.lock().unwrap().is_empty());
+    assert_eq!(c.ask(json!({"op": "SetPackageVerifier", "phone": p, "on": true}))["ev"], "DeviceResult");
+    assert_eq!(c.ask(json!({"op": "SystemDialog", "phone": p}))["ev"], "DeviceResult");
+}
+
+#[test]
+fn device_queue_rejects_work_when_all_workers_and_slots_are_busy() {
+    use std::sync::{mpsc, Condvar};
+
+    struct BlockingDevice {
+        entered: mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl DeviceBackend for BlockingDevice {
+        fn run(&self, _: &str, _: &DeviceOp, _: &[String]) -> Result<Value, String> {
+            self.entered.send(()).unwrap();
+            let (lock, wake) = self.release.as_ref();
+            let _guard = wake.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(4), |go| !*go);
+            Ok(json!({}))
+        }
+    }
+
+    let (entered, calls) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let fake = Arc::new(BlockingDevice { entered, release: release.clone() });
+    let server = device_server(Some("SER1"), Some(fake));
+    let addr = server.run_tcp("127.0.0.1:0").unwrap();
+    let mut c = Conn::open(addr);
+    let p = phone_id(&mut c);
+    let op = json!({"op": "DeviceInfo", "phone": p});
+    for _ in 0..8 {
+        c.op(op.clone());
+        calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    for _ in 0..32 {
+        c.op(op.clone());
+    }
+    let response = c.ask(op);
+    assert!(response["detail"].as_str().unwrap().contains("busy:"), "{response}");
+    assert!(calls.try_recv().is_err());
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+}
+
+#[test]
 fn every_device_command_reaches_the_backend() {
     let fake = Arc::new(Fake::default());
-    let mut c = Conn::open(serve(Some("SER1"), Some(fake.clone())));
+    let server = device_server(Some("SER1"), Some(fake.clone()));
+    server.allow_dangerous_device_ops();
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let cmds = [
         ("SystemDialog", json!({})),
@@ -352,7 +450,8 @@ fn every_device_command_reaches_the_backend() {
 
 #[test]
 fn companion_call_needs_a_ready_phone_and_an_op() {
-    let mut c = Conn::open(serve(Some("SER1"), Some(Arc::new(Fake::default()))));
+    let server = serve(Some("SER1"), Some(Arc::new(Fake::default())));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "CompanionCall", "phone": p, "call": {"nope": 1}}));
     assert!(r["detail"].as_str().unwrap().contains("call.op"), "{r}");
@@ -363,13 +462,14 @@ fn companion_call_needs_a_ready_phone_and_an_op() {
 
 #[test]
 fn recording_turns_touches_into_lua_and_steps_can_be_edited() {
-    let mut c = Conn::open(serve(Some("SER1"), Some(Arc::new(Fake::default()))));
+    let server = serve(Some("SER1"), Some(Arc::new(Fake::default())));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let p = phone_id(&mut c);
     assert_eq!(c.ask(json!({"op": "RecordState", "phone": p}))["ev"], "Error");
     let r = c.ask(json!({"op": "RecordStart", "phone": p}));
     assert_eq!(r["ev"], "RecordState", "{r}");
     assert_eq!(c.ask(json!({"op": "RecordStart", "phone": p}))["ev"], "Error");
-    // Касание из getevent становится шагом с целью «Войти».
+    // Без подтверждённого снимка на момент касания сохраняются координаты.
     let mut steps = Value::Null;
     for _ in 0..100 {
         let r = c.ask(json!({"op": "RecordState", "phone": p}));
@@ -379,8 +479,8 @@ fn recording_turns_touches_into_lua_and_steps_can_be_edited() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(steps[0]["lua"], "p:tap_on(\"Войти\")", "{steps}");
-    assert_eq!(steps[0]["pkg"], "com.a");
+    assert_eq!(steps[0]["lua"], "p:tap(0.512, 0.512, {hold = 0.1})", "{steps}");
+    assert!(steps[0]["pkg"].is_null());
     let list = c.ask(json!({"op": "RecordList"}));
     assert_eq!(list["records"].as_array().unwrap().len(), 1);
     // Проверка по элементу экрана.
@@ -389,7 +489,7 @@ fn recording_turns_touches_into_lua_and_steps_can_be_edited() {
     let num = s["num"].as_u64().unwrap();
     assert_eq!(s["elements"][0]["label"], "Кабинет");
     let r = c.ask(json!({"op": "RecordAddCheck", "phone": p, "num": num, "idx": 0}));
-    assert_eq!(r["state"]["steps"][1]["lua"], "assert.truthy(p:find_one(\"Кабинет\"))", "{r}");
+    assert_eq!(r["state"]["steps"][1]["lua"], "wait(\"Кабинет\")", "{r}");
     let r = c.ask(json!({"op": "RecordAddCheck", "phone": p, "num": num, "idx": 1}));
     assert!(r["detail"].as_str().unwrap().starts_with("bad_request"), "{r}");
     let r = c.ask(json!({"op": "RecordAddCheck", "phone": p, "num": 99, "idx": 0}));
@@ -408,21 +508,24 @@ fn recording_turns_touches_into_lua_and_steps_can_be_edited() {
 
 #[test]
 fn connect_policy_reports_the_choice_and_respects_if_unset() {
-    let mut c = Conn::open(serve(Some("SER1"), None));
+    let server = serve(Some("SER1"), None);
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     // Телефон не готов (фейковая связь не подключается): значит «подключаем».
     let r = c.ask(json!({"op": "SetConnectPolicy", "serial": "SER1", "prefer": "usb"}));
     assert_eq!(r["ev"], "ConnectPolicy", "{r}");
     assert_eq!(r["chosen"], "connecting");
-    // `if_unset`: выбор уже есть, второй раз не перебиваем, но ответ тот же.
+    // При сохранённом предпочтении возвращается его статус.
     let r = c.ask(json!({"op": "SetConnectPolicy", "serial": "SER1", "prefer": "adb", "if_unset": true}));
     assert_eq!(r["ev"], "ConnectPolicy", "{r}");
+    assert_eq!(r["chosen"], "unchanged");
     // Без предпочтения ответ `Ok`.
     assert_eq!(c.ask(json!({"op": "SetConnectPolicy", "scan_secs": 5}))["ev"], "Ok");
 }
 
 #[test]
 fn list_explains_why_a_phone_is_not_ready_and_bad_check_url_is_rejected() {
-    let mut c = Conn::open(serve(Some("SER1"), Some(Arc::new(Fake::default()))));
+    let server = serve(Some("SER1"), Some(Arc::new(Fake::default())));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
     let _ = phone_id(&mut c);
     let mut err = Value::Null;
     for _ in 0..50 {

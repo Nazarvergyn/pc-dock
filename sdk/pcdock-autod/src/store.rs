@@ -1,7 +1,7 @@
-//! Хранилище сценариев: файлы `<id>.lua` в папке `scripts/` и `index.json` рядом с ними, где каждому id
-//! соответствует читаемое имя. Имена файлов выдаёт хранилище; путь от клиента никогда не используется.
+//! Индекс сценариев указывает на неизменяемые версии исходников в каталоге scripts.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 /// Предельный размер сценария.
 pub const MAX_SOURCE: usize = 1024 * 1024;
+const MAX_SCRIPTS: usize = 512;
 
 /// Запись индекса сценария.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +31,11 @@ impl ScriptMeta {
 pub struct ScriptStore {
     dir: PathBuf,
     lock: Mutex<()>,
+}
+
+struct Entry {
+    meta: ScriptMeta,
+    revision: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -57,7 +63,7 @@ impl ScriptStore {
         self.dir.join(format!("{id}.lua"))
     }
 
-    fn read_index(&self) -> Result<Vec<ScriptMeta>, String> {
+    fn read_index(&self) -> Result<Vec<Entry>, String> {
         let text = match fs::read_to_string(self.index_path()) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -65,32 +71,53 @@ impl ScriptStore {
         };
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("index.json повреждён: {e}"))?;
         let arr = v["scripts"].as_array().ok_or("index.json: нет списка scripts")?;
-        Ok(arr
-            .iter()
-            .filter_map(|s| {
-                Some(ScriptMeta {
-                    id: s["id"].as_str()?.to_string(),
-                    name: s["name"].as_str()?.to_string(),
+        let mut seen = std::collections::HashSet::new();
+        arr.iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let bad = || format!("index.json: повреждена запись сценария {}", i + 1);
+                let id = s["id"].as_str().filter(|id| valid_id(id)).ok_or_else(bad)?;
+                let name = s["name"].as_str().ok_or_else(bad)?;
+                if !seen.insert(id) {
+                    return Err(format!("index.json: повторный идентификатор сценария {id}"));
+                }
+                let revision = if s["revision"].is_null() {
+                    None
+                } else {
+                    Some(s["revision"].as_str().filter(|v| valid_id(v)).ok_or_else(bad)?.to_owned())
+                };
+                Ok(Entry { revision, meta: ScriptMeta {
+                    id: id.to_string(),
+                    name: name.to_string(),
                     created_ms: s["created"].as_u64().unwrap_or(0),
                     updated_ms: s["updated"].as_u64().unwrap_or(0),
-                    size: s["size"].as_u64().unwrap_or(0) as usize,
-                })
+                    size: s["size"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
+                } })
             })
-            .collect())
+            .collect()
     }
 
-    /// Пишет индекс атомарно: во временный файл, затем переименование.
-    fn write_index(&self, list: &[ScriptMeta]) -> Result<(), String> {
-        let v = json!({"scripts": list.iter().map(ScriptMeta::to_json).collect::<Vec<_>>()});
-        let tmp = self.dir.join("index.json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap())
-            .map_err(|e| format!("запись индекса: {e}"))?;
-        fs::rename(&tmp, self.index_path()).map_err(|e| format!("запись индекса: {e}"))
+    /// Публикует индекс. Удалять предыдущий исходник можно после синхронизации каталога.
+    fn write_index(&self, list: &[Entry]) -> Result<bool, String> {
+        let entries = list.iter().map(|entry| {
+            let mut v = entry.meta.to_json();
+            v["revision"] = json!(entry.revision);
+            v
+        }).collect::<Vec<_>>();
+        let bytes = serde_json::to_vec_pretty(&json!({"scripts": entries})).map_err(|e| e.to_string())?;
+        let tmp = self.dir.join(format!("{}.tmp", crate::history::random_id('i').map_err(|e| e.to_string())?));
+        write_new(&tmp, &bytes).map_err(|e| format!("запись индекса: {e}"))?;
+        let publish = sync_directory(&self.dir).and_then(|()| fs::rename(&tmp, self.index_path()));
+        if let Err(error) = publish {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("запись индекса: {error}"));
+        }
+        Ok(sync_directory(&self.dir).is_ok())
     }
 
     pub fn list(&self) -> Result<Vec<ScriptMeta>, String> {
         let _g = self.lock.lock().unwrap();
-        self.read_index()
+        Ok(self.read_index()?.into_iter().map(|entry| entry.meta).collect())
     }
 
     pub fn get(&self, id: &str) -> Result<(ScriptMeta, String), String> {
@@ -98,13 +125,14 @@ impl ScriptStore {
         if !valid_id(id) {
             return Err(format!("плохой id сценария: {id:?}"));
         }
-        let meta = self
+        let entry = self
             .read_index()?
             .into_iter()
-            .find(|m| m.id == id)
+            .find(|entry| entry.meta.id == id)
             .ok_or_else(|| format!("нет сценария {id}"))?;
-        let source = fs::read_to_string(self.file(id)).map_err(|e| format!("сценарий {id}: {e}"))?;
-        Ok((meta, source))
+        let source = fs::read_to_string(self.file(entry.revision.as_deref().unwrap_or(id)))
+            .map_err(|e| format!("сценарий {id}: {e}"))?;
+        Ok((entry.meta, source))
     }
 
     /// Сохраняет сценарий: новый (без `id`; id выдаёт хранилище) или обновляет существующий.
@@ -119,25 +147,32 @@ impl ScriptStore {
         let _g = self.lock.lock().unwrap();
         let mut list = self.read_index()?;
         let now = now_ms();
+        let revision = crate::history::random_id('v').map_err(|e| e.to_string())?;
+        let mut previous = None;
         let meta = match id {
             Some(id) => {
                 if !valid_id(id) {
                     return Err(format!("плохой id сценария: {id:?}"));
                 }
-                let m = list.iter_mut().find(|m| m.id == id).ok_or_else(|| format!("нет сценария {id}"))?;
+                let entry = list.iter_mut().find(|entry| entry.meta.id == id)
+                    .ok_or_else(|| format!("нет сценария {id}"))?;
+                previous = Some(entry.revision.replace(revision.clone()).unwrap_or_else(|| id.to_owned()));
+                let m = &mut entry.meta;
                 m.name = name.to_string();
                 m.updated_ms = now;
                 m.size = source.len();
                 m.clone()
             }
             None => {
-                let mut n = now;
+                if list.len() >= MAX_SCRIPTS {
+                    return Err(format!("достигнут предел числа сценариев: {MAX_SCRIPTS}"));
+                }
                 let new_id = loop {
-                    let candidate = format!("s{n:x}");
-                    if !list.iter().any(|m| m.id == candidate) && !self.file(&candidate).exists() {
+                    let candidate =
+                        crate::history::random_id('s').map_err(|e| format!("id сценария: {e}"))?;
+                    if !list.iter().any(|entry| entry.meta.id == candidate) && !self.file(&candidate).exists() {
                         break candidate;
                     }
-                    n += 1;
                 };
                 let m = ScriptMeta {
                     id: new_id,
@@ -146,13 +181,24 @@ impl ScriptStore {
                     updated_ms: now,
                     size: source.len(),
                 };
-                list.push(m.clone());
+                list.push(Entry { meta: m.clone(), revision: Some(revision.clone()) });
                 m
             }
         };
-        // Сначала файл, потом индекс: оборванная запись не оставляет в индексе несуществующий сценарий.
-        fs::write(self.file(&meta.id), source).map_err(|e| format!("запись сценария: {e}"))?;
-        self.write_index(&list)?;
+        let path = self.file(&revision);
+        write_new(&path, source.as_bytes()).map_err(|e| format!("запись сценария: {e}"))?;
+        match self.write_index(&list) {
+            Ok(true) => {
+                if let Some(previous) = previous {
+                    let _ = fs::remove_file(self.file(&previous));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = fs::remove_file(path);
+                return Err(e);
+            }
+        }
         Ok(meta)
     }
 
@@ -166,10 +212,11 @@ impl ScriptStore {
             return Err(format!("плохой id сценария: {id:?}"));
         }
         let mut list = self.read_index()?;
-        let m = list.iter_mut().find(|m| m.id == id).ok_or_else(|| format!("нет сценария {id}"))?;
+        let m = &mut list.iter_mut().find(|entry| entry.meta.id == id)
+            .ok_or_else(|| format!("нет сценария {id}"))?.meta;
         m.name = name.to_string();
         m.updated_ms = now_ms();
-        self.write_index(&list)
+        self.write_index(&list).map(|_| ())
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
@@ -178,15 +225,32 @@ impl ScriptStore {
             return Err(format!("плохой id сценария: {id:?}"));
         }
         let mut list = self.read_index()?;
-        let before = list.len();
-        list.retain(|m| m.id != id);
-        if list.len() == before {
-            return Err(format!("нет сценария {id}"));
+        let index = list.iter().position(|entry| entry.meta.id == id)
+            .ok_or_else(|| format!("нет сценария {id}"))?;
+        let removed = list.remove(index);
+        if self.write_index(&list)? {
+            let _ = fs::remove_file(self.file(removed.revision.as_deref().unwrap_or(id)));
         }
-        self.write_index(&list)?;
-        let _ = fs::remove_file(self.file(id));
         Ok(())
     }
+}
+
+fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -206,8 +270,8 @@ mod tests {
         assert!(st.list().unwrap().is_empty());
         let m = st.put(None, "Главный экран", "log.info('hi')").unwrap();
         assert!(valid_id(&m.id));
-        // Файл `<id>.lua` и соответствие имени в index.json лежат рядом.
-        assert!(dir.join("scripts").join(format!("{}.lua", m.id)).exists());
+        let revision = st.read_index().unwrap().remove(0).revision.unwrap();
+        assert!(st.file(&revision).exists());
         let index = fs::read_to_string(dir.join("scripts/index.json")).unwrap();
         assert!(index.contains("Главный экран") && index.contains(&m.id), "{index}");
 
@@ -222,7 +286,7 @@ mod tests {
 
         st.delete(&m.id).unwrap();
         assert!(st.list().unwrap().is_empty());
-        assert!(!dir.join("scripts").join(format!("{}.lua", m.id)).exists());
+        assert!(!st.file(&revision).exists());
         assert!(st.get(&m.id).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -250,5 +314,27 @@ mod tests {
         assert_ne!(a.id, b.id);
         assert_eq!(st.list().unwrap().len(), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_corrupt_index_entries_and_allows_edits_at_the_script_limit() {
+        let dir = tmp("index-limit");
+        let store = ScriptStore::open(&dir).unwrap();
+        fs::write(store.index_path(), r#"{"scripts":[{"id":"first","name":"First"},{}]}"#).unwrap();
+        assert!(store.list().unwrap_err().contains("запись сценария 2"));
+
+        let entries: Vec<_> = (0..MAX_SCRIPTS)
+            .map(|i| Entry { revision: None, meta: ScriptMeta {
+                id: format!("s{i}"),
+                name: String::from("script"),
+                created_ms: 0,
+                updated_ms: 0,
+                size: 0,
+            } })
+            .collect();
+        store.write_index(&entries).unwrap();
+        assert!(store.put(None, "New", "return").unwrap_err().contains("предел"));
+        assert_eq!(store.put(Some("s0"), "Updated", "return").unwrap().name, "Updated");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -4,16 +4,16 @@
 
 | Способ | Что нужно | Когда выбрать |
 |---|---|---|
-| [Скрипт](#1-скрипт-curl--sh) | `curl`, `tar` | обычная установка готовых бинарников, Rust не нужен |
+| [Скрипт](#1-скрипт-curl--sh) | Linux/macOS: `curl`, `tar`, Python 3 для выбора версии. Windows: PowerShell. | обычная установка готовых бинарников, Rust не нужен |
 | [`cargo install`](#2-cargo-install) | Rust 1.82+, libusb | уже есть Rust; хочется собрать под свою систему |
 | [Из исходников](#3-из-исходников) | Rust, libusb, при желании JDK 17 | разработка, правки кода |
 
-Результат везде одинаков: четыре исполняемых файла. `pcdockd` держит телефоны, `pcdock-autod` запускает сценарии, `pcdock-check` проверяет
+Сборка и установка дают четыре исполняемых файла. `pcdockd` держит телефоны, `pcdock-autod` запускает сценарии, `pcdock-check` проверяет
 вашу машину и телефон, `pcdock-probe` показывает USB-устройства.
 
 ## 1. Скрипт (curl | sh)
 
-**Linux (x86_64) и macOS (Apple Silicon):**
+**Linux (x86_64 и ARM64) и macOS (Intel и Apple Silicon):**
 
 ```bash
 curl -fsSL https://pc-dock.prozorov.me/install.sh | sh
@@ -31,7 +31,8 @@ irm https://pc-dock.prozorov.me/install.ps1 | iex
 2. скачивает архив для вашей системы и `SHA256SUMS`;
 3. **проверяет контрольную сумму**; при несовпадении ничего не устанавливает;
 4. кладёт бинарники в `~/.pcdock/bin` (Windows: `%USERPROFILE%\.pcdock\bin`), документацию в `~/.pcdock/docs`;
-5. на Windows добавляет каталог в PATH пользователя; на Linux и macOS печатает строку для PATH.
+5. проверяет и устанавливает APK сервера ADB как `server-adb.apk` в каталог установки;
+6. на Windows добавляет каталог в PATH пользователя; на Linux и macOS печатает строку для PATH.
 
 На Linux и macOS добавьте строку, которую напечатал скрипт, в `~/.profile` (или `~/.zshrc`):
 
@@ -45,7 +46,7 @@ export PATH="$HOME/.pcdock/bin:$PATH"
 
 | Что | Как |
 |---|---|
-| конкретная версия | `sh install.sh v0.1.0-alpha.3` (PowerShell: `.\install.ps1 -Version v0.1.0-alpha.3`) |
+| конкретная версия | `sh install.sh "$TAG"` (PowerShell: `.\install.ps1 -Version $Tag`), где переменная содержит тег релиза |
 | другой каталог | переменная `PCDOCK_HOME` |
 | версия через переменную | `PCDOCK_VERSION` |
 
@@ -70,7 +71,7 @@ cargo install --locked --git https://github.com/toxic-sunflower/pc-dock \
 ```
 
 `pcdock-usb` даёт `pcdock-probe`. Бинарники окажутся в `~/.cargo/bin` (он уже в PATH, если Rust ставили через rustup).
-Выбрать версию: добавьте `--tag v0.1.0-alpha.3`. Обновить: повторите команду с `--force`.
+Для конкретного релиза добавьте `--tag "$TAG"`. Для переустановки добавьте `--force`.
 
 Крейты на crates.io не опубликованы, команда `cargo install pcdockd` пока не работает.
 
@@ -78,7 +79,7 @@ cargo install --locked --git https://github.com/toxic-sunflower/pc-dock \
 
 ```bash
 git clone https://github.com/toxic-sunflower/pc-dock && cd pc-dock/sdk
-cargo build --release                  # sdk/target/release/: pcdockd, pcdock-autod, pcdock-check, pcdock-probe
+cargo build --release --locked         # sdk/target/release/: pcdockd, pcdock-autod, pcdock-check, pcdock-probe
 ```
 
 Сервер для ADB-режима и приложение для AOA-режима (нужны JDK 17 и Android SDK):
@@ -91,15 +92,14 @@ cd ../devices/android/app-screencast
 
 ## Что ещё скачать: файлы для телефона
 
-Скрипт и `cargo install` ставят программы для ПК. Для ADB-режима нужен APK сервера, для AOA-режима приложение; оба лежат в
-[релизе](https://github.com/toxic-sunflower/pc-dock/releases):
+Установщики кладут APK сервера ADB рядом с программами для ПК. При установке через `cargo install` скачайте его отдельно. Для AOA-режима скачайте приложение и установите его на телефон. Оба APK доступны в [релизе](https://github.com/toxic-sunflower/pc-dock/releases).
 
 | Файл | Для чего |
 |---|---|
 | `pcdock-server-<версия>.apk` | ADB-режим: путь к нему передаётся в `pcdockd --server-apk`, ферма сама кладёт сервер на телефон |
 | `pcdock-app-<версия>.apk` | AOA-режим: устанавливается на телефон (`adb install -r pcdock-app-<версия>.apk`) |
 
-Пока в репозитории нет ключа подписи, APK в релизе **не подписаны**. Для них используйте сборку из исходников (`assembleDebug` подписывает отладочным ключом).
+Если APK приложения в релизе собран без подписи, используйте `assembleDebug` из исходников. Эта команда подписывает приложение отладочным ключом.
 
 ## Подготовка ПК и телефона
 

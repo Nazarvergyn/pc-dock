@@ -8,8 +8,7 @@ pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
     let mut i = 2;
     while i + 9 < data.len() {
         if data[i] != 0xFF {
-            i += 1;
-            continue;
+            return None;
         }
         let marker = data[i + 1];
         // Пустые байты и повторы 0xFF.
@@ -18,16 +17,25 @@ pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
             continue;
         }
         // Маркеры без длины.
-        if marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+        if matches!(marker, 0x00 | 0xD8 | 0xD9 | 0xDA) {
+            return None;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             i += 2;
             continue;
         }
         let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        if len < 2 || len > data.len() - i - 2 {
+            return None;
+        }
         // SOF0..SOF15, кроме DHT (C4), JPG (C8) и DAC (CC).
         if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+            if len < 11 || len != 8 + 3 * usize::from(data[i + 9]) {
+                return None;
+            }
             let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
             let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-            return Some((w, h));
+            return (w > 0 && h > 0).then_some((w, h));
         }
         i += 2 + len;
     }

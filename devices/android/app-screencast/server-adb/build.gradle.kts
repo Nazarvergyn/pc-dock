@@ -14,16 +14,8 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = (findProperty("pcdockVersion") as String?) ?: "0.1.0-alpha.3"
+        versionName = (findProperty("pcdockVersion") as String?) ?: "0.1.0-alpha.4"
     }
-
-    buildTypes {
-        release {
-            isMinifyEnabled = false
-            if (!System.getenv("PCDOCK_KEYSTORE").isNullOrEmpty()) signingConfig = signingConfigs.getByName("release")
-        }
-    }
-
 
     // Подпись релиза: ключ берётся из переменных окружения (в репозитории ключей нет). Без них release собирается
     // без подписи, а debug подписывается отладочным ключом.
@@ -39,6 +31,14 @@ android {
         }
     }
 
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            if (!System.getenv("PCDOCK_KEYSTORE").isNullOrEmpty()) signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -52,4 +52,5 @@ android {
 dependencies {
     implementation(project(":lib-protocol"))
     implementation(project(":lib-dock"))
+    testImplementation(kotlin("test"))
 }

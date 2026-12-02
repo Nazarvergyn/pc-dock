@@ -18,39 +18,55 @@ need tar
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) PLATFORM="linux-x86_64" ;;
+  Linux-aarch64|Linux-arm64) PLATFORM="linux-arm64" ;;
   Darwin-arm64) PLATFORM="macos-arm64" ;;
+  Darwin-x86_64) PLATFORM="macos-x86_64" ;;
   *) die "эта система не поддерживается: $(uname -s) $(uname -m)" ;;
 esac
 
 if [ -z "$VERSION" ]; then
+  need python3
   VERSION=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" \
-    | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
+    | python3 -c 'import json, sys; releases = json.load(sys.stdin); print(releases[0]["tag_name"] if releases else "")')
   [ -n "$VERSION" ] || die "не удалось узнать последний релиз"
 fi
+case "$VERSION" in
+  *[!a-zA-Z0-9._-]*) die "недопустимый тег релиза" ;;
+  v[0-9]*) ;;
+  *) die "недопустимый тег релиза" ;;
+esac
 
 NAME="pcdock-$VERSION-$PLATFORM"
+SERVER="pcdock-server-$VERSION.apk"
 BASE="https://github.com/$REPO/releases/download/$VERSION"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 say "Скачиваю $NAME"
 curl -fsSL -o "$TMP/$NAME.tar.gz" "$BASE/$NAME.tar.gz" || die "нет такого релиза: $VERSION"
+curl -fsSL -o "$TMP/$SERVER" "$BASE/$SERVER" || die "нет APK сервера в релизе $VERSION"
 curl -fsSL -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" || die "нет файла SHA256SUMS"
 
-want=$(grep " $NAME.tar.gz\$" "$TMP/SHA256SUMS" | cut -d' ' -f1)
-[ -n "$want" ] || die "в SHA256SUMS нет $NAME.tar.gz"
-if command -v sha256sum >/dev/null 2>&1; then have=$(sha256sum "$TMP/$NAME.tar.gz" | cut -d' ' -f1)
-else have=$(shasum -a 256 "$TMP/$NAME.tar.gz" | cut -d' ' -f1); fi
-[ "$want" = "$have" ] || die "контрольная сумма не совпала"
+verify() {
+  want=$(awk -v filename="$1" '$2 == filename || $2 == "*" filename { print $1; exit }' "$TMP/SHA256SUMS")
+  [ -n "$want" ] || die "в SHA256SUMS нет $1"
+  if command -v sha256sum >/dev/null 2>&1; then have=$(sha256sum "$TMP/$1" | cut -d' ' -f1)
+  else have=$(shasum -a 256 "$TMP/$1" | cut -d' ' -f1); fi
+  [ "$want" = "$have" ] || die "контрольная сумма $1 не совпала"
+}
+verify "$NAME.tar.gz"
+verify "$SERVER"
 
 tar xzf "$TMP/$NAME.tar.gz" -C "$TMP"
 mkdir -p "$HOME_DIR/bin" "$HOME_DIR/docs"
 for b in pcdockd pcdock-autod pcdock-check pcdock-probe; do
   install -m 755 "$TMP/$NAME/$b" "$HOME_DIR/bin/$b"
 done
-rm -rf "$HOME_DIR/docs" && cp -R "$TMP/$NAME/docs" "$HOME_DIR/docs"
+install -m 644 "$TMP/$SERVER" "$HOME_DIR/server-adb.apk"
+cp -R "$TMP/$NAME/docs/." "$HOME_DIR/docs/"
 
 say "Установлено в $HOME_DIR/bin (версия $VERSION)"
+say "APK сервера ADB: $HOME_DIR/server-adb.apk"
 case ":$PATH:" in
   *":$HOME_DIR/bin:"*) ;;
   *) say "Добавьте в PATH (например, в ~/.profile):"

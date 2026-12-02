@@ -5,7 +5,7 @@
 //! (проверка идёт каждые 1000 инструкций и в каждом ожидании).
 //!
 //! Что видит сценарий:
-//! - `test(name, fn)`, `before_each(fn)`, `after_each(fn)`: тесты; без `test` сам сценарий считается одним тестом;
+//! - `test(name, fn)`, `before_each(fn)`, `after_each(fn)`: тесты; обычный сценарий выполняется на верхнем уровне;
 //! - `assert(v, msg)`, `assert.eq/ne/truthy/falsy/near/contains/matches(...)`: проверка; провал прерывает тест;
 //! - `expect.*`: те же проверки, но провал только отмечается, тест продолжается; `fail(msg)`: сразу провал;
 //! - `step(text)`, `log.debug/info/warn/error(...)`, `sleep(sec)`, `now()`, `wait_until(fn, timeout, interval)`;
@@ -24,6 +24,7 @@
 //! Кадр (`frame`): `seq`, `pts`, `bytes`, `width`, `height`, `save(name)`.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,15 +35,18 @@ use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table, UserData,
     UserDataFields, UserDataMethods, Value, VmState,
 };
+use pcdock_core::vision::{Fingerprint, Region};
 use serde_json::{json, Value as Json};
 
 use crate::backend::{Backend, Frame, PhoneInfo};
 use crate::events::Sink;
 use crate::jpeg::jpeg_size;
-use crate::uitree::{self, Selector};
 
 /// Действие в конце прогона (до `run_end`).
 pub type Finalizer = Arc<dyn Fn(&Arc<dyn Sink>) + Send + Sync>;
+pub(crate) type RestoreSetting = Arc<dyn Fn(u32, Json) -> Result<(), String> + Send + Sync>;
+pub(crate) type JournalSetting = Arc<dyn Fn(u32, &Json) -> Result<(), String> + Send + Sync>;
+pub const DEFAULT_LUA_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Параметры прогона.
 pub struct RunConfig {
@@ -54,6 +58,8 @@ pub struct RunConfig {
     pub only: Option<Vec<String>>,
     /// Срок на весь прогон.
     pub timeout: Option<Duration>,
+    /// Лимит памяти аллокатора Lua для одного прогона, в байтах.
+    pub lua_memory_limit: usize,
     /// Куда складывать вложения (кадры); `None` — не сохранять.
     pub artifacts: Option<PathBuf>,
     /// Адрес проверки IP для `public_ip()` и `wait_online`.
@@ -77,37 +83,48 @@ pub struct TestResult {
 /// Итог прогона.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
-    /// `passed`, `failed`, `error`, `stopped`.
+    /// `ok`, `passed`, `failed`, `error`, `stopped`.
     pub status: String,
     pub tests: Vec<TestResult>,
-    pub duration_ms: u64,
-    /// Ошибка прогона вне тестов (сценарий не загрузился, хост прервал прогон `Fail`, вышло время).
+    pub top_level: Option<TestResult>,
     pub error: Option<String>,
+    pub duration_ms: u64,
 }
 
 impl Report {
     pub fn to_json(&self) -> Json {
-        json!({
-            "status": self.status,
-            "error": self.error,
-            "duration_ms": self.duration_ms,
-            "passed": self.tests.iter().filter(|t| t.status == "passed").count(),
-            "failed": self.tests.iter().filter(|t| t.status == "failed").count(),
-            "errors": self.tests.iter().filter(|t| t.status == "error").count(),
-            "tests": self.tests.iter().map(|t| json!({
+        let all: Vec<_> = self.top_level.iter().chain(self.tests.iter()).collect();
+        let fields = |t: &TestResult| {
+            json!({
                 "name": t.name, "status": t.status, "duration_ms": t.duration_ms,
                 "asserts_passed": t.asserts_passed, "asserts_failed": t.asserts_failed, "error": t.error,
-            })).collect::<Vec<_>>(),
+            })
+        };
+        json!({
+            "status": self.status,
+            "duration_ms": self.duration_ms,
+            "passed": all.iter().filter(|t| t.status == "passed").count(),
+            "failed": all.iter().filter(|t| t.status == "failed").count(),
+            "errors": all.iter().filter(|t| t.status == "error").count() + usize::from(self.error.is_some() && self.status == "error"),
+            "asserts_passed": all.iter().map(|t| u64::from(t.asserts_passed)).sum::<u64>(),
+            "asserts_failed": all.iter().map(|t| u64::from(t.asserts_failed)).sum::<u64>(),
+            "tests": self.tests.iter().map(fields).collect::<Vec<_>>(),
+            "top_level": self.top_level.as_ref().map(fields),
+            "error": self.error,
         })
     }
+}
+
+#[derive(Default)]
+struct HeldInput {
+    fingers: BTreeMap<(u32, u8), (f32, f32)>,
+    keys: BTreeSet<(u32, u16)>,
 }
 
 struct State {
     sink: Arc<dyn Sink>,
     backend: Arc<dyn Backend>,
     stop: Arc<AtomicBool>,
-    /// Хост прервал прогон с причиной (`Fail`): следующая проверка `check_alive` — ошибка с этим текстом.
-    abort: Arc<Mutex<Option<String>>>,
     phones: Vec<u32>,
     artifacts: Option<PathBuf>,
     started: Instant,
@@ -118,7 +135,15 @@ struct State {
     /// Провал `assert`/`fail` в текущем тесте: тест считается проваленным, а не сломанным.
     fatal: AtomicBool,
     failure_shots: Mutex<u32>,
+    artifact_budget: Mutex<(usize, usize)>,
+    frame_budget: Mutex<FrameBudget>,
+    frame_limit: usize,
+    uncertain_device_operation: Mutex<Option<String>>,
     acquired: Mutex<Vec<u32>>,
+    held_input: Mutex<HeldInput>,
+    network_restore: Mutex<BTreeMap<(u32, String), Json>>,
+    journal_setting: JournalSetting,
+    restore_setting: RestoreSetting,
     /// Адрес проверки IP (`check_url` прогона): его берёт `public_ip()` и `wait_online`.
     check_url: Option<String>,
     /// Режим «как человек»: касания с разбросом точки, силы и времени (`p:human(true)`).
@@ -131,14 +156,14 @@ impl State {
     }
 
     fn check_alive(&self) -> mlua::Result<()> {
-        if let Some(why) = self.abort.lock().unwrap().clone() {
-            return Err(mlua::Error::runtime(why));
-        }
         if self.stop.load(Ordering::SeqCst) {
             return Err(mlua::Error::runtime("прогон остановлен"));
         }
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(mlua::Error::runtime("вышло время прогона"));
+        }
+        if !self.backend.is_available() {
+            return Err(mlua::Error::runtime("потеряно соединение прогона с pcdockd"));
         }
         Ok(())
     }
@@ -197,7 +222,13 @@ impl State {
 
     /// При провале сохраняет последние кадры телефонов прогона (не больше трёх раз на прогон).
     fn shoot_failure(&self) {
-        let Some(dir) = &self.artifacts else { return };
+        self.capture_failure(&self.phones, "assert", false);
+    }
+
+    fn capture_failure(&self, phones: &[u32], reason: &str, request_frame: bool) {
+        if self.artifacts.is_none() {
+            return;
+        }
         {
             let mut n = self.failure_shots.lock().unwrap();
             if *n >= 3 {
@@ -206,15 +237,61 @@ impl State {
             *n += 1;
         }
         let test = self.current.lock().unwrap().clone();
-        for id in &self.phones {
-            if let Some(f) = self.backend.latest_frame(*id) {
+        for id in phones {
+            let frame = self.backend.latest_frame(*id).or_else(|| {
+                if request_frame && self.check_alive().is_ok() && self.acquire(*id).is_ok() {
+                    self.backend.wait_frame(*id, None, Duration::from_secs(1))
+                } else {
+                    None
+                }
+            });
+            if let Some(f) = frame {
                 let name = format!("fail_{}_{}_{}.jpg", sanitize(&test), id, f.seq);
-                if std::fs::write(dir.join(&name), f.jpeg.as_slice()).is_ok() {
+                if self.save_frame(&name, &f.jpeg).is_ok() {
                     self.emit(
                         "artifact",
-                        json!({"name": name, "kind": "frame", "phone": id, "seq": f.seq, "reason": "assert"}),
+                        json!({"name": name, "kind": "frame", "phone": id, "seq": f.seq, "reason": reason}),
                     );
                 }
+            }
+        }
+    }
+
+    fn save_frame(&self, name: &str, data: &[u8]) -> mlua::Result<()> {
+        const MAX_FRAME_WRITES: usize = 256;
+        const MAX_FRAMES_BYTES: usize = 128 * 1024 * 1024;
+        let dir = self.artifacts.as_ref().ok_or_else(|| mlua::Error::runtime("вложения выключены"))?;
+        let mut usage = self.artifact_budget.lock().unwrap();
+        if usage.0 >= MAX_FRAME_WRITES || data.len() > MAX_FRAMES_BYTES - usage.1 {
+            return Err(mlua::Error::runtime("исчерпан лимит снимков прогона"));
+        }
+        std::fs::write(dir.join(name), data).map_err(|e| mlua::Error::runtime(format!("запись кадра: {e}")))?;
+        usage.0 += 1;
+        usage.1 += data.len();
+        Ok(())
+    }
+
+    fn restore_network(&self, phone: u32, setting: &str) -> Result<(), String> {
+        let key = (phone, setting.to_owned());
+        let restore = self.network_restore.lock().unwrap().get(&key).cloned();
+        if let Some(request) = restore {
+            (self.restore_setting)(phone, request)?;
+            self.network_restore.lock().unwrap().remove(&key);
+        }
+        Ok(())
+    }
+
+    fn release_input(&self, held: HeldInput, errors: &mut Vec<String>) {
+        for ((phone, finger), (x, y)) in held.fingers {
+            let release = || self.backend.touch(phone, 2, x, y, None, None, finger);
+            if let Err(error) = try_cleanup(release) {
+                errors.push(format!("не удалось отпустить касание телефона {phone}: {error}"));
+            }
+        }
+        for (phone, usage) in held.keys {
+            let release = || self.backend.key(phone, usage, false);
+            if let Err(error) = try_cleanup(release) {
+                errors.push(format!("не удалось отпустить клавишу телефона {phone}: {error}"));
             }
         }
     }
@@ -229,6 +306,39 @@ impl State {
     }
 }
 
+pub(crate) fn try_cleanup(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err("аварийное завершение очистки".into()))
+}
+
+impl State {
+    fn cleanup(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let held = std::mem::take(&mut *self.held_input.lock().unwrap_or_else(|e| e.into_inner()));
+        errors.extend(self.uncertain_device_operation.lock().unwrap().take());
+        self.release_input(held, &mut errors);
+        let network = std::mem::take(&mut *self.network_restore.lock().unwrap_or_else(|e| e.into_inner()));
+        for ((phone, setting), request) in network {
+            if let Err(error) = try_cleanup(|| (self.restore_setting)(phone, request)) {
+                errors.push(format!("не удалось восстановить {setting} на телефоне {phone}: {error}"));
+            }
+        }
+        let acquired = std::mem::take(&mut *self.acquired.lock().unwrap_or_else(|e| e.into_inner()));
+        for id in acquired {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.backend.release(id)));
+        }
+        errors
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        for error in self.cleanup() {
+            log::warn!("{error}");
+        }
+    }
+}
+
 fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
 }
@@ -237,23 +347,40 @@ fn sanitize(s: &str) -> String {
 // Значения
 
 fn show(v: &Value) -> String {
+    show_value(v, 0)
+}
+
+fn show_value(v: &Value, depth: u8) -> String {
     match v {
         Value::Nil => "nil".into(),
         Value::Boolean(b) => b.to_string(),
         Value::Integer(i) => i.to_string(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => format!("{:?}", s.to_string_lossy()),
-        Value::Table(t) => {
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+            if bytes.len() > 512 {
+                format!("{text:?}…")
+            } else {
+                format!("{text:?}")
+            }
+        }
+        Value::Table(t) if depth < 3 => {
             let mut parts = Vec::new();
             for (n, pair) in t.clone().pairs::<Value, Value>().flatten().enumerate() {
                 if n >= 8 {
                     parts.push("…".to_string());
                     break;
                 }
-                parts.push(format!("{} = {}", show(&pair.0), show(&pair.1)));
+                parts.push(format!(
+                    "{} = {}",
+                    show_value(&pair.0, depth + 1),
+                    show_value(&pair.1, depth + 1)
+                ));
             }
             format!("{{{}}}", parts.join(", "))
         }
+        Value::Table(_) => "{…}".into(),
         Value::UserData(_) => "<userdata>".into(),
         Value::Function(_) => "<function>".into(),
         _ => "<?>".into(),
@@ -268,30 +395,42 @@ fn num(v: &Value) -> Option<f64> {
     }
 }
 
-fn equal(a: &Value, b: &Value, depth: u32) -> bool {
-    if let (Some(x), Some(y)) = (num(a), num(b)) {
-        return x == y;
-    }
-    match (a, b) {
+fn equal(a: &Value, b: &Value, seen: &mut BTreeSet<(usize, usize)>, depth: usize) -> mlua::Result<bool> {
+    Ok(match (a, b) {
+        (Value::Integer(x), Value::Integer(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::Integer(i), Value::Number(n)) | (Value::Number(n), Value::Integer(i)) => {
+            n.fract() == 0.0 && *n < -(i64::MIN as f64) && *n >= i64::MIN as f64 && *n as i64 == *i
+        }
         (Value::Nil, Value::Nil) => true,
         (Value::Boolean(x), Value::Boolean(y)) => x == y,
         (Value::String(x), Value::String(y)) => x.as_bytes() == y.as_bytes(),
-        (Value::Table(x), Value::Table(y)) if depth < 8 => {
-            let (mut n, mut m) = (0, 0);
-            for (k, v) in x.clone().pairs::<Value, Value>().flatten() {
-                n += 1;
-                match y.get::<Value>(k) {
-                    Ok(w) if equal(&v, &w, depth + 1) => {}
-                    _ => return false,
+        (Value::Table(x), Value::Table(y)) => {
+            let pair = (x.to_pointer() as usize, y.to_pointer() as usize);
+            if pair.0 == pair.1 || seen.contains(&pair) {
+                return Ok(true);
+            }
+            if depth >= 128 || seen.len() >= 16_384 {
+                return Err(mlua::Error::runtime("превышен предел сравнения таблиц"));
+            }
+            seen.insert(pair);
+            let mut left = 0;
+            for item in x.clone().pairs::<Value, Value>() {
+                let (key, value) = item?;
+                if !equal(&value, &y.raw_get::<Value>(key)?, seen, depth + 1)? {
+                    return Ok(false);
                 }
+                left += 1;
             }
-            for _ in y.clone().pairs::<Value, Value>().flatten() {
-                m += 1;
+            let mut right = 0;
+            for item in y.clone().pairs::<Value, Value>() {
+                item?;
+                right += 1;
             }
-            n == m
+            left == right
         }
-        _ => false,
-    }
+        _ => a == b,
+    })
 }
 
 fn truthy(v: &Value) -> bool {
@@ -310,10 +449,19 @@ fn opt_bool(t: &Option<Table>, key: &str) -> bool {
     t.as_ref().and_then(|t| t.get::<Option<bool>>(key).ok().flatten()).unwrap_or(false)
 }
 
-fn opt_secs(t: &Option<Table>, key: &str, default: f64) -> Duration {
-    Duration::from_secs_f64(
-        t.as_ref().and_then(|t| t.get::<Option<f64>>(key).ok().flatten()).unwrap_or(default).max(0.0),
-    )
+fn duration(secs: f64) -> mlua::Result<Duration> {
+    if !secs.is_finite() || !(0.0..=86400.0).contains(&secs) {
+        return Err(mlua::Error::runtime("длительность должна быть от 0 до 86400 секунд"));
+    }
+    Ok(Duration::from_secs_f64(secs))
+}
+
+fn opt_secs(t: &Option<Table>, key: &str, default: f64) -> mlua::Result<Duration> {
+    let secs = match t {
+        Some(table) => table.get::<Option<f64>>(key)?.unwrap_or(default),
+        None => default,
+    };
+    duration(secs)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -322,7 +470,7 @@ fn opt_secs(t: &Option<Table>, key: &str, default: f64) -> Duration {
 /// Код USB HID по имени клавиши или числу.
 fn key_usage(v: &Value) -> Option<u16> {
     if let Some(n) = num(v) {
-        return u16::try_from(n as i64).ok();
+        return (n.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&n)).then_some(n as u16);
     }
     let Value::String(s) = v else { return None };
     usage_for(&s.to_string_lossy())
@@ -387,12 +535,69 @@ struct PhoneHandle {
 
 struct FrameHandle {
     f: Frame,
+    lua: mlua::WeakLua,
     phone: u32,
     st: Arc<State>,
 }
 
-/// Значение Lua в JSON (таблица-последовательность становится массивом, остальные объектами).
-fn lua_to_json(v: &Value, depth: usize) -> mlua::Result<Json> {
+#[derive(Default)]
+struct FrameBudget {
+    bytes: usize,
+    holders: BTreeMap<usize, usize>,
+}
+
+impl FrameHandle {
+    fn new(lua: &Lua, f: Frame, phone: &PhoneHandle) -> mlua::Result<Self> {
+        let mut budget = phone.st.frame_budget.lock().unwrap();
+        let key = Arc::as_ptr(&f.jpeg) as usize;
+        if let Some(refs) = budget.holders.get_mut(&key) {
+            *refs += 1;
+        } else {
+            let size = f.jpeg.capacity();
+            let remaining = phone.st.frame_limit.saturating_sub(budget.bytes).saturating_sub(size);
+            if remaining == 0 || lua.used_memory() >= remaining {
+                return Err(mlua::Error::runtime("превышен лимит памяти кадров"));
+            }
+            lua.set_memory_limit(remaining)?;
+            budget.bytes += size;
+            budget.holders.insert(key, 1);
+        }
+        Ok(Self { f, lua: lua.weak(), phone: phone.id, st: phone.st.clone() })
+    }
+}
+
+impl Drop for FrameHandle {
+    fn drop(&mut self) {
+        let mut budget = self.st.frame_budget.lock().unwrap();
+        let key = Arc::as_ptr(&self.f.jpeg) as usize;
+        if let Some(refs) = budget.holders.get_mut(&key) {
+            *refs -= 1;
+            if *refs == 0 {
+                budget.holders.remove(&key);
+                budget.bytes -= self.f.jpeg.capacity();
+                if let Some(lua) = self.lua.try_upgrade() {
+                    let _ = lua.set_memory_limit(self.st.frame_limit - budget.bytes);
+                }
+            }
+        }
+    }
+}
+
+const MAX_JSON_NODES: usize = 4096;
+const MAX_JSON_STRINGS: usize = 256 * 1024;
+
+fn json_limit() -> mlua::Error {
+    mlua::Error::runtime("значение Lua превышает лимит JSON")
+}
+
+fn consume_json_budget(remaining: &mut usize, amount: usize) -> mlua::Result<()> {
+    *remaining = remaining.checked_sub(amount).ok_or_else(json_limit)?;
+    Ok(())
+}
+
+/// Таблица-последовательность становится массивом, остальные таблицы — объектами.
+fn lua_to_json(v: &Value, depth: usize, nodes: &mut usize, strings: &mut usize) -> mlua::Result<Json> {
+    consume_json_budget(nodes, 1)?;
     if depth > 16 {
         return Err(mlua::Error::runtime("таблица слишком глубокая"));
     }
@@ -401,20 +606,35 @@ fn lua_to_json(v: &Value, depth: usize) -> mlua::Result<Json> {
         Value::Boolean(b) => json!(b),
         Value::Integer(i) => json!(i),
         Value::Number(n) => json!(n),
-        Value::String(s) => json!(s.to_str()?.to_string()),
+        Value::String(s) => {
+            let value = s.to_str()?;
+            consume_json_budget(strings, value.len())?;
+            json!(&*value)
+        }
         Value::Table(t) => {
             let len = t.raw_len();
             if len > 0 {
+                if len > *nodes {
+                    return Err(json_limit());
+                }
+                for entry in t.pairs::<Value, Value>() {
+                    let (key, _) = entry?;
+                    if !matches!(key, Value::Integer(i) if i > 0 && i as u64 <= len as u64) {
+                        return Err(mlua::Error::runtime("смешанную таблицу нельзя передать как JSON-массив"));
+                    }
+                }
                 Json::Array(
                     (1..=len)
-                        .map(|i| lua_to_json(&t.raw_get::<Value>(i)?, depth + 1))
+                        .map(|i| lua_to_json(&t.raw_get::<Value>(i)?, depth + 1, nodes, strings))
                         .collect::<mlua::Result<_>>()?,
                 )
             } else {
                 let mut m = serde_json::Map::new();
-                for pair in t.pairs::<String, Value>() {
-                    let (k, val) = pair?;
-                    m.insert(k, lua_to_json(&val, depth + 1)?);
+                for pair in t.pairs::<mlua::String, Value>() {
+                    let (key, val) = pair?;
+                    let key = key.to_str()?;
+                    consume_json_budget(strings, key.len())?;
+                    m.insert(key.to_string(), lua_to_json(&val, depth + 1, nodes, strings)?);
                 }
                 Json::Object(m)
             }
@@ -442,6 +662,12 @@ fn target_json(v: &Value) -> mlua::Result<Json> {
     match v {
         Value::String(s) => {
             let s = s.to_str()?;
+            if s.len() > MAX_JSON_STRINGS || s.bytes().filter(|&c| c == b'|').take(MAX_JSON_NODES).count() == MAX_JSON_NODES {
+                return Err(json_limit());
+            }
+            if let Some(text) = s.strip_prefix("text:") {
+                return Ok(json!({"text": text}));
+            }
             let alts: Vec<Json> = s.split('|').filter(|a| !a.trim().is_empty()).map(one).collect();
             match alts.len() {
                 0 => Err(mlua::Error::runtime("цель поиска пустая")),
@@ -449,7 +675,10 @@ fn target_json(v: &Value) -> mlua::Result<Json> {
                 _ => Ok(json!({ "any": alts })),
             }
         }
-        Value::Table(t) => lua_to_json(&Value::Table(t.clone()), 0),
+        Value::Table(t) => {
+            let (mut nodes, mut strings) = (MAX_JSON_NODES, MAX_JSON_STRINGS);
+            lua_to_json(&Value::Table(t.clone()), 0, &mut nodes, &mut strings)
+        }
         _ => Err(mlua::Error::runtime("цель поиска: строка или таблица")),
     }
 }
@@ -457,7 +686,7 @@ fn target_json(v: &Value) -> mlua::Result<Json> {
 /// Ждёт появления или исчезновения элемента кусками по 2 с, чтобы остановка прогона срабатывала вовремя.
 fn wait_target(t: &PhoneHandle, target: &Value, timeout: f64, gone: bool) -> mlua::Result<(bool, Json)> {
     let sel = target_json(target)?;
-    let end = Instant::now() + Duration::from_secs_f64(timeout.clamp(0.0, 600.0));
+    let end = Instant::now() + duration(if timeout.is_finite() { timeout.min(600.0) } else { timeout })?;
     loop {
         let left = end.saturating_duration_since(Instant::now()).as_secs_f64();
         let r = device_json(
@@ -474,9 +703,26 @@ fn wait_target(t: &PhoneHandle, target: &Value, timeout: f64, gone: bool) -> mlu
 }
 
 /// Операция над телефоном; ошибка телефона или демона становится ошибкой Lua.
-fn device_json(t: &PhoneHandle, msg: Json) -> mlua::Result<Json> {
+fn device_json(t: &PhoneHandle, mut msg: Json) -> mlua::Result<Json> {
     t.st.check_alive()?;
-    t.st.backend.device(t.id, msg).map_err(mlua::Error::runtime)
+    let now = Instant::now();
+    let limit = msg["pcdock_timeout_ms"].as_u64().map(|ms| now + Duration::from_millis(ms.min(86_400_000)));
+    let deadline = match (limit, t.st.deadline) {
+        (Some(limit), Some(run)) => Some(limit.min(run)),
+        (limit, run) => limit.or(run),
+    };
+    if let Some(end) = deadline {
+        msg["pcdock_timeout_ms"] = json!(end.saturating_duration_since(now).as_millis() as u64);
+    }
+    let result = t.st.backend.device_until(t.id, msg, &|| {
+        t.st.check_alive().is_err() || deadline.is_some_and(|end| Instant::now() >= end)
+    });
+    if let Err(detail) = &result {
+        if detail.contains("результат не подтверждён") {
+            *t.st.uncertain_device_operation.lock().unwrap() = Some(format!("телефон {}: {detail}", t.id));
+        }
+    }
+    result.map_err(mlua::Error::runtime)
 }
 
 fn device_call(lua: &Lua, t: &PhoneHandle, msg: Json) -> mlua::Result<Value> {
@@ -512,13 +758,9 @@ impl UserData for FrameHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // Сохраняет кадр во вложения прогона; возвращает имя файла.
         methods.add_method("save", |_, t, name: Option<String>| {
-            let Some(dir) = &t.st.artifacts else {
-                return Err(mlua::Error::runtime("вложения выключены"));
-            };
             let base = sanitize(&name.unwrap_or_else(|| format!("frame_{}_{}", t.phone, t.f.seq)));
             let file = format!("{base}.jpg");
-            std::fs::write(dir.join(&file), t.f.jpeg.as_slice())
-                .map_err(|e| mlua::Error::runtime(format!("запись кадра: {e}")))?;
+            t.st.save_frame(&file, &t.f.jpeg)?;
             t.st.emit(
                 "artifact",
                 json!({"name": file, "kind": "frame", "phone": t.phone, "seq": t.f.seq, "reason": "script"}),
@@ -549,8 +791,9 @@ impl PhoneHandle {
     /// получают разброс, если не заданы в `o`.
     fn tap_at(&self, x: f32, y: f32, o: &Option<Table>) -> mlua::Result<()> {
         if !self.st.human.load(Ordering::SeqCst) {
+            let hold = opt_secs(o, "hold", 0.05)?;
             self.touch(0, x, y, o)?;
-            self.st.sleep(opt_secs(o, "hold", TAP_HOLD))?;
+            self.st.sleep(hold)?;
             return self.touch(2, x, y, o);
         }
         let j = opt_f32(o, "jitter").unwrap_or(0.01);
@@ -558,225 +801,46 @@ impl PhoneHandle {
         let ny = (y + (rand01() * 2.0 - 1.0) * j).clamp(0.0, 1.0);
         let pressure = opt_f32(o, "pressure").unwrap_or(0.5 + rand01() * 0.3);
         let size = opt_f32(o, "size").unwrap_or(0.04 + rand01() * 0.03);
-        let hold = opt_f32(o, "hold").unwrap_or(0.04 + rand01() * 0.08) as f64;
-        let b = &self.st.backend;
-        self.st.check_alive()?;
-        b.touch(self.id, 0, nx, ny, Some(pressure), Some(size), 0).map_err(mlua::Error::runtime)?;
-        self.st.sleep(Duration::from_secs_f64(hold))?;
-        b.touch(self.id, 2, nx, ny, Some(pressure), Some(size), 0).map_err(mlua::Error::runtime)?;
+        let hold = opt_secs(o, "hold", 0.04 + rand01() as f64 * 0.08)?;
+        self.send_touch(0, nx, ny, Some(pressure), Some(size), 0)?;
+        self.st.sleep(hold)?;
+        self.send_touch(2, nx, ny, Some(pressure), Some(size), 0)?;
         self.st.sleep(Duration::from_secs_f64(0.05 + rand01() as f64 * 0.15))
     }
 
     fn touch(&self, phase: u32, x: f32, y: f32, o: &Option<Table>) -> mlua::Result<()> {
-        self.st.check_alive()?;
         let finger = o.as_ref().and_then(|t| t.get::<Option<u8>>("finger").ok().flatten()).unwrap_or(0);
-        self.st
-            .backend
-            .touch(self.id, phase, x, y, opt_f32(o, "pressure"), opt_f32(o, "size"), finger)
-            .map_err(mlua::Error::runtime)
-    }
-}
-
-/// Селектор элемента из Lua: строка — текст целиком, таблица — `{text=, text_contains=, id=, desc=, class=, index=}`.
-fn selector(v: &Value) -> mlua::Result<Selector> {
-    let sel = match v {
-        Value::String(s) => Selector { text: Some(s.to_string_lossy()), ..Default::default() },
-        Value::Table(t) => Selector {
-            text: t.get("text")?,
-            text_contains: t.get("text_contains")?,
-            id: t.get("id")?,
-            desc: t.get("desc")?,
-            class: t.get("class")?,
-            index: t.get::<Option<usize>>("index")?.unwrap_or(0),
-        },
-        _ => {
-            return Err(mlua::Error::runtime(
-                "элемент: строка (текст) или таблица {text=, id=, desc=, class=}",
-            ))
-        }
-    };
-    if sel.is_empty() {
-        return Err(mlua::Error::runtime("элемент: задайте text, text_contains, id, desc или class"));
-    }
-    Ok(sel)
-}
-
-/// Ответ приложения как значение Lua: JSON — таблица, иначе строка.
-fn reply_value(lua: &Lua, s: &str) -> mlua::Result<Value> {
-    match serde_json::from_str::<Json>(s.trim()) {
-        Ok(j) if j.is_object() || j.is_array() => json_to_lua(lua, &j),
-        _ => Ok(Value::String(lua.create_string(s.trim())?)),
-    }
-}
-
-/// Ответ `HttpLocal` → таблица `{ok, code, body, headers, ms}` или `{ok = false, error}`: JSON телефона как есть,
-/// а ответ без JSON (`"error unsupported"` от сессии, если приложение pc-dock старое) — `{ok = false, error = …}`.
-fn http_reply(lua: &Lua, s: &str) -> mlua::Result<Value> {
-    reply_table(lua, &answer_object(s))
-}
-
-/// Ответ `SetWifi`/`HttpLocal` → объект JSON: ответ телефона как есть; не JSON (`"error unsupported"` от сессии) — `{ok = false, error}`.
-fn answer_object(s: &str) -> Json {
-    match serde_json::from_str::<Json>(s.trim()) {
-        Ok(j) if j.is_object() => j,
-        _ => {
-            let why = s.trim();
-            json!({"ok": false, "error": why.strip_prefix("error ").unwrap_or(why)})
-        }
-    }
-}
-
-/// Wi-Fi в нужном состоянии — Ok, иначе понятная ошибка с кодом в начале (`wifi_failed: tile_not_found — …`).
-fn wifi_check(r: &Json, on: bool) -> Result<(), String> {
-    let want = if on { "включить" } else { "выключить" };
-    if r["ok"] == true {
-        if r["enabled"] == on {
-            return Ok(());
-        }
-        return Err(format!(
-            "wifi_failed: телефон ответил ok, но Wi-Fi {} (нужно {want}) — ответ: {r}",
-            if r["enabled"] == true { "включён" } else { "выключен" }
-        ));
-    }
-    let code = r["error"].as_str().unwrap_or("?");
-    let hint = match code {
-        "tile_not_found" => "плитка Wi-Fi не найдена в шторке; на Xiaomi включите классическую шторку: Настройки → \
-                             Уведомления и Центр управления → Стиль → Старая версия; экран должен быть включён и разблокирован",
-        "no_service" => "включите службу специальных возможностей Device Media (Настройки → Специальные возможности)",
-        "unsupported" | "not_negotiated" => "приложение pc-dock на телефоне старое — обновите pc-dock (нужна версия 112+)",
-        "timeout" => "плитку нажали, но Wi-Fi не сменился за 10 с",
-        "quick_settings_failed" => "шторка быстрых настроек не открылась (экран выключен или заблокирован?)",
-        _ => "телефон не переключил Wi-Fi",
-    };
-    Err(format!("wifi_failed: {code} — не удалось {want} Wi-Fi: {hint}"))
-}
-
-/// Таблица из ответа телефона с читаемым `tostring` (JSON вместо `table: 0x…`) — для `log.info(r)`.
-fn reply_table(lua: &Lua, j: &Json) -> mlua::Result<Value> {
-    let v = json_to_lua(lua, j)?;
-    if let Value::Table(t) = &v {
-        let text = j.to_string();
-        let mt = lua.create_table()?;
-        mt.set("__tostring", lua.create_function(move |_, _: Value| Ok(text.clone()))?)?;
-        t.set_metatable(Some(mt));
-    }
-    Ok(v)
-}
-
-/// Можно ли набрать текст HID-клавиатурой `p:type` по-старому: латиница, цифры, пробел и `-=.,/`.
-fn hid_typeable(text: &str) -> bool {
-    text.chars().all(|c| c.is_ascii() && usage_for(&c.to_ascii_lowercase().to_string()).is_some())
-}
-
-/// Ответ `TypeText` (возможность 13) → способ ввода (`paste`, `set_text`, `clipboard`) или ошибка. Старое приложение
-/// pc-dock (сессия ответила `error unsupported`) — ошибка с кодом `app_outdated` в начале сообщения.
-fn text_input_reply(r: &str) -> Result<String, String> {
-    let r = r.trim();
-    match serde_json::from_str::<Json>(r) {
-        Ok(j) if j.is_object() => {
-            if j["ok"] == true {
-                return Ok(j["method"].as_str().unwrap_or("").to_string());
-            }
-            Err(format!("text_input_failed: телефон не ввёл текст ({})", j["error"].as_str().unwrap_or("?")))
-        }
-        _ => match r.strip_prefix("error ").unwrap_or(r) {
-            "unsupported" => Err("app_outdated: приложение pc-dock на телефоне не умеет вводить такой текст \
-                                  (кириллица, эмодзи, знаки; нужна возможность 13 TEXT_INPUT) — обновите приложение pc-dock"
-                .into()),
-            why => Err(format!("text_input_failed: {why}")),
-        },
-    }
-}
-
-impl PhoneHandle {
-    /// Ввести текст через приложение pc-dock (`TypeText`, возможность 13): телефон вставляет его в поле с курсором
-    /// сам или кладёт в буфер обмена — тогда жмём Ctrl+V HID-клавиатурой. Возвращает способ ввода.
-    fn text_input(&self, text: &str) -> mlua::Result<String> {
-        let r = self.app(json!({"op": "AppTypeText", "text": text}), Duration::from_secs(15))?;
-        let method = text_input_reply(&r).map_err(mlua::Error::runtime)?;
-        if method == "clipboard" {
-            // Ctrl (0xE0) + V (0x19)
-            let k = |usage: u16, down: bool| {
-                self.st.backend.key(self.id, usage, down).map_err(mlua::Error::runtime)
-            };
-            k(0xE0, true)?;
-            k(0x19, true)?;
-            k(0x19, false)?;
-            k(0xE0, false)?;
-        }
-        Ok(method)
+        self.send_touch(phase, x, y, opt_f32(o, "pressure"), opt_f32(o, "size"), finger)
     }
 
-    /// Запрос к приложению на телефоне с ответом-строкой.
-    fn app(&self, req: Json, timeout: Duration) -> mlua::Result<String> {
+    fn send_touch(&self, phase: u32, x: f32, y: f32, pressure: Option<f32>, size: Option<f32>, finger: u8) -> mlua::Result<()> {
         self.st.check_alive()?;
-        self.st.backend.app(self.id, req, timeout).map_err(mlua::Error::runtime)
-    }
-
-    /// Элементы экрана сейчас; ошибка, если телефон их не отдал.
-    fn ui_nodes(&self) -> mlua::Result<(String, Vec<uitree::Node>)> {
-        let r = self.app(json!({"op": "AppUiDump"}), Duration::from_secs(10))?;
-        let xml = r.strip_prefix("xml").map(str::trim_start).ok_or_else(|| {
-            mlua::Error::runtime(format!(
-                "элементы экрана недоступны: {}",
-                r.chars().take(120).collect::<String>()
-            ))
-        })?;
-        Ok((xml.to_string(), uitree::parse(xml)))
-    }
-
-    /// Ждёт элемент до срока (0 — одна попытка). Возвращает элемент и размер экрана для долей: настоящий размер
-    /// экрана телефона (дамп — только активное окно, у диалога его границы меньше экрана), без него — по дампу.
-    fn wait_node(
-        &self,
-        sel: &Selector,
-        timeout: Duration,
-    ) -> mlua::Result<Option<(uitree::Node, (i32, i32))>> {
-        let end = Instant::now() + timeout;
-        loop {
-            // Окно ещё не готово (`no_window`: приложение только что открылось) — ждём до срока, как «не найден»
-            let nodes = match self.ui_nodes() {
-                Ok((_, nodes)) => nodes,
-                Err(e) if e.to_string().contains("no_window") && Instant::now() < end => Vec::new(),
-                Err(e) => return Err(e),
-            };
-            let screen = self.st.backend.phone(self.id).and_then(|p| p.screen);
-            if let (Some(n), Some(size)) =
-                (uitree::find(&nodes, sel), uitree::screen_size_for(screen, &nodes))
-            {
-                return Ok(Some((n.clone(), size)));
+        let key = (self.id, finger);
+        {
+            let mut held = self.st.held_input.lock().unwrap();
+            if phase == 0 || held.fingers.contains_key(&key) {
+                held.fingers.insert(key, (x, y));
             }
-            if Instant::now() >= end {
-                return Ok(None);
-            }
-            self.st.sleep(Duration::from_millis(500))?;
         }
+        self.st.backend.touch(self.id, phase, x, y, pressure, size, finger).map_err(mlua::Error::runtime)?;
+        if matches!(phase, 2 | 3) {
+            self.st.held_input.lock().unwrap().fingers.remove(&key);
+        }
+        Ok(())
     }
-}
 
-/// Удержание пальца у `p:tap` и `p:tap_on` по умолчанию, с. 50 мс диалоги App Cloner на Samsung (Galaxy S22)
-/// пропускали — касание HID доходило, а кнопка не срабатывала; 100 мс — как у обычного короткого нажатия пальцем.
-const TAP_HOLD: f64 = 0.1;
-
-fn node_table(lua: &Lua, n: &uitree::Node, size: (i32, i32)) -> mlua::Result<Table> {
-    let t = lua.create_table()?;
-    let (cx, cy) = n.center();
-    t.set("text", n.text.as_str())?;
-    t.set("id", n.id.as_str())?;
-    t.set("desc", n.desc.as_str())?;
-    t.set("class", n.class.as_str())?;
-    t.set("package", n.package.as_str())?;
-    t.set("clickable", n.clickable)?;
-    t.set("enabled", n.enabled)?;
-    // Центр в долях экрана — те же координаты, что у `p:tap`.
-    t.set("x", cx / size.0 as f32)?;
-    t.set("y", cy / size.1 as f32)?;
-    let b = lua.create_table()?;
-    for (i, v) in [n.bounds.0, n.bounds.1, n.bounds.2, n.bounds.3].into_iter().enumerate() {
-        b.set(i + 1, v)?;
+    fn send_key(&self, usage: u16, down: bool) -> mlua::Result<()> {
+        self.st.check_alive()?;
+        let key = (self.id, usage);
+        if down {
+            self.st.held_input.lock().unwrap().keys.insert(key);
+        }
+        self.st.backend.key(self.id, usage, down).map_err(mlua::Error::runtime)?;
+        if !down {
+            self.st.held_input.lock().unwrap().keys.remove(&key);
+        }
+        Ok(())
     }
-    t.set("bounds", b)?;
-    Ok(t)
 }
 
 impl UserData for PhoneHandle {
@@ -794,7 +858,7 @@ impl UserData for PhoneHandle {
         });
         // Ждёт состояния `ready`; возвращает true или false по сроку.
         methods.add_method("wait_ready", |_, t, timeout: Option<f64>| {
-            let end = Instant::now() + Duration::from_secs_f64(timeout.unwrap_or(30.0));
+            let end = Instant::now() + duration(timeout.unwrap_or(30.0))?;
             loop {
                 t.st.check_alive()?;
                 if t.st.backend.phone(t.id).is_some_and(|p| p.state == "ready") {
@@ -825,13 +889,14 @@ impl UserData for PhoneHandle {
                     }
                 },
                 other => num(other)
+                    .filter(|n| n.fract() == 0.0 && (0.0..=3.0).contains(n))
                     .map(|n| n as u32)
                     .ok_or_else(|| mlua::Error::runtime("фаза касания: строка или число"))?,
             };
             t.touch(phase, x, y, &o)
         });
         methods.add_method("swipe", |_, t, (x1, y1, x2, y2, o): (f32, f32, f32, f32, Option<Table>)| {
-            let total = opt_secs(&o, "duration", 0.3);
+            let total = opt_secs(&o, "duration", 0.3)?;
             let steps =
                 o.as_ref().and_then(|t| t.get::<Option<u32>>("steps").ok().flatten()).unwrap_or(10).max(1);
             t.touch(0, x1, y1, &o)?;
@@ -846,44 +911,28 @@ impl UserData for PhoneHandle {
             t.st.check_alive()?;
             let usage = key_usage(&k)
                 .ok_or_else(|| mlua::Error::runtime(format!("неизвестная клавиша {}", show(&k))))?;
-            t.st.backend.key(t.id, usage, true).map_err(mlua::Error::runtime)?;
-            t.st.sleep(opt_secs(&o, "hold", 0.03))?;
-            t.st.backend.key(t.id, usage, false).map_err(mlua::Error::runtime)
+            let hold = opt_secs(&o, "hold", 0.03)?;
+            t.send_key(usage, true)?;
+            t.st.sleep(hold)?;
+            t.send_key(usage, false)
         });
-        // Набор текста. Латиница, цифры, пробел и `-=.,/` — HID-клавиатурой (заглавные через Shift), как раньше;
-        // остальное (кириллица, эмодзи, `#@!`, переводы строк) — через приложение pc-dock (возможность 13 TEXT_INPUT).
-        // Старое приложение без неё — ошибка «app_outdated: …».
-        methods.add_method("type", |_, t, text: mlua::String| {
-            let text = text.to_str()?.to_string();
-            if text.is_empty() {
-                return Ok(());
-            }
-            if !hid_typeable(&text) {
-                t.st.check_alive()?;
-                return t.text_input(&text).map(|_| ());
-            }
+        // Набор текста из латиницы, цифр и пробела (заглавные через Shift).
+        methods.add_method("type", |_, t, text: String| {
             for c in text.chars() {
                 t.st.check_alive()?;
                 let usage = usage_for(&c.to_ascii_lowercase().to_string())
                     .ok_or_else(|| mlua::Error::runtime(format!("символ {c:?} набрать нельзя")))?;
                 let shift = c.is_ascii_uppercase();
                 if shift {
-                    t.st.backend.key(t.id, 0xE1, true).map_err(mlua::Error::runtime)?;
+                    t.send_key(0xE1, true)?;
                 }
-                t.st.backend.key(t.id, usage, true).map_err(mlua::Error::runtime)?;
-                t.st.backend.key(t.id, usage, false).map_err(mlua::Error::runtime)?;
+                t.send_key(usage, true)?;
+                t.send_key(usage, false)?;
                 if shift {
-                    t.st.backend.key(t.id, 0xE1, false).map_err(mlua::Error::runtime)?;
+                    t.send_key(0xE1, false)?;
                 }
             }
             Ok(())
-        });
-        // Вставить текст (любой) в поле с курсором через приложение pc-dock (возможность 13 TEXT_INPUT), без набора по
-        // клавише; возвращает способ: "paste", "set_text" или "clipboard" (буфер обмена + Ctrl+V).
-        methods.add_method("paste", |_, t, text: mlua::String| {
-            let text = text.to_str()?.to_string();
-            t.st.check_alive()?;
-            t.text_input(&text)
         });
         methods.add_method("scroll", |_, t, ticks: f32| {
             t.st.check_alive()?;
@@ -934,7 +983,7 @@ impl UserData for PhoneHandle {
             wait_target(t, &target, timeout.unwrap_or(10.0), true).map(|(ok, _)| ok)
         });
         methods.add_method("tap_on", |lua, t, (target, o): (Value, Option<Table>)| {
-            let timeout = opt_secs(&o, "timeout", 0.0).as_secs_f64();
+            let timeout = opt_secs(&o, "timeout", 0.0)?.as_secs_f64();
             let (ok, els) = wait_target(t, &target, timeout, false)?;
             if !ok {
                 return Ok(Value::Nil);
@@ -955,7 +1004,39 @@ impl UserData for PhoneHandle {
             let r = device_json(t, json!({"op": "UiAt", "x": x, "y": y}))?;
             json_to_lua(lua, &r["element"])
         });
-        methods.add_method("network", |lua, t, ()| device_call(lua, t, json!({"op": "NetworkInfo"})));
+        methods.add_method("network", |lua, t, timeout: Option<f64>| {
+            let mut request = json!({"op": "NetworkInfo"});
+            if let Some(secs) = timeout {
+                request["pcdock_timeout_ms"] = json!(duration(secs)?.as_millis() as u64);
+            }
+            device_call(lua, t, request)
+        });
+        methods.add_method("mobile_network", |lua, t, timeout: Option<f64>| {
+            let saved = t.st.network_restore.lock().unwrap().get(&(t.id, "mobile_data".into())).cloned();
+            let subscription = saved.as_ref().and_then(|saved| saved["scope"].as_str())
+                .and_then(|id| id.parse::<i32>().ok())
+                .ok_or_else(|| mlua::Error::runtime("не известна исходная SIM-карта"))?;
+            let timeout = duration(timeout.unwrap_or(60.0))?.min(Duration::from_secs(60));
+            device_call(lua, t, json!({"op": "MobileNetworkInfo", "subscription": subscription,
+                "url": t.st.check_url, "pcdock_timeout_ms": timeout.as_millis() as u64}))
+        });
+        methods.add_method("with_network_setting", |_, t, (setting, body): (String, Function)| {
+            let key = (t.id, setting.clone());
+            if t.st.network_restore.lock().unwrap().contains_key(&key) {
+                return Err(mlua::Error::runtime("сетевая настройка уже меняется"));
+            }
+            let snapshot = device_json(t, json!({"op": "GetRunSetting", "setting": setting}))?;
+            let enabled = snapshot["previous_enabled"].as_bool().ok_or_else(|| {
+                mlua::Error::runtime("исходное состояние сети неизвестно")
+            })?;
+            let request = json!({"op": "RestoreRunSetting", "setting": setting,
+                                 "previous": snapshot["previous_setting"], "enabled": enabled, "scope": snapshot["scope"]});
+            (t.st.journal_setting)(t.id, &request).map_err(mlua::Error::runtime)?;
+            t.st.network_restore.lock().unwrap().insert(key, request);
+            let result = body.call::<mlua::MultiValue>(());
+            let restored = t.st.restore_network(t.id, &setting).map_err(mlua::Error::runtime);
+            result.and_then(|values| restored.map(|()| values))
+        });
         methods.add_method("airplane", |_, t, on: bool| {
             device_json(t, json!({"op": "SetAirplaneMode", "on": on})).map(|_| ())
         });
@@ -1012,7 +1093,16 @@ impl UserData for PhoneHandle {
             Ok(r["text"].as_str().unwrap_or("").to_string())
         });
         methods.add_method("mobile_data", |_, t, on: bool| {
-            device_json(t, json!({"op": "SetMobileData", "on": on})).map(|_| ())
+            let saved = t.st.network_restore.lock().unwrap().get(&(t.id, "mobile_data".into())).cloned();
+            let request = if let Some(saved) = saved {
+                let subscription = saved["scope"].as_str().and_then(|id| id.parse::<i32>().ok())
+                    .filter(|id| (0..i32::MAX).contains(id))
+                    .ok_or_else(|| mlua::Error::runtime("демон не вернул идентификатор исходной SIM-карты"))?;
+                json!({"op": "SetMobileDataScoped", "subscription": subscription, "on": on})
+            } else {
+                json!({"op": "SetMobileData", "on": on})
+            };
+            device_json(t, request).map(|_| ())
         });
         methods.add_method("stay_awake", |lua, t, on: bool| {
             device_call(lua, t, json!({"op": "StayAwake", "on": on}))
@@ -1049,9 +1139,13 @@ impl UserData for PhoneHandle {
         });
         methods
             .add_method("wifi", |lua, t, on: bool| device_call(lua, t, json!({"op": "SetWifi", "on": on})));
-        methods.add_method("public_ip", |_, t, url: Option<String>| {
+        methods.add_method("public_ip", |_, t, (url, timeout): (Option<String>, Option<f64>)| {
             let url = url.or_else(|| t.st.check_url.clone());
-            let r = device_json(t, json!({"op": "PublicIp", "url": url}))?;
+            let mut request = json!({"op": "PublicIp", "url": url});
+            if let Some(secs) = timeout {
+                request["pcdock_timeout_ms"] = json!(duration(secs)?.as_millis() as u64);
+            }
+            let r = device_json(t, request)?;
             Ok(r["ip"].as_str().unwrap_or("").to_string())
         });
         methods.add_method("screen", |lua, t, ()| device_call(lua, t, json!({"op": "ScreenState"})));
@@ -1076,7 +1170,7 @@ impl UserData for PhoneHandle {
         methods.add_method("push", |lua, t, (dest, data, o): (String, mlua::String, Option<Table>)| {
             t.st.check_alive()?;
             let media = o.as_ref().and_then(|t| t.get::<Option<bool>>("media").ok().flatten()).unwrap_or(false);
-            t.st.backend.file_put(t.id, &dest, &data.as_bytes(), media).map_err(mlua::Error::runtime)?;
+            t.st.backend.file_put_until(t.id, &dest, &data.as_bytes(), media, &|| t.st.check_alive().is_err()).map_err(mlua::Error::runtime)?;
             t.st.emit("log", json!({"test": *t.st.current.lock().unwrap(), "level": "debug", "text": format!("файл записан: {dest} ({} байт)", data.as_bytes().len())}));
             let _ = lua;
             Ok(())
@@ -1085,7 +1179,7 @@ impl UserData for PhoneHandle {
             t.st.check_alive()?;
             let data =
                 t.st.backend
-                    .file_get(t.id, &src, max.unwrap_or(16 * 1024 * 1024))
+                    .file_get_until(t.id, &src, max.unwrap_or(16 * 1024 * 1024), &|| t.st.check_alive().is_err())
                     .map_err(mlua::Error::runtime)?;
             lua.create_string(&data)
         });
@@ -1102,119 +1196,10 @@ impl UserData for PhoneHandle {
             t.st.check_alive()?;
             t.st.backend.file_delete(t.id, &path).map_err(mlua::Error::runtime)
         });
-        // Приложение на телефоне (нужно приложение pc-dock с возможностями 6–12).
-        // Открыть приложение по пакету; возвращает итог телефона: "ok", "not_installed", "blocked_bal", "error …".
-        methods.add_method("launch", |_, t, (pkg, o): (String, Option<Table>)| {
-            let r = t.app(json!({"op": "AppLaunch", "package": pkg}), opt_secs(&o, "timeout", 10.0))?;
-            t.st.emit("log", json!({"test": *t.st.current.lock().unwrap(), "level": "debug", "text": format!("открыть {pkg}: {r}")}));
-            Ok(r)
-        });
-        // Приложения с главным экраном: таблица из ответа телефона.
-        methods.add_method("apps", |lua, t, ()| {
-            let r = t.app(json!({"op": "AppListApps"}), Duration::from_secs(15))?;
-            reply_value(lua, &r)
-        });
-        // Пакет на переднем плане или nil.
-        methods.add_method("foreground", |_, t, ()| Ok(t.st.backend.foreground(t.id)));
-        // Элементы экрана как XML uiautomator.
-        methods.add_method("ui", |_, t, ()| Ok(t.ui_nodes()?.0));
-        // Найти элемент: `p:find("Войти")`, `p:find({id = "login"}, {timeout = 5})` → таблица {text, id, x, y, …} или nil.
-        methods.add_method("find", |lua, t, (sel, o): (Value, Option<Table>)| {
-            let sel = selector(&sel)?;
-            match t.wait_node(&sel, opt_secs(&o, "timeout", 0.0))? {
-                Some((n, size)) => Ok(Some(node_table(lua, &n, size)?)),
-                None => Ok(None),
-            }
-        });
-        // Ждёт появления элемента; true/false по сроку (по умолчанию 10 с).
-        methods.add_method("wait_for", |_, t, (sel, timeout): (Value, Option<f64>)| {
-            let sel = selector(&sel)?;
-            Ok(t.wait_node(&sel, Duration::from_secs_f64(timeout.unwrap_or(10.0)))?.is_some())
-        });
-        // Нажать на элемент (ждёт его до `timeout`, по умолчанию 10 с); нет элемента — ошибка.
-        methods.add_method("tap_on", |_, t, (sel, o): (Value, Option<Table>)| {
-            let sel = selector(&sel)?;
-            let Some((n, size)) = t.wait_node(&sel, opt_secs(&o, "timeout", 10.0))? else {
-                return Err(mlua::Error::runtime(format!("элемент не найден: {}", sel.describe())));
-            };
-            let (cx, cy) = n.center();
-            let (x, y) = (cx / size.0 as f32, cy / size.1 as f32);
-            t.touch(0, x, y, &o)?;
-            t.st.sleep(opt_secs(&o, "hold", TAP_HOLD))?;
-            t.touch(2, x, y, &o)
-        });
-        // Причины завершения приложения после `since_ms` (мс Unix): таблица или строка ("unsupported"…).
-        methods.add_method("exit_info", |lua, t, (pkg, since): (String, Option<u64>)| {
-            let r = t.app(
-                json!({"op": "AppExitInfo", "package": pkg, "since_ms": since.unwrap_or(0)}),
-                Duration::from_secs(10),
-            )?;
-            reply_value(lua, &r)
-        });
-        // Внешний IP телефона: HTTPS GET по его сети; таблица {body, code, network, …} или строка-ошибка.
-        methods.add_method("ip", |lua, t, url: String| {
-            let r = t.app(json!({"op": "IpCheck", "url": url}), Duration::from_secs(30))?;
-            reply_value(lua, &r)
-        });
-        // HTTP-запрос к устройству локальной Wi-Fi-сети телефона (админка роутера и т.п.), через Wi-Fi телефона:
-        // `p:http{method = "POST", url = "http://192.168.1.1/…", headers = {…}, body = "…", timeout = 10}` →
-        // `{ok, code, body, headers, ms}` (любой код HTTP — ok = true) или `{ok = false, error}`.
-        methods.add_method("http", |lua, t, o: Table| {
-            let method =
-                o.get::<Option<String>>("method")?.unwrap_or_else(|| "GET".into()).to_ascii_uppercase();
-            let url: String =
-                o.get::<Option<String>>("url")?.ok_or_else(|| mlua::Error::runtime("p:http: нужен url"))?;
-            let mut headers = serde_json::Map::new();
-            if let Some(h) = o.get::<Option<Table>>("headers")? {
-                for pair in h.pairs::<String, String>() {
-                    let (k, v) = pair?;
-                    headers.insert(k, Json::String(v));
-                }
-            }
-            let body = o
-                .get::<Option<mlua::String>>("body")?
-                .map(|b| String::from_utf8_lossy(&b.as_bytes()).into_owned())
-                .unwrap_or_default();
-            let timeout = o.get::<Option<f64>>("timeout")?.unwrap_or(10.0).clamp(0.001, 30.0);
-            let timeout_ms = (timeout * 1000.0).round() as u32;
-            let r = t.app(
-                json!({"op": "HttpLocal", "method": method, "url": url, "headers": headers, "body": body,
-                       "timeout_ms": timeout_ms}),
-                Duration::from_millis(timeout_ms as u64) * 2 + Duration::from_secs(5),
-            )?;
-            http_reply(lua, &r)
-        });
-        // Включить (`true`) или выключить (`false`) Wi-Fi телефона через приложение pc-dock (возможность 14).
-        // Не вышло (ответ `{ok = false, error}` или Wi-Fi не в нужном состоянии) — ошибка Lua с понятным текстом и кодом
-        // (тест падает, а не проходит молча). `{soft = true}` — вернуть таблицу `{ok, enabled, method, error, ms}`.
-        // Плитки нет в шторке (`tile_not_found`: MIUI «Центр управления» открывает не ту шторку) — один раз открыть
-        // правую шторку жестом от правого верхнего угла и повторить (`{retry = false}` — не повторять).
-        methods.add_method("wifi", |lua, t, (on, o): (bool, Option<Table>)| {
-            let flag = |k: &str, d: bool| o.as_ref().and_then(|t| t.get::<Option<bool>>(k).ok().flatten()).unwrap_or(d);
-            let ask = || t.app(json!({"op": "AppSetWifi", "on": on}), Duration::from_secs(30));
-            let mut r = answer_object(&ask()?);
-            if r["error"] == "tile_not_found" && flag("retry", true) {
-                t.st.emit("log", json!({"test": *t.st.current.lock().unwrap(), "level": "info",
-                    "text": "Wi-Fi: плитки нет в шторке — открываю шторку от правого верхнего угла и пробую снова"}));
-                let none = None;
-                t.touch(0, 0.9, 0.005, &none)?;
-                for i in 1..=10 {
-                    t.st.sleep(Duration::from_millis(30))?;
-                    t.touch(1, 0.9, 0.005 + 0.6 * i as f32 / 10.0, &none)?;
-                }
-                t.touch(2, 0.9, 0.605, &none)?;
-                t.st.sleep(Duration::from_millis(900))?;
-                r = answer_object(&ask()?);
-            }
-            if !flag("soft", false) {
-                wifi_check(&r, on).map_err(mlua::Error::runtime)?;
-            }
-            reply_table(lua, &r)
-        });
         // Последний кадр экрана; `{fresh = true}` — дождаться нового, `{timeout = N}` — срок ожидания.
-        methods.add_method("frame", |_, t, o: Option<Table>| {
+        methods.add_method("frame", |lua, t, o: Option<Table>| {
             t.st.acquire(t.id)?;
-            let timeout = opt_secs(&o, "timeout", 5.0);
+            let timeout = opt_secs(&o, "timeout", 5.0)?;
             let fresh =
                 o.as_ref().and_then(|t| t.get::<Option<bool>>("fresh").ok().flatten()).unwrap_or(false);
             let after = if fresh { t.st.backend.latest_frame(t.id).map(|f| f.seq) } else { None };
@@ -1223,7 +1208,7 @@ impl UserData for PhoneHandle {
                 t.st.check_alive()?;
                 let slice = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
                 if let Some(f) = t.st.backend.wait_frame(t.id, after, slice) {
-                    return Ok(Some(FrameHandle { f, phone: t.id, st: t.st.clone() }));
+                    return FrameHandle::new(lua, f, t).map(Some);
                 }
                 if Instant::now() >= end {
                     return Ok(None);
@@ -1231,20 +1216,37 @@ impl UserData for PhoneHandle {
             }
         });
         // Ждёт, пока картинка не изменится относительно текущей; возвращает новый кадр или nil по сроку.
-        methods.add_method("wait_change", |_, t, timeout: Option<f64>| {
+        methods.add_method("wait_change", |lua, t, (timeout, region): (Option<f64>, Option<Table>)| {
+            let region = match region {
+                Some(region) => Region::new(
+                    region.get("x")?,
+                    region.get("y")?,
+                    region.get("width")?,
+                    region.get("height")?,
+                )
+                .ok_or_else(|| {
+                    mlua::Error::runtime("region: x, y, width, height должны задавать область в долях экрана")
+                })?,
+                None => Region::default(),
+            };
             t.st.acquire(t.id)?;
-            let end = Instant::now() + Duration::from_secs_f64(timeout.unwrap_or(5.0));
-            let Some(first) = t.st.backend.wait_frame(t.id, None, Duration::from_secs(5)) else {
+            let timeout =
+                Duration::try_from_secs_f64(timeout.unwrap_or(5.0)).map_err(mlua::Error::external)?;
+            let end = Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| mlua::Error::runtime("слишком большой таймаут"))?;
+            let Some(first) = t.st.backend.wait_frame(t.id, None, timeout.min(Duration::from_secs(5))) else {
                 return Ok(None);
             };
-            let (mut seq, hash) = (first.seq, first.hash);
+            let mut seq = first.seq;
+            let fingerprint = Fingerprint::from_jpeg(&first.jpeg, region);
             loop {
                 t.st.check_alive()?;
                 let slice = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
                 if let Some(f) = t.st.backend.wait_frame(t.id, Some(seq), slice) {
                     seq = f.seq;
-                    if f.hash != hash {
-                        return Ok(Some(FrameHandle { f, phone: t.id, st: t.st.clone() }));
+                    if Fingerprint::from_jpeg(&f.jpeg, region).changed(&fingerprint) {
+                        return FrameHandle::new(lua, f, t).map(Some);
                     }
                 }
                 if Instant::now() >= end {
@@ -1264,13 +1266,27 @@ struct Hooks {
     after: Vec<RegistryKey>,
 }
 
+const MAX_TESTS: usize = 512;
+const MAX_TEST_NAME_BYTES: usize = 256;
+const MAX_HOOKS: usize = 64;
+
 fn args_to_string(lua: &Lua, args: MultiValue) -> mlua::Result<String> {
     let tostring: Function = lua.globals().get("tostring")?;
-    let mut parts = Vec::new();
-    for a in args {
-        parts.push(tostring.call::<String>(a)?);
+    let mut text = String::new();
+    for (i, a) in args.into_iter().enumerate() {
+        let part = tostring.call::<mlua::String>(a)?;
+        let bytes = part.as_bytes();
+        if i != 0 {
+            text.push(' ');
+        }
+        let remaining = (8_usize * 1024).saturating_sub(text.len());
+        text.push_str(&String::from_utf8_lossy(&bytes[..bytes.len().min(remaining)]));
+        if bytes.len() > remaining {
+            text.push('…');
+            break;
+        }
     }
-    Ok(parts.join(" "))
+    Ok(text)
 }
 
 fn json_to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
@@ -1308,7 +1324,7 @@ fn checks(lua: &Lua, st: &Arc<State>, mode: &'static str) -> mlua::Result<Table>
     t.set(
         "eq",
         lua.create_function(move |_, (a, b, m): (Value, Value, Option<String>)| {
-            let ok = equal(&a, &b, 0);
+            let ok = equal(&a, &b, &mut BTreeSet::new(), 0)?;
             s.record(
                 mode,
                 "eq",
@@ -1323,7 +1339,7 @@ fn checks(lua: &Lua, st: &Arc<State>, mode: &'static str) -> mlua::Result<Table>
     t.set(
         "ne",
         lua.create_function(move |_, (a, b, m): (Value, Value, Option<String>)| {
-            let ok = !equal(&a, &b, 0);
+            let ok = !equal(&a, &b, &mut BTreeSet::new(), 0)?;
             s.record(
                 mode,
                 "ne",
@@ -1420,25 +1436,31 @@ pub fn run_script(
     sink: Arc<dyn Sink>,
     stop: Arc<AtomicBool>,
 ) -> Report {
-    run_script_ex(source, script_name, cfg, backend, sink, stop, Arc::new(Mutex::new(None)))
+    let pinned = backend.clone();
+    let restore = Arc::new(move |phone, request| pinned.device(phone, request).map(|_| ()));
+    let report = run_script_with_cleanup(source, script_name, cfg, backend, sink.clone(), stop, Ok(()), Arc::new(|_, _| Ok(())), restore, |_| {});
+    sink.emit("run_end", report.to_json());
+    report
 }
 
-/// [run_script] с причиной прерывания от хоста (`abort`, op `Fail`): прогон заканчивается ошибкой с этим текстом.
-pub fn run_script_ex(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_script_with_cleanup(
     source: &str,
     script_name: &str,
     cfg: &RunConfig,
     backend: Arc<dyn Backend>,
     sink: Arc<dyn Sink>,
     stop: Arc<AtomicBool>,
-    abort: Arc<Mutex<Option<String>>>,
+    setup: Result<(), String>,
+    journal_setting: JournalSetting,
+    restore_setting: RestoreSetting,
+    cleanup: impl FnOnce(&mut Vec<String>),
 ) -> Report {
     let started = Instant::now();
     let st = Arc::new(State {
         sink: sink.clone(),
         backend,
         stop: stop.clone(),
-        abort,
         phones: cfg.phones.clone(),
         artifacts: cfg.artifacts.clone(),
         started,
@@ -1448,44 +1470,58 @@ pub fn run_script_ex(
         failed: Mutex::new(0),
         fatal: AtomicBool::new(false),
         failure_shots: Mutex::new(0),
+        frame_limit: cfg.lua_memory_limit,
+        uncertain_device_operation: Mutex::default(),
+        frame_budget: Mutex::default(),
+        artifact_budget: Mutex::new((0, 0)),
         acquired: Mutex::new(Vec::new()),
+        held_input: Mutex::new(HeldInput::default()),
+        network_restore: Mutex::new(BTreeMap::new()),
+        journal_setting,
+        restore_setting,
         human: AtomicBool::new(false),
         check_url: cfg.check_url.clone(),
     });
     sink.emit("run_start", json!({"script": script_name, "phones": cfg.phones, "args": cfg.args}));
 
     let mut results: Vec<TestResult> = Vec::new();
-    let outcome = execute(source, script_name, cfg, &st, &mut results);
-    // Телефоны отпускаются: подписка на кадры снимается, видео на телефоне выключается, если смотреть больше некому.
-    for id in st.acquired.lock().unwrap().drain(..) {
-        st.backend.release(id);
+    let mut top_level = None;
+    let outcome: Result<bool, String> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        setup?;
+        st.check_alive().map_err(|e| e.to_string())?;
+        let registered = execute(source, script_name, cfg, &st, &mut top_level, &mut results)?;
+        st.check_alive().map_err(|e| e.to_string())?;
+        Ok(registered)
+    })).unwrap_or_else(|_| Err("поток прогона аварийно завершился".into()));
+    let mut cleanup_errors = st.cleanup();
+    cleanup(&mut cleanup_errors);
+    for error in &cleanup_errors {
+        sink.emit("log", json!({"level": "error", "text": error}));
     }
-    let was_stopped = st.stop.load(Ordering::SeqCst);
-    let error = outcome.as_ref().err().cloned();
-    if let Some(e) = &error {
-        if !(was_stopped || e.contains("остановлен")) {
-            sink.emit("log", json!({"test": script_name, "level": "error", "text": e}));
-        }
-    }
-    let status = match outcome {
-        Err(e) if was_stopped || e.contains("остановлен") => "stopped",
-        Err(e) if e.contains("вышло время") => "error",
-        Err(_) => "error",
-        Ok(()) if results.iter().any(|t| t.status == "error") => "error",
-        Ok(()) if results.iter().any(|t| t.status == "failed") => "failed",
-        Ok(()) if results.iter().any(|t| t.status == "stopped") => "stopped",
-        Ok(()) => "passed",
+    let includes = |status: &str| top_level.iter().chain(results.iter()).any(|t| t.status == status);
+    let status = if st.stop.load(Ordering::SeqCst) || includes("stopped") {
+        "stopped"
+    } else if outcome.is_err() || !cleanup_errors.is_empty() || includes("error") {
+        "error"
+    } else if includes("failed") {
+        "failed"
+    } else if outcome == Ok(true) {
+        "passed"
+    } else {
+        "ok"
     };
+    let mut errors: Vec<_> = outcome.err().into_iter().collect();
+    errors.extend(cleanup_errors);
     let report = Report {
         status: status.to_string(),
         tests: results,
+        top_level,
+        error: (!errors.is_empty()).then(|| errors.join("\n")),
         duration_ms: started.elapsed().as_millis() as u64,
-        error,
     };
     if let Some(f) = &cfg.finalizer {
         f(&sink);
     }
-    sink.emit("run_end", report.to_json());
     report
 }
 
@@ -1494,44 +1530,43 @@ fn execute(
     script_name: &str,
     cfg: &RunConfig,
     st: &Arc<State>,
+    top_level: &mut Option<TestResult>,
     results: &mut Vec<TestResult>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let lua = Lua::new_with(
         StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
         LuaOptions::new(),
     )
     .map_err(|e| e.to_string())?;
+    lua.set_memory_limit(cfg.lua_memory_limit).map_err(|e| e.to_string())?;
     {
-        let stop = st.stop.clone();
-        let deadline = st.deadline;
-        lua.set_hook(HookTriggers::new().every_nth_instruction(1000), move |_lua, _dbg| {
-            if stop.load(Ordering::SeqCst) {
-                return Err(mlua::Error::runtime("прогон остановлен"));
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(mlua::Error::runtime("вышло время прогона"));
-            }
+        let state = st.clone();
+        lua.set_global_hook(HookTriggers::new().every_nth_instruction(1000), move |_lua, _dbg| {
+            state.check_alive()?;
             Ok(VmState::Continue)
-        });
+        })
+        .map_err(|e| e.to_string())?;
     }
     let hooks = Rc::new(RefCell::new(Hooks { tests: Vec::new(), before: Vec::new(), after: Vec::new() }));
     install(&lua, st, cfg, &hooks).map_err(|e| e.to_string())?;
 
-    // Верхний уровень сценария. Пока нет зарегистрированных тестов, его проверки относятся к тесту «имя сценария».
     *st.current.lock().unwrap() = script_name.to_string();
     let t0 = Instant::now();
     let top = lua.load(source).set_name(format!("={script_name}")).exec();
     let registered = !hooks.borrow().tests.is_empty();
-    if !registered {
-        // Сценарий без `test`: сам сценарий — один тест.
-        let (name, r) = finish_test(st, script_name, t0, top.map_err(|e| e.to_string()));
-        st.sink.emit("test_start", json!({"test": name}));
-        emit_end(st, &r);
-        results.push(r);
-        return Ok(());
+    let fatal = top.is_err();
+    let mut result = finish_test(st, script_name, t0, top.map_err(|e| e.to_string()));
+    if result.status == "passed" {
+        result.status = "ok".into();
     }
-    if let Err(e) = top {
-        return Err(format!("ошибка в сценарии: {e}"));
+    *top_level = Some(result);
+    if let Some(only) = &cfg.only {
+        if only.is_empty() || only.iter().any(|name| !hooks.borrow().tests.iter().any(|(test, _)| test == name)) {
+            return Err("фильтр tests пуст или содержит неизвестный тест".into());
+        }
+    }
+    if fatal || !registered {
+        return Ok(registered);
     }
 
     let tests: Vec<String> = hooks.borrow().tests.iter().map(|(n, _)| n.clone()).collect();
@@ -1542,9 +1577,6 @@ fn execute(
         if st.stop.load(Ordering::SeqCst) {
             return Err("прогон остановлен".into());
         }
-        if let Some(why) = st.abort.lock().unwrap().clone() {
-            return Err(why);
-        }
         *st.current.lock().unwrap() = name.clone();
         *st.passed.lock().unwrap() = 0;
         *st.failed.lock().unwrap() = 0;
@@ -1552,7 +1584,7 @@ fn execute(
         st.sink.emit("test_start", json!({"test": name}));
         let t0 = Instant::now();
         let outcome = run_test(&lua, &hooks, index);
-        let (_, r) = finish_test(st, name, t0, outcome.map_err(|e| e.to_string()));
+        let r = finish_test(st, name, t0, outcome.map_err(|e| e.to_string()));
         emit_end(st, &r);
         let halted = r.status == "stopped";
         results.push(r);
@@ -1560,7 +1592,7 @@ fn execute(
             return Err("прогон остановлен".into());
         }
     }
-    Ok(())
+    Ok(registered)
 }
 
 fn run_test(lua: &Lua, hooks: &Rc<RefCell<Hooks>>, index: usize) -> mlua::Result<()> {
@@ -1593,12 +1625,7 @@ fn run_test(lua: &Lua, hooks: &Rc<RefCell<Hooks>>, index: usize) -> mlua::Result
     result
 }
 
-fn finish_test(
-    st: &Arc<State>,
-    name: &str,
-    t0: Instant,
-    outcome: Result<(), String>,
-) -> (String, TestResult) {
+fn finish_test(st: &Arc<State>, name: &str, t0: Instant, outcome: Result<(), String>) -> TestResult {
     let passed = *st.passed.lock().unwrap();
     let failed = *st.failed.lock().unwrap();
     let (status, error) = match outcome {
@@ -1610,17 +1637,14 @@ fn finish_test(
         }
         Err(e) => ("error", Some(e)),
     };
-    (
-        name.to_string(),
-        TestResult {
-            name: name.to_string(),
-            status: status.to_string(),
-            duration_ms: t0.elapsed().as_millis() as u64,
-            asserts_passed: passed,
-            asserts_failed: failed,
-            error,
-        },
-    )
+    TestResult {
+        name: name.to_string(),
+        status: status.to_string(),
+        duration_ms: t0.elapsed().as_millis() as u64,
+        asserts_passed: passed,
+        asserts_failed: failed,
+        error,
+    }
 }
 
 fn emit_end(st: &Arc<State>, r: &TestResult) {
@@ -1646,7 +1670,11 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     g.set(
         "test",
         lua.create_function(move |lua, (name, f): (String, Function)| {
-            h.borrow_mut().tests.push((name, lua.create_registry_value(f)?));
+            let mut h = h.borrow_mut();
+            if h.tests.len() >= MAX_TESTS || name.len() > MAX_TEST_NAME_BYTES {
+                return Err(mlua::Error::runtime("превышен предел числа тестов или длины имени"));
+            }
+            h.tests.push((name, lua.create_registry_value(f)?));
             Ok(())
         })?,
     )?;
@@ -1654,7 +1682,11 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     g.set(
         "before_each",
         lua.create_function(move |lua, f: Function| {
-            h.borrow_mut().before.push(lua.create_registry_value(f)?);
+            let mut h = h.borrow_mut();
+            if h.before.len() >= MAX_HOOKS {
+                return Err(mlua::Error::runtime("превышен предел обработчиков before_each"));
+            }
+            h.before.push(lua.create_registry_value(f)?);
             Ok(())
         })?,
     )?;
@@ -1662,7 +1694,11 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     g.set(
         "after_each",
         lua.create_function(move |lua, f: Function| {
-            h.borrow_mut().after.push(lua.create_registry_value(f)?);
+            let mut h = h.borrow_mut();
+            if h.after.len() >= MAX_HOOKS {
+                return Err(mlua::Error::runtime("превышен предел обработчиков after_each"));
+            }
+            h.after.push(lua.create_registry_value(f)?);
             Ok(())
         })?,
     )?;
@@ -1684,7 +1720,7 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
             )
         })?,
     )?;
-    assert_t.set_metatable(Some(meta));
+    assert_t.set_metatable(Some(meta))?;
     g.set("assert", assert_t)?;
     g.set("expect", checks(lua, st, "expect")?)?;
     let s = st.clone();
@@ -1719,7 +1755,7 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     let s = st.clone();
     g.set(
         "sleep",
-        lua.create_function(move |_, secs: f64| s.sleep(Duration::from_secs_f64(secs.max(0.0))))?,
+        lua.create_function(move |_, secs: f64| s.sleep(duration(secs)?))?,
     )?;
     let s = st.clone();
     g.set("now", lua.create_function(move |_, ()| Ok(s.started.elapsed().as_secs_f64()))?)?;
@@ -1727,18 +1763,21 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     g.set(
         "wait_until",
         lua.create_function(move |_, (f, timeout, interval): (Function, Option<f64>, Option<f64>)| {
-            let end = Instant::now() + Duration::from_secs_f64(timeout.unwrap_or(5.0));
-            let every = Duration::from_secs_f64(interval.unwrap_or(0.1).max(0.01));
+            let end = Instant::now() + duration(timeout.unwrap_or(5.0))?;
+            let every = duration(interval.unwrap_or(0.1))?.max(Duration::from_millis(10));
             loop {
                 s.check_alive()?;
                 let v: Value = f.call(())?;
                 if truthy(&v) {
-                    return Ok(true);
+                    return Ok(Instant::now() <= end);
                 }
                 if Instant::now() >= end {
                     return Ok(false);
                 }
-                s.sleep(every)?;
+                s.sleep(every.min(end.saturating_duration_since(Instant::now())))?;
+                if Instant::now() >= end {
+                    return Ok(false);
+                }
             }
         })?,
     )?;
@@ -1765,6 +1804,14 @@ fn install(lua: &Lua, st: &Arc<State>, cfg: &RunConfig, hooks: &Rc<RefCell<Hooks
     )?;
     // Стандартная библиотека сценариев (retry, find_any, tap_any, human_tap, net_restart, ...).
     lua.load(include_str!("std.lua")).set_name("std.lua").exec()?;
+    let state = st.clone();
+    let on_failure = lua.create_function(move |_, id: Option<u32>| {
+        if let Some(id) = id.filter(|id| state.phones.contains(id)) {
+            state.capture_failure(&[id], "verb", true);
+        }
+        Ok(())
+    })?;
+    lua.load(include_str!("verbs.lua")).set_name("verbs.lua").call::<()>(on_failure)?;
     Ok(())
 }
 
@@ -1783,16 +1830,13 @@ mod tests {
         seq: AtomicU64,
         state: Mutex<String>,
         files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
-        /// Размер экрана телефона от демона и свой ответ на `UiDump` (иначе — экран с кнопкой «Войти»).
-        screen: Mutex<Option<(u32, u32)>>,
-        ui: Mutex<Option<String>>,
+        panic_on_device: AtomicBool,
     }
 
     impl Fake {
         fn new() -> Arc<Self> {
             let f = Arc::new(Self::default());
             *f.state.lock().unwrap() = "ready".into();
-            *f.screen.lock().unwrap() = Some((720, 1640));
             f
         }
 
@@ -1813,7 +1857,7 @@ mod tests {
                 id: 1,
                 state: self.state.lock().unwrap().clone(),
                 serial: Some("SER1".into()),
-                screen: *self.screen.lock().unwrap(),
+                screen: Some((720, 1640)),
                 ..Default::default()
             }]
         }
@@ -1877,44 +1921,8 @@ mod tests {
             self.files.lock().unwrap().remove(path);
             Ok(())
         }
-        fn app(&self, phone: u32, req: Json, _timeout: Duration) -> Result<String, String> {
-            self.log.lock().unwrap().push(format!("app {phone} {req}"));
-            Ok(match req["op"].as_str() {
-                Some("AppLaunch") => "ok".into(),
-                Some("AppListApps") => r#"[{"package":"com.app","label":"App"}]"#.into(),
-                Some("AppUiDump") if self.ui.lock().unwrap().is_some() => self.ui.lock().unwrap().clone().unwrap(),
-                Some("AppUiDump") => concat!(
-                    r#"xml <hierarchy rotation="0"><node text="" class="android.widget.FrameLayout" bounds="[0,0][1000,2000]">"#,
-                    r#"<node text="Войти" resource-id="com.app:id/login" class="android.widget.Button" clickable="true" bounds="[100,1000][300,1200]" />"#,
-                    "</node></hierarchy>"
-                )
-                .into(),
-                Some("IpCheck") => r#"{"code":200,"body":"1.2.3.4"}"#.into(),
-                Some("HttpLocal") if req["url"] == "http://192.168.1.1/cgi?1" => {
-                    r#"{"ok":true,"code":401,"body":"[error]0","headers":{"set-cookie":"JSESSIONID=1"},"ms":30}"#.into()
-                }
-                Some("HttpLocal") => "error unsupported".into(),
-                // Wi-Fi вкл — сразу; выкл — сначала «плитки нет» (MIUI), после жеста шторки — получилось
-                Some("AppSetWifi") if req["on"] == true => {
-                    r#"{"ok":true,"enabled":true,"method":"quick_settings","ms":900}"#.into()
-                }
-                Some("AppSetWifi") if self.log.lock().unwrap().iter().any(|l| l.starts_with("touch")) => {
-                    r#"{"ok":true,"enabled":false,"method":"quick_settings","ms":700}"#.into()
-                }
-                Some("AppSetWifi") => r#"{"ok":false,"error":"tile_not_found","enabled":true,"ms":1500}"#.into(),
-                Some("AppTypeText") => match req["text"].as_str().unwrap_or("") {
-                    "старое приложение" => "error unsupported".into(),
-                    t if t.starts_with("буфер") => r#"{"ok":true,"method":"clipboard","reason":"no_service","ms":2}"#.into(),
-                    "сбой" => r#"{"ok":false,"error":"clipboard: SecurityException","ms":1}"#.into(),
-                    _ => r#"{"ok":true,"method":"paste","ms":40}"#.into(),
-                },
-                _ => "unsupported".into(),
-            })
-        }
-        fn foreground(&self, _phone: u32) -> Option<String> {
-            Some("com.app".into())
-        }
         fn device(&self, phone: u32, msg: Json) -> Result<Json, String> {
+            assert!(!self.panic_on_device.load(Ordering::Relaxed), "test backend panic");
             self.log.lock().unwrap().push(format!("device {phone} {msg}"));
             match msg["op"].as_str().unwrap_or("") {
                 "AppInfo" => Ok(json!({"apps": msg["packages"].as_array().unwrap().iter()
@@ -1935,6 +1943,7 @@ mod tests {
                     Ok(json!({"ok": found != gone,
                               "elements": if found { json!([{"text": "Войти", "x": 0.5, "y": 0.6}]) } else { json!([]) }}))
                 }
+                "GetRunSetting" => Ok(json!({"previous_setting": 1, "previous_enabled": true, "scope": "1"})),
                 "NetworkInfo" => Ok(json!({"online": true, "local_ip": "10.0.0.5"})),
                 "StayAwake" => Ok(json!({"previous": "0"})),
                 "InstallApk" => Err("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]".into()),
@@ -1966,6 +1975,7 @@ mod tests {
             args: json!({"level": 3, "name": "x"}),
             only: None,
             timeout: Some(Duration::from_secs(20)),
+            lua_memory_limit: DEFAULT_LUA_MEMORY_LIMIT,
             artifacts: None,
             finalizer: None,
             check_url: None,
@@ -1983,191 +1993,111 @@ mod tests {
     }
 
     #[test]
-    fn wifi_toggle_from_lua() {
+    fn verbs_report_top_level_errors_and_capture_the_screen() {
         let fake = Fake::new();
-        let (r, _sink) = run(
+        fake.push_frame(vec![1, 2, 3]);
+        let (_, dir) = crate::history::create_entry(&std::env::temp_dir(), 'v').unwrap();
+        let mut config = cfg();
+        config.artifacts = Some(dir.clone());
+        let (report, events) = run_with(
             r#"
-            test("wifi", function()
-              local p = phones()[1]
-              local a = p:wifi(true)
-              assert.eq(a.enabled, true)
-              assert.eq(a.method, "quick_settings")
-              assert.contains(tostring(a), '"method":"quick_settings"')
-              -- без повтора жестом: плитки нет — ошибка Lua с кодом и подсказкой, а не таблица
-              local ok, e = pcall(function() return p:wifi(false, {retry = false}) end)
-              assert.falsy(ok)
-              assert.contains(tostring(e), "wifi_failed: tile_not_found")
-              assert.contains(tostring(e), "Старая версия")
-              local s = p:wifi(false, {soft = true, retry = false})
-              assert.falsy(s.ok)
-              assert.eq(s.error, "tile_not_found")
-              -- с повтором: жест от правого верхнего угла, вторая попытка удалась
-              local b = p:wifi(false)
-              assert.eq(b.enabled, false)
-            end)
-            "#,
+            use(1)
+            assert.eq(find("Войти").text, "Войти")
+            assert.truthy(exists("Войти"))
+            click("Войти")
+            type("hello")
+            open("com.have.app")
+            back()
+            home()
+            screenshot("demo")
+            wait("missing", 0)
+        "#,
             &fake,
+            config,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
-        let log = fake.log();
-        assert!(log.iter().any(|l| l.starts_with("touch 1 0 0.90 ")), "{log:?}");
-        assert!(log.iter().any(|l| l.contains(r#""op":"AppSetWifi""#) && l.contains(r#""on":false"#)));
+        let top = report.top_level.unwrap();
+        assert_eq!(report.status, "error");
+        assert!(report.tests.is_empty());
+        assert_eq!(top.asserts_passed, 2);
+        assert!(top.error.unwrap().contains("элемент missing не найден"));
+        assert!(events.of("artifact").iter().any(|event| event["reason"] == "verb"));
+        assert!(dir.join("demo.jpg").exists());
+        assert!(fake.log().iter().any(|line| line == "release 1"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn wifi_failure_fails_the_test() {
-        assert!(wifi_check(&json!({"ok": true, "enabled": true}), false)
-            .unwrap_err()
-            .contains("ok, но Wi-Fi включён"));
-        assert!(wifi_check(&json!({"ok": false, "error": "no_service"}), true)
-            .unwrap_err()
-            .contains("службу"));
-        assert!(wifi_check(&json!({"ok": false, "error": "unsupported"}), true)
-            .unwrap_err()
-            .contains("обновите pc-dock"));
-        assert!(wifi_check(&json!({"ok": true, "enabled": false}), false).is_ok());
+    fn limits_registered_tests_and_log_messages_outside_the_lua_allocator() {
         let fake = Fake::new();
-        let (r, _) =
-            run(r#"test("w", function() local p = phones()[1] p:wifi(false, {retry = false}) end)"#, &fake);
-        assert_eq!(r.status, "error", "{r:?}");
-        assert!(r.tests[0].error.as_deref().unwrap_or("").contains("tile_not_found"), "{r:?}");
+        let (report, events) = run(
+            &format!(
+                "log.info(string.rep('x', 128 * 1024)); for i=1,{} do test('t', function() end) end",
+                MAX_TESTS + 1
+            ),
+            &fake,
+        );
+        assert_eq!(report.status, "error");
+        let log = events.of("log");
+        let text = log[0]["text"].as_str().unwrap();
+        assert!(text.ends_with('…') && text.len() < 9 * 1024);
+        assert!(report.top_level.unwrap().error.unwrap().contains("предел числа тестов"));
     }
 
     #[test]
-    fn type_uses_text_input_for_unicode_and_hid_for_plain_latin() {
+    fn assertions_can_report_cyclic_lua_tables() {
         let fake = Fake::new();
-        let (r, _sink) = run(
-            r#"
-            test("text", function()
-              local p = phones()[1]
-              p:type("ab")
-              p:type("")
-              p:type("Привет 👋 #тест\nстрока")
-              assert.eq(p:paste("plain"), "paste")
-              assert.eq(p:paste("буфер ✨"), "clipboard")
-              local ok, e = pcall(function() p:type("старое приложение") end)
-              assert.falsy(ok)
-              assert.contains(tostring(e), "app_outdated")
-              local ok2, e2 = pcall(function() p:paste("сбой") end)
-              assert.falsy(ok2)
-              assert.contains(tostring(e2), "text_input_failed")
-              assert.contains(tostring(e2), "SecurityException")
-            end)
-            "#,
-            &fake,
-        );
-        assert_eq!(r.status, "passed", "{r:?}");
-        let log = fake.log();
-        let apps: Vec<&String> = log.iter().filter(|l| l.contains(r#""op":"AppTypeText""#)).collect();
-        assert_eq!(apps.len(), 5, "{log:?}");
-        assert!(apps[0].contains(r#""text":"Привет 👋 #тест\nстрока""#), "{apps:?}");
-        assert!(!log.iter().any(|l| l.contains(r#""text":"ab""#)), "латиница — HID, не TEXT_INPUT");
-        // «ab» — HID (a = 0x4, b = 0x5); после ответа «clipboard» — Ctrl+V: Ctrl (0xE0) вниз, V (0x19), Ctrl вверх
-        let keys: Vec<&str> = log.iter().filter(|l| l.starts_with("key")).map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            vec![
-                "key 1 0x4 true",
-                "key 1 0x4 false",
-                "key 1 0x5 true",
-                "key 1 0x5 false",
-                "key 1 0xe0 true",
-                "key 1 0x19 true",
-                "key 1 0x19 false",
-                "key 1 0xe0 false",
-            ]
-        );
+        let (report, events) = run("local t = {}; t.self = t; expect.eq(t, 0)", &fake);
+        assert_eq!(report.status, "failed");
+        assert!(events.of("assert")[0]["actual"].as_str().unwrap().contains("{…}"));
     }
 
     #[test]
-    fn app_requests_and_screen_elements_from_lua() {
+    fn a_run_exceeding_its_memory_limit_leaves_the_engine_usable() {
         let fake = Fake::new();
-        // Окно во весь экран: размер экрана совпадает с корнем дампа
-        *fake.screen.lock().unwrap() = Some((1000, 2000));
-        let (r, _sink) = run(
-            r#"
-            test("app", function()
-              local p = phones()[1]
-              assert.eq(p:launch("com.app"), "ok")
-              assert.eq(p:apps()[1].package, "com.app")
-              assert.eq(p:foreground(), "com.app")
-              assert.eq(p:ip("https://example.com/ip").body, "1.2.3.4")
-              local h = p:http{method = "post", url = "http://192.168.1.1/cgi?1", headers = {Referer = "http://192.168.1.1/"},
-                               body = "[x]", timeout = 5}
-              assert.truthy(h.ok)
-              assert.eq(h.code, 401)
-              assert.eq(h.body, "[error]0")
-              assert.eq(h.headers["set-cookie"], "JSESSIONID=1")
-              local old = p:http{url = "http://192.168.1.1/"}
-              assert.falsy(old.ok)
-              assert.eq(old.error, "unsupported")
-              assert.eq(p:exit_info("com.app", 5), "unsupported")
-              local e = p:find({id = "login"})
-              assert.eq(e.text, "Войти")
-              assert.near(e.x, 0.2, 0.001)
-              assert.near(e.y, 0.55, 0.001)
-              assert.truthy(p:wait_for("войти", 1))
-              assert.falsy(p:find("Нет такого"))
-              p:tap_on("Войти")
-              assert.contains(p:ui(), "hierarchy")
-            end)
-            "#,
-            &fake,
-        );
-        assert_eq!(r.status, "passed", "{r:?}");
-        let log = fake.log().join("\n");
-        assert!(log.contains(r#""op":"AppLaunch""#) && log.contains(r#""package":"com.app""#), "{log}");
-        assert!(
-            log.contains(r#""method":"POST""#)
-                && log.contains(r#""timeout_ms":5000"#)
-                && log.contains(r#""headers":{"Referer":"http://192.168.1.1/"}"#),
-            "{log}"
-        );
-        assert!(log.contains("touch 1 0 0.20 0.55") && log.contains("touch 1 2 0.20 0.55"), "{log}");
+        let mut limits = cfg();
+        limits.lua_memory_limit = 512 * 1024;
+        let (report, _) = run_with("local value = string.rep('x', 1024 * 1024)", &fake, limits);
+        assert_eq!(report.status, "error");
+        assert!(report.top_level.as_ref().unwrap().error.as_deref().unwrap().contains("memory"));
+        let (report, _) = run("assert.eq(1 + 1, 2)", &fake);
+        assert_eq!(report.status, "ok");
     }
 
-    /// Диалог поверх приложения: телефон отдаёт только окно диалога (App Cloner на Galaxy S22, экран 1080×2340).
-    /// Доли считаются от настоящего экрана, а не от границ диалога; без размера экрана — по дампу, как раньше.
     #[test]
-    fn dialog_elements_use_real_screen_size() {
-        let dialog = concat!(
-            r#"xml <hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[54,757][1026,1583]">"#,
-            r#"<node text="Continue" class="android.widget.Button" clickable="true" bounds="[627,1391][954,1535]" />"#,
-            "</node></hierarchy>"
-        );
-        let fake = Fake::new();
-        *fake.screen.lock().unwrap() = Some((1080, 2340));
-        *fake.ui.lock().unwrap() = Some(dialog.into());
-        let (r, _sink) = run(
-            r#"
-            test("dialog", function()
-              local p = phones()[1]
-              local e = p:find("Continue")
-              assert.near(e.x, 790.5 / 1080, 0.0005)
-              assert.near(e.y, 1463 / 2340, 0.0005)
-              p:tap_on("Continue")
-            end)
-            "#,
-            &fake,
-        );
-        assert_eq!(r.status, "passed", "{r:?}");
-        let log = fake.log().join("\n");
-        assert!(log.contains("touch 1 0 0.73 0.63") && log.contains("touch 1 2 0.73 0.63"), "{log}");
+    fn panicking_run_releases_its_phone_and_a_run_without_timeout_uses_the_default() {
+        use crate::runs::{RunOptions, Runs};
+        use crate::store::ScriptStore;
 
+        let (_, root) = crate::history::create_entry(&std::env::temp_dir(), 'p').unwrap();
         let fake = Fake::new();
-        *fake.screen.lock().unwrap() = None;
-        *fake.ui.lock().unwrap() = Some(dialog.into());
-        let (r, _sink) = run(
-            r#"
-            test("dialog", function()
-              local e = phones()[1]:find("Continue")
-              assert.near(e.x, 790.5 / 1026, 0.0005)
-              assert.near(e.y, 1463 / 1583, 0.0005)
-            end)
-            "#,
-            &fake,
-        );
-        assert_eq!(r.status, "passed", "{r:?}");
+        let store = Arc::new(ScriptStore::open(&root).unwrap());
+        let runs = Runs::new_with_limits(
+            &root,
+            store.clone(),
+            fake.clone(),
+            DEFAULT_LUA_MEMORY_LIMIT,
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        let script = store.put(None, "loop", "while true do end").unwrap();
+        fake.panic_on_device.store(true, Ordering::Relaxed);
+        let opts = RunOptions { stay_awake: true, ..Default::default() };
+        let first = runs.start_with(&script.id, Some(vec![1]), json!({}), None, None, opts).unwrap();
+        assert!(runs.wait(&first.id, Duration::from_secs(2)));
+        assert_eq!(runs.report(&first.id).unwrap()["status"], "error");
+        assert!(runs.get(&first.id).is_none());
+
+        fake.panic_on_device.store(false, Ordering::Relaxed);
+        let second = runs.start(&script.id, Some(vec![1]), json!({}), None, None).unwrap();
+        assert!(runs.wait(&second.id, Duration::from_secs(2)));
+        let report = runs.report(&second.id).unwrap();
+        assert_eq!(report["status"], "error");
+        assert!(report["report"]["top_level"]["error"].as_str().unwrap().contains("вышло время"));
+        assert_eq!(runs.list().len(), 2);
+        drop(runs);
+        let opened = Runs::new(&root, store, fake).unwrap();
+        assert_eq!(opened.summary(&second.id).unwrap()["status"], "error");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2224,12 +2154,21 @@ mod tests {
     }
 
     #[test]
-    fn script_without_tests_is_one_test_named_after_the_script() {
+    fn routine_has_no_synthetic_test_and_top_level_assertions_are_counted() {
         let fake = Fake::new();
-        let (r, _) = run("assert.eq(args.level, 3)\nassert.eq(args.name, 'x')", &fake);
-        assert_eq!((r.status.as_str(), r.tests.len(), r.tests[0].name.as_str()), ("passed", 1, "demo"));
+        let (r, events) = run("assert.eq(args.level, 3)\nassert.eq(args.name, 'x')", &fake);
+        assert_eq!(r.status, "ok");
+        assert!(r.tests.is_empty());
+        assert_eq!(r.to_json()["top_level"]["asserts_passed"], 2);
+        assert!(events.of("test_start").is_empty());
         let (r, _) = run("assert.eq(args.level, 4)", &fake);
-        assert_eq!((r.status.as_str(), r.tests[0].status.as_str()), ("failed", "failed"));
+        assert_eq!(r.status, "failed");
+        let (r, _) = run("expect.eq(1, 2); test('check', function() assert(true) end)", &fake);
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.tests[0].status, "passed");
+        let report = r.to_json();
+        assert_eq!(report["asserts_passed"], 1);
+        assert_eq!(report["asserts_failed"], 1);
     }
 
     #[test]
@@ -2251,7 +2190,7 @@ mod tests {
              assert.truthy(string.format('%d', 3) == '3')",
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -2313,6 +2252,18 @@ mod tests {
     }
 
     #[test]
+    fn deadline_applies_inside_a_coroutine() {
+        let mut options = cfg();
+        options.timeout = Some(Duration::from_millis(20));
+        let (report, _) = run_with(
+            "local task = coroutine.wrap(function() local n = 0; for i = 1, 100000000 do n = n + i end end); task()",
+            &Fake::new(), options,
+        );
+        assert_eq!(report.status, "error");
+        assert!(report.top_level.as_ref().and_then(|r| r.error.as_deref()).unwrap().contains("вышло время"));
+    }
+
+    #[test]
     fn targets_and_standard_library_work() {
         assert!(target_json(&Value::Nil).is_err());
         let fake = Fake::new();
@@ -2323,15 +2274,13 @@ mod tests {
             local el = p:find_one("Нет такого|Войти")
             assert.eq(el.text, "Войти")
             assert.eq(p:find_one({text = "Войти"}).y, 0.6)
-            -- p:find в pynelo-ветке: один элемент или nil (find_one); список — p:ui()
-            assert.falsy(p:find("Пусто"))
+            assert.eq(#p:find("Пусто"), 0)
             -- ожидание и нажатие по цели
             assert.truthy(p:wait_for("Войти", 1))
             assert.falsy(p:wait_for("Пусто", 0))
             assert.truthy(p:wait_gone("Пусто", 1))
-            -- p:tap_on в pynelo-ветке: ничего не возвращает, не найдено — ошибка
-            p:tap_on("Войти")
-            assert.falsy((pcall(function() p:tap_on("Пусто", {timeout = 0}) end)))
+            assert.truthy(p:tap_on("Войти"))
+            assert.falsy(p:tap_on("Пусто"))
             -- стандартная библиотека
             local found, idx = find_any(p, {"Пусто", "Войти"})
             assert.eq(idx, 2)
@@ -2347,10 +2296,11 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert!(log.iter().any(|l| l.contains(r#""any""#) && l.contains("Нет такого")));
-        assert!(log.iter().any(|l| l.contains(r#""op":"SetMobileData""#) && l.contains("false")));
+        assert!(log.iter().any(|l| l.contains(r#""op":"SetMobileDataScoped""#)
+            && l.contains(r#""subscription":1"#) && l.contains(r#""on":false"#)));
         assert!(log.iter().any(|l| l.starts_with("touch 1 0 0.50 0.60")), "касание по центру найденного");
     }
 
@@ -2372,7 +2322,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         let touches: Vec<_> = log.iter().filter(|l| l.starts_with("touch")).collect();
         assert_eq!(touches.len(), 4, "{log:?}");
@@ -2405,7 +2355,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert!(log.iter().any(|l| l.contains(r#""op":"ForceStop""#) && l.contains("com.have.app")));
         assert!(log.iter().any(|l| l.contains(r#""keep_data":true"#)));
@@ -2432,7 +2382,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert_eq!(log[0], "touch 1 0 0.50 0.25 p=Some(0.7) s=Some(0.05) f=0");
         assert_eq!(log[1], "touch 1 2 0.50 0.25 p=Some(0.7) s=Some(0.05) f=0");
@@ -2461,11 +2411,14 @@ mod tests {
     fn unknown_phone_and_bad_arguments_are_clear_errors() {
         let fake = Fake::new();
         let (r, _) = run("phone(7)", &fake);
-        assert!(r.tests[0].error.as_ref().unwrap().contains("не выделен"), "{r:?}");
+        assert!(r.top_level.as_ref().unwrap().error.as_ref().unwrap().contains("не выделен"), "{r:?}");
         let (r, _) = run("phones()[1]:key('нет такой')", &fake);
-        assert!(r.tests[0].error.as_ref().unwrap().contains("неизвестная клавиша"), "{r:?}");
+        assert!(
+            r.top_level.as_ref().unwrap().error.as_ref().unwrap().contains("неизвестная клавиша"),
+            "{r:?}"
+        );
         let (r, _) = run("phones()[1]:touch('sideways', 0, 0)", &fake);
-        assert!(r.tests[0].error.as_ref().unwrap().contains("фаза касания"), "{r:?}");
+        assert!(r.top_level.as_ref().unwrap().error.as_ref().unwrap().contains("фаза касания"), "{r:?}");
     }
 
     #[test]
@@ -2495,13 +2448,30 @@ mod tests {
             &fake,
             c,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
         let log = fake.log();
         assert_eq!(log.iter().filter(|l| l.starts_with("acquire")).count(), 1, "подписка берётся один раз");
         assert_eq!(log.last().map(String::as_str), Some("release 1"), "и снимается в конце прогона");
         assert!(dir.join("home.jpg").exists());
         assert_eq!(sink.of("artifact")[0]["name"], "home.jpg");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_writes_are_bounded_per_run() {
+        let fake = Fake::new();
+        fake.push_frame(vec![0xff, 0xd8, 0xff, 0xd9]);
+        let (_, dir) = crate::history::create_entry(&std::env::temp_dir(), 't').unwrap();
+        let mut config = cfg();
+        config.artifacts = Some(dir.clone());
+        let (report, _) = run_with(
+            "local f = phones()[1]:frame(); for i = 1, 257 do f:save(tostring(i)) end",
+            &fake,
+            config,
+        );
+        assert_eq!(report.status, "error");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 256);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2535,7 +2505,7 @@ mod tests {
         let (r, _) =
             run("local f = phones()[1]:wait_change(5)\nassert.truthy(f ~= nil)\nassert.eq(f.seq, 3)", &fake);
         t.join().unwrap();
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -2552,7 +2522,7 @@ mod tests {
             &fake,
         );
         t.join().unwrap();
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -2570,7 +2540,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]
@@ -2590,7 +2560,7 @@ mod tests {
             "#,
             &fake,
         );
-        assert_eq!(r.status, "passed", "{r:?}");
+        assert_eq!(r.status, "ok", "{r:?}");
     }
 
     #[test]

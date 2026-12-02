@@ -10,15 +10,18 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::events::{RunLog, Sink};
+use crate::history::{create_entry, now_ms, History};
 use crate::runs::Runs;
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+const MAX_ACTIVE_CHAINS: usize = 16;
+
+fn summarize_chain(id: &str, v: &Value) -> Value {
+    json!({"chain": id, "name": v["name"], "started": v["started"], "finished": v["finished"], "status": v["status"]})
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +36,7 @@ pub struct Step {
     pub script: String,
     pub args: Value,
     pub phones: Option<Vec<u32>>,
+    pub serials: Vec<String>,
     pub on_fail: OnFail,
     pub retries: u32,
     pub pause: f64,
@@ -49,6 +53,9 @@ pub struct ChainSpec {
 
 /// Разбирает и проверяет описание цепочки.
 pub fn parse_spec(v: &Value) -> Result<ChainSpec, String> {
+    if v.to_string().len() > 256 * 1024 {
+        return Err("описание цепочки превышает 256 КиБ".into());
+    }
     let steps_json =
         v["steps"].as_array().filter(|a| !a.is_empty()).ok_or("steps: нужен непустой список шагов")?;
     if steps_json.len() > 200 {
@@ -68,22 +75,31 @@ pub fn parse_spec(v: &Value) -> Result<ChainSpec, String> {
         if retries > 20 {
             return Err(at("retries: не больше 20"));
         }
-        let phones = s["phones"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect::<Vec<u32>>());
+        let mut serials = Vec::new();
+        let phones = crate::runs::parse_phones(s.get("phones"), Some(&mut serials)).map_err(|error| at(&error))?;
         steps.push(Step {
             script,
             args: if s["args"].is_null() { json!({}) } else { s["args"].clone() },
             phones,
+            serials,
             on_fail,
             retries: retries as u32,
             pause: s["pause"].as_f64().unwrap_or(0.0).clamp(0.0, 86_400.0),
-            timeout: s["timeout"].as_f64().filter(|t| *t > 0.0),
+            timeout: if s["timeout"].is_null() {
+                None
+            } else {
+                Some(s["timeout"].as_f64()
+                    .filter(|t| *t > 0.0 && *t <= crate::runs::MAX_RUN_TIMEOUT.as_secs_f64())
+                    .ok_or_else(|| at("timeout должен быть больше нуля и не больше суток"))?)
+            },
         });
     }
     let rounds = v["rounds"].as_u64().unwrap_or(1);
     if !(1..=10_000).contains(&rounds) {
         return Err("rounds: от 1 до 10000".into());
+    }
+    if rounds * steps.iter().map(|step| u64::from(step.retries) + 1).sum::<u64>() > 10_000 {
+        return Err("цепочка превышает 10000 попыток запуска".into());
     }
     Ok(ChainSpec {
         name: v["name"].as_str().unwrap_or("цепочка").to_string(),
@@ -99,7 +115,7 @@ pub struct Chain {
     pub started_ms: u64,
     pub log: Arc<RunLog>,
     stop: AtomicBool,
-    finished: Mutex<Option<(u64, String)>>,
+    pub(crate) finished: Arc<Mutex<Option<(u64, String)>>>,
     current_run: Mutex<Option<String>>,
 }
 
@@ -122,13 +138,23 @@ pub struct Chains {
     runs: Arc<Runs>,
     chains: Mutex<HashMap<String, Arc<Chain>>>,
     notify: Mutex<Option<Notify>>,
+    history: History,
+    workers: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl Chains {
     pub fn new(data: &std::path::Path, runs: Arc<Runs>) -> Result<Arc<Self>, String> {
         let dir = data.join("chains");
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Arc::new(Self { dir, runs, chains: Mutex::new(HashMap::new()), notify: Mutex::new(None) }))
+        let history = History::open(dir.clone(), 'c', "chain.json", summarize_chain)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Arc::new(Self {
+            dir,
+            runs,
+            chains: Mutex::new(HashMap::new()),
+            notify: Mutex::new(None),
+            history,
+            workers: Mutex::new(Some(Vec::new())),
+        }))
     }
 
     pub fn set_notify(&self, f: Notify) {
@@ -146,9 +172,37 @@ impl Chains {
     }
 
     pub fn list(&self) -> Vec<Value> {
-        let mut v: Vec<Value> = self.chains.lock().unwrap().values().map(|c| c.summary()).collect();
+        let active = self.chains.lock().unwrap();
+        let mut v: Vec<Value> = active.values().map(|c| c.summary()).collect();
+        v.extend(
+            self.history
+                .list()
+                .into_iter()
+                .filter(|v| !active.contains_key(v["chain"].as_str().unwrap_or(""))),
+        );
         v.sort_by_key(|x| std::cmp::Reverse(x["started"].as_u64().unwrap_or(0)));
         v
+    }
+
+    pub fn summary(&self, id: &str) -> Option<Value> {
+        self.get(id).map(|c| c.summary()).or_else(|| self.history.get(id))
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        id: &str,
+        client: u64,
+        from: u64,
+        sub: crate::events::Subscriber,
+    ) -> Result<bool, String> {
+        if let Some(chain) = self.get(id) {
+            chain.log.subscribe_for(Some(client), from, sub)?;
+            return Ok(true);
+        }
+        if !crate::runs::valid_artifact(id) || self.history.get(id).is_none() {
+            return Ok(false);
+        }
+        crate::events::replay_saved(&self.dir.join(id), from, sub).map(|()| true).map_err(|e| e.to_string())
     }
 
     /// Итог цепочки с диска.
@@ -156,7 +210,7 @@ impl Chains {
         if !crate::runs::valid_artifact(id) {
             return None;
         }
-        serde_json::from_str(&fs::read_to_string(self.dir.join(id).join("chain.json")).ok()?).ok()
+        self.history.report(id)
     }
 
     pub fn stop(&self, id: &str) -> bool {
@@ -172,6 +226,17 @@ impl Chains {
         }
     }
 
+    /// Запрещает новые запуски и ждёт записи отчётов и освобождения ресурсов.
+    pub fn shutdown(&self) {
+        let workers = self.workers.lock().unwrap().take();
+        self.stop_all();
+        for worker in workers.into_iter().flatten() {
+            if worker.join().is_err() {
+                log::error!("аварийное завершение рабочего потока");
+            }
+        }
+    }
+
     pub fn stop_all(&self) {
         let ids: Vec<String> = self.chains.lock().unwrap().keys().cloned().collect();
         for id in ids {
@@ -182,7 +247,7 @@ impl Chains {
     pub fn wait(&self, id: &str, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         while Instant::now() < end {
-            if self.get(id).is_some_and(|c| c.is_finished()) {
+            if self.get(id).map_or_else(|| self.history.get(id).is_some(), |c| c.is_finished()) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -191,37 +256,53 @@ impl Chains {
     }
 
     pub fn start(self: &Arc<Self>, spec: ChainSpec) -> Result<Arc<Chain>, String> {
-        let id = format!("c{:x}", now_ms());
-        let dir = self.dir.join(&id);
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut lifecycle = self.workers.lock().unwrap();
+        let workers = lifecycle.as_mut().ok_or("демон завершает работу")?;
+        workers.retain(|worker| !worker.is_finished());
+        let mut active = self.chains.lock().unwrap();
+        if active.len() >= MAX_ACTIVE_CHAINS {
+            return Err("busy: достигнут предел одновременных цепочек".into());
+        }
+        let (id, dir) = create_entry(&self.dir, 'c').map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let chain = Arc::new(Chain {
             id: id.clone(),
             name: spec.name.clone(),
             started_ms: now_ms(),
             log: Arc::new(RunLog::new(&id, Some(&dir))),
             stop: AtomicBool::new(false),
-            finished: Mutex::new(None),
+            finished: Arc::new(Mutex::new(None)),
             current_run: Mutex::new(None),
         });
-        self.chains.lock().unwrap().insert(id.clone(), chain.clone());
+        active.insert(id.clone(), chain.clone());
+        drop(active);
         self.notify(json!({"ev": "ChainStarted", "chain": id, "name": spec.name}));
         let (me, c) = (self.clone(), chain.clone());
-        std::thread::Builder::new()
-            .name(format!("chain-{id}"))
-            .spawn(move || {
-                let (status, steps) = me.execute(&c, &spec);
-                let finished = now_ms();
-                let doc = json!({"chain": c.id, "name": c.name, "started": c.started_ms, "finished": finished,
+        let guard = ChainGuard { owner: me.clone(), chain: c.clone() };
+        let spawned = std::thread::Builder::new().name(format!("chain-{id}")).spawn(move || {
+            let guard = guard;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.execute(&c, &spec)));
+            let (status, steps) = result.unwrap_or_else(|_| {
+                c.log.emit("log", json!({"level": "error", "text": "поток цепочки аварийно завершился"}));
+                ("error".into(), Vec::new())
+            });
+            let finished = now_ms();
+            let mut doc = json!({"chain": c.id, "name": c.name, "started": c.started_ms, "finished": finished,
                                  "status": status, "rounds": spec.rounds, "steps": steps});
-                let _ = fs::write(
-                    me.dir.join(&c.id).join("chain.json"),
-                    serde_json::to_string_pretty(&doc).unwrap(),
-                );
-                c.log.emit("chain_end", json!({"status": status}));
-                *c.finished.lock().unwrap() = Some((finished, status.clone()));
-                me.notify(json!({"ev": "ChainEnded", "chain": c.id, "status": status}));
-            })
-            .map_err(|e| format!("не встал поток цепочки: {e}"))?;
+            me.history.finish(&c.id, &mut doc);
+            let status = doc["status"].as_str().unwrap_or("error").to_owned();
+            c.log.emit("chain_end", json!({"status": status, "storage_error": doc["storage_error"]}));
+            drop(guard);
+            *c.finished.lock().unwrap() = Some((finished, status.clone()));
+            me.notify(json!({"ev": "ChainEnded", "chain": c.id, "status": status}));
+        });
+        match spawned {
+            Ok(worker) => workers.push(worker),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                self.notify(json!({"ev": "ChainEnded", "chain": id, "status": "error"}));
+                return Err(format!("не встал поток цепочки: {e}"));
+            }
+        }
         Ok(chain)
     }
 
@@ -235,8 +316,15 @@ impl Chains {
 
     /// Один прогон шага: статус (`passed`, `failed`, `error`, `stopped`) и номер прогона.
     fn run_step(&self, c: &Chain, step: &Step) -> (String, Option<String>) {
-        let timeout = step.timeout.map(Duration::from_secs_f64);
-        let run = match self.runs.start(&step.script, step.phones.clone(), step.args.clone(), None, timeout) {
+        let timeout = match step.timeout.map(Duration::try_from_secs_f64).transpose() {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                c.log.emit("log", json!({"level": "error", "text": error.to_string()}));
+                return ("error".into(), None);
+            }
+        };
+        let run = match self.runs.start_with(&step.script, step.phones.clone(), step.args.clone(), None, timeout,
+            crate::runs::RunOptions { serials: step.serials.clone(), ..Default::default() }) {
             Ok(r) => r,
             Err(e) => {
                 c.log.emit("log", json!({"level": "error", "text": e}));
@@ -244,6 +332,9 @@ impl Chains {
             }
         };
         *c.current_run.lock().unwrap() = Some(run.id.clone());
+        if c.stop.load(Ordering::SeqCst) {
+            self.runs.stop(&run.id);
+        }
         while !run.is_finished() {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -278,7 +369,7 @@ impl Chains {
                         json!({"round": round, "step": i + 1, "script": step.script, "attempt": attempt,
                                        "step_run": run, "status": status}),
                     );
-                    if status == "passed" {
+                    if matches!(status.as_str(), "passed" | "ok") {
                         break;
                     }
                     if status == "stopped" || c.stop.load(Ordering::SeqCst) {
@@ -308,6 +399,21 @@ impl Chains {
             return ("stopped".into(), report);
         }
         (if any_failed { "failed" } else { "passed" }.into(), report)
+    }
+}
+
+struct ChainGuard {
+    owner: Arc<Chains>,
+    chain: Arc<Chain>,
+}
+
+impl Drop for ChainGuard {
+    fn drop(&mut self) {
+        let run = self.chain.current_run.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(run) = run {
+            self.owner.runs.stop(&run);
+        }
+        self.owner.chains.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.chain.id);
     }
 }
 
