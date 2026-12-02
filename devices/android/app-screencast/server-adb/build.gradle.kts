@@ -7,7 +7,7 @@ plugins {
 // `app_process` с правами shell (см. DECISIONS.md, решение 32).
 android {
     namespace = "com.device.server"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.device.media.server"

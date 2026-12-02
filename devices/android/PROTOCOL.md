@@ -263,6 +263,10 @@ u8   max_fps        0 = без ограничения
 | `ScreenState` | | `on`, `locked` | |
 | `NetworkInfo` | | `online`, `local_ip`, `interface` | |
 | `ScreenTree` | `after?` — последняя ревизия, `wait_ms?` — ожидание до 1500 мс | `revision`, `xml` при изменении ревизии | нужна включённая служба спецвозможностей PC Dock |
+| `TypeText` | `text` (любой язык, до 16 КиБ) | `ok`, `method` (`paste`, `set_text`, `clipboard`), `reason?`, `error?` | добавка pynelo; вставка в поле с фокусом через службу спецвозможностей, без неё текст остаётся в буфере (Ctrl+V жмёт хост) |
+| `SetWifi` | `on` | `ok`, `enabled`, `method`, `error?` (`tile_not_found`, `no_service`…) | добавка pynelo; до Android 10 — `setWifiEnabled`, дальше — плитка в быстрых настройках через службу спецвозможностей |
+| `PublicIp` | `url?` (https, по умолчанию api.ipify.org) | `ok`, `code`, `body`, `transport`, `gateway`, `ms` или `ok: false, error` | добавка pynelo; HTTPS GET по сети телефона по умолчанию |
+| `HttpLocal` | `method` (GET/POST), `url` (частный IPv4), `headers?`, `body?`, `timeout_ms?` | `ok`, `code`, `body`, `headers`, `ms` или `ok: false, error` | добавка pynelo; запрос через Wi-Fi телефона (админка роутера) |
 
 ## 10. Очереди и таймауты
 

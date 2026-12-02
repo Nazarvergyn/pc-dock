@@ -39,6 +39,13 @@ internal object ScreenTreeCache {
 }
 
 class ScreenTreeService : AccessibilityService() {
+    companion object {
+        /** Запущенная служба — для ввода текста и плитки Wi-Fi (TextInput, WifiToggle; добавка pynelo). */
+        @Volatile
+        var instance: ScreenTreeService? = null
+            private set
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private var scheduled = false
     private val refresh = Runnable {
@@ -52,6 +59,7 @@ class ScreenTreeService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
+        instance = this
         ScreenTreeCache.publish(null, true)
         schedule()
     }
@@ -60,6 +68,7 @@ class ScreenTreeService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        instance = null
         handler.removeCallbacks(refresh)
         ScreenTreeCache.publish(null, false)
         super.onDestroy()

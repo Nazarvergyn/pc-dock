@@ -39,6 +39,11 @@ object PhoneCommands {
             "Button" -> button(ctx, j.getString("name"))
             "ScreenState" -> screenState(ctx)
             "NetworkInfo" -> network(ctx)
+            // Добавки pynelo (без ADB, чистый USB): ответ — JSON помощника как есть, `ok: false` с кодом ошибки — тоже данные
+            "TypeText" -> JSONObject(TextInput.run(ctx, j.getString("text").toByteArray(Charsets.UTF_8)))
+            "SetWifi" -> JSONObject(WifiToggle.run(ctx, j.getBoolean("on")))
+            "PublicIp" -> JSONObject(IpCheck.run(ctx, j.optString("url").ifEmpty { "https://api.ipify.org?format=json" }))
+            "HttpLocal" -> JSONObject(HttpLocal.run(ctx, j.toString()))
             "ScreenTree" -> {
                 val after = j.optLong("after", -1)
                 val snapshot = ScreenTreeCache.read(after, j.optLong("wait_ms", 0))
