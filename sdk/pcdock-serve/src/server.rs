@@ -525,7 +525,7 @@ const INPUT_OPS: &[&str] = &[
 ];
 const FILE_OPS: &[&str] = &["FilePut", "FileGet", "FileList", "FileDelete", "FileCancel", "FileCancelRequest"];
 const ADMIN_OPS: &[&str] =
-    &["InstallApk", "CompanionInstall", "UninstallApp", "ClearAppData", "SetPackageVerifier", "SetBlocklist"];
+    &["InstallApk", "CompanionInstall", "UninstallApp", "ClearAppData", "SetPackageVerifier", "SetBlocklist", "Pin", "Unpin"];
 
 /// Роли токенов: `full` включает административные команды; `nofiles` исключает их и файловые операции.
 pub fn role_allows(role: &str, op: &str) -> bool {
@@ -1549,6 +1549,23 @@ impl Handler<ClientState> for Handle {
                     Err(e) => fail(e),
                 }
             }
+            ClientMsg::Pin { spec } => {
+                let r = pcdock_farm::PhoneSpec::parse(&spec).and_then(|s| self.shared.daemon.lock().unwrap().pin(s));
+                match r {
+                    Ok(()) if id.is_some() => reply(ServerMsg::Ok),
+                    Ok(()) => {}
+                    Err(e) => fail(e),
+                }
+            }
+            ClientMsg::Unpin { spec } => {
+                let r =
+                    pcdock_farm::PhoneSpec::parse(&spec).and_then(|s| self.shared.daemon.lock().unwrap().unpin(&s));
+                match r {
+                    Ok(_) if id.is_some() => reply(ServerMsg::Ok),
+                    Ok(_) => {}
+                    Err(e) => fail(e),
+                }
+            }
             ClientMsg::SetTransport { phone, transport } => {
                 let t = match transport.as_str() {
                     "usb" => pcdock_core::link::Transport::Usb,
@@ -2377,6 +2394,8 @@ fn map_input(msg: ClientMsg) -> Result<(PhoneId, InputCmd), String> {
         | ClientMsg::TypeText { .. }
         | ClientMsg::SetBlocklist { .. }
         | ClientMsg::SetConnectPolicy { .. }
+        | ClientMsg::Pin { .. }
+        | ClientMsg::Unpin { .. }
         | ClientMsg::SetTransport { .. } => return Err(bad("не команда ввода")),
     })
 }

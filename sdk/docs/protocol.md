@@ -119,6 +119,8 @@
 |---|---|---|
 | `List` | | `Phones {phones, details}`; `details`: для каждого `{phone, state, transport, address, serial, name, display, error?}`; `error {code, detail}` есть у телефона, который не готов (подсказка по состоянию или последняя ошибка демона) |
 | `SetConnectPolicy` | `serial?`, `prefer?` (`usb`/`adb`/`serial`/`auto`), `fallback_secs?`, `scan_secs?`, `if_unset?` | правила выбора пути на ходу: предпочтение (для телефона или общее), через сколько секунд пробовать другой путь (0: не переключаться), период поиска; `if_unset`: не менять, если для телефона `serial` предпочтение уже задано. Ответ `Ok`, а при `serial` и `prefer` `ConnectPolicy {chosen, prefer, skipped}`: `same` (уже так), `switching` (переключаем), `connecting` (подключаем), `unchanged` (сохранено прежнее предпочтение). Поле `prefer` содержит действующее предпочтение телефона, `skipped` равно `true` при пропуске по `if_unset` |
+| `Pin` | `spec` (`usb:1-2.3`, `usb:СЕРИЙНИК`, `adb:СЕРИЙНИК`, `serial:ПУТЬ`) | закрепить телефон на ходу: ферма возьмёт его при ближайшем обнаружении (`Appeared`); нужен демон с обнаружением (`--auto`, `--phone` или `--manual`). Роль `full`. Добавка pynelo |
+| `Unpin` | `spec` | снять закрепление: телефон отключается (USB-аксессуар возвращается в обычный режим), придёт `Lost`. Роль `full`. Добавка pynelo |
 | `Health` | | `Health {server, protocol, phones, errors}`; `phones` как `details` в `List`; `errors`: последние 100 ошибок `{at, phone, kind, detail}` (обрыв связи, предупреждения, битые пакеты, сбои команд над телефоном) |
 | `Watch` | `phone`, `fps?`, `on_change?`, `audio?`, `region?` | `Watched`; затем последний кадр из кэша. Повторный `Watch` меняет условия |
 | `Unwatch` | `phone` | `Watched {on:false}` |

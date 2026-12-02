@@ -481,6 +481,8 @@ struct Auto {
     failed: std::collections::HashSet<String>,
     /// Запрошенные вручную переключения пути (`Farm::set_transport`): выполняются при ближайшем обнаружении.
     switch: HashMap<PhoneId, Transport>,
+    /// Телефоны, снятые `unpin`: `Lost` о них отдаёт ближайший `drain`.
+    unpinned: Vec<PhoneId>,
 }
 
 impl Farm {
@@ -668,6 +670,7 @@ impl Farm {
             failed: Default::default(),
             good: HashMap::new(),
             switch: HashMap::new(),
+            unpinned: Vec::new(),
         });
     }
 
@@ -681,6 +684,52 @@ impl Farm {
         auto.switch.insert(id, transport);
         auto.last_scan = None;
         Ok(())
+    }
+
+    /// Закрепить телефон на ходу: с ближайшего обнаружения ферма его берёт (даже без автообнаружения).
+    /// Так приложение подключает телефоны по одному по просьбе человека (`pcdockd --manual`). Добавка pynelo.
+    pub fn pin(&mut self, spec: PhoneSpec) -> Result<(), String> {
+        let auto = self.auto.as_mut().ok_or("обнаружение не включено")?;
+        if !auto.cfg.rules.pinned.contains(&spec) {
+            auto.cfg.rules.pinned.push(spec);
+        }
+        auto.last_scan = None;
+        Ok(())
+    }
+
+    /// Снять закрепление. Телефоны, которые правила больше не принимают, отключаются (USB-аксессуар возвращается
+    /// в обычный режим); возвращает их номера, событие `Lost` для каждого придёт из ближайшего `drain`. Добавка pynelo.
+    pub fn unpin(&mut self, spec: &PhoneSpec) -> Result<Vec<PhoneId>, String> {
+        let mut auto = self.auto.take().ok_or("обнаружение не включено")?;
+        let before = auto.cfg.rules.pinned.len();
+        auto.cfg.rules.pinned.retain(|p| p != spec);
+        if auto.cfg.rules.pinned.len() == before {
+            self.auto = Some(auto);
+            return Err("такой телефон не закреплён".into());
+        }
+        let drop: Vec<(String, PhoneId)> = auto
+            .tracked
+            .iter()
+            .filter_map(|(key, t)| {
+                let meta = self.slots.get(&t.id).map(|s| &s.meta);
+                let sight = Sighting {
+                    transport: t.transport,
+                    address: meta.and_then(|m| m.address.clone()).unwrap_or_default(),
+                    serial: meta.and_then(|m| m.serial.clone()),
+                    issue: None,
+                };
+                (spec.matches(&sight) && !auto.cfg.rules.accepts(&sight)).then(|| (key.clone(), t.id))
+            })
+            .collect();
+        let mut ids = Vec::new();
+        for (key, id) in drop {
+            auto.tracked.remove(&key);
+            let _ = self.remove_phone(id);
+            ids.push(id);
+        }
+        auto.unpinned.extend(ids.iter().copied());
+        self.auto = Some(auto);
+        Ok(ids)
     }
 
     pub fn preferred_transport(&self, serial: &str) -> Option<Transport> {
@@ -1083,6 +1132,9 @@ impl Farm {
         self.retiring.retain(|handle| !handle.is_finished());
         self.link_gates.retain(|_, gate| gate.strong_count() > 0);
         let mut out = Vec::new();
+        if let Some(auto) = self.auto.as_mut() {
+            out.extend(auto.unpinned.drain(..).map(|phone| FarmEvent::Lost { phone }));
+        }
         self.run_discovery(false, &mut out);
         let mut permits = Vec::new();
         for _ in 0..EVENT_QUEUE {
@@ -1650,6 +1702,22 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn phones_are_pinned_and_unpinned_at_runtime() {
+        let (mut f, seen) = auto_farm(Duration::from_secs(3600));
+        f.auto.as_mut().unwrap().cfg.rules.auto = false;
+        *seen.lock().unwrap() =
+            vec![sight(Transport::Usb, "1-2", Some("AAA")), sight(Transport::Adb, "BBB", Some("BBB"))];
+        assert!(appeared(&f.discover_now()).is_empty(), "без закрепления ничего не берём");
+        f.pin(PhoneSpec::parse("usb:1-2").unwrap()).unwrap();
+        assert_eq!(appeared(&f.discover_now()), vec![(1, Transport::Usb)]);
+        assert!(f.unpin(&PhoneSpec::parse("adb:BBB").unwrap()).is_err());
+        assert_eq!(f.unpin(&PhoneSpec::parse("usb:1-2").unwrap()).unwrap(), vec![1]);
+        assert!(f.phones().is_empty());
+        assert!(f.drain().iter().any(|e| matches!(e, FarmEvent::Lost { phone: 1 })));
+        assert!(appeared(&f.discover_now()).is_empty(), "снятый телефон не возвращается сам");
     }
 
     #[test]
