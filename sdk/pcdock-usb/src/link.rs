@@ -162,7 +162,7 @@ impl Drop for Hotplug {
 impl UsbDiscovery {
     pub fn new(vendor_ids: Vec<u16>) -> Result<Self, String> {
         use rusb::UsbContext;
-        let ctx = crate::usbdk::context().map_err(|e| e.to_string())?;
+        let ctx = rusb::Context::new().map_err(|e| e.to_string())?;
         let hotplug = if rusb::has_hotplug() {
             let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

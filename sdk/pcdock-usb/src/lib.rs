@@ -10,9 +10,7 @@
 //! (по порту или серийнику), а `shutdown` сбрасывает только тот телефон, с которым работал этот `Dock`.
 
 mod link;
-mod usbdk;
 pub use link::{UsbDiscovery, UsbLink};
-pub use usbdk::{prefer_usbdk, usbdk_active};
 
 use pcdock_core::hid::{self, AoaStrings, ControlRequest};
 use pcdock_core::session::{Config, Event, Session, Transmit};
@@ -252,7 +250,7 @@ const SERIAL_TIMEOUT: Duration = Duration::from_millis(500);
 /// Телефоны на USB — чтобы выбрать `Settings::target`. Без `read_serials` устройства не открываются;
 /// с ним каждый телефон открывается ради серийника (на macOS это может мешать adb).
 pub fn list_phones(vendor_ids: &[u16], read_serials: bool) -> Result<Vec<PhoneInfo>, Error> {
-    let ctx = usbdk::context()?;
+    let ctx = Context::new()?;
     let mut phones = scan(&ctx, vendor_ids)?;
     if read_serials {
         for (device, info) in &mut phones {
@@ -510,7 +508,7 @@ pub struct Dock {
 impl Dock {
     pub fn new(config: Config, settings: Settings) -> Result<Self, Error> {
         Ok(Self {
-            ctx: usbdk::context()?,
+            ctx: Context::new()?,
             settings,
             session: Session::new(config),
             phone: None,
