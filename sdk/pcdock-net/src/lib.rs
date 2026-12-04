@@ -12,6 +12,8 @@ mod hub;
 mod outbox;
 
 pub use hub::{Client, Handler, Hub, WeakHub};
+#[cfg(windows)]
+pub use hub::read_nonblocking_pipe;
 pub use outbox::{Outbox, MAX_JSON_PACKET};
 
 /// Тип пакета: JSON.

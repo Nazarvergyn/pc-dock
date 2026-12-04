@@ -176,10 +176,9 @@ struct PipeReader(LocalStream, Arc<std::sync::atomic::AtomicBool>);
 #[cfg(windows)]
 impl Read for PipeReader {
     fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
-        const ERROR_NO_DATA: i32 = 232;
         while !self.1.load(Ordering::Acquire) {
-            match self.0.read(data) {
-                Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA) || e.kind() == std::io::ErrorKind::WouldBlock => {
+            match pcdock_net::read_nonblocking_pipe(&mut self.0, data) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }
                 result => return result,
@@ -275,10 +274,7 @@ impl Client {
         stream.set_send_timeout(Some(Duration::from_secs(5))).map_err(|e| Error::Io(e.to_string()))?;
         let mut reader = stream.try_clone().map_err(|e| Error::Io(e.to_string()))?;
         #[cfg(windows)]
-        let hello = read_hello(|_, bytes| match reader.read(bytes) {
-            Err(e) if e.raw_os_error() == Some(232) => Err(std::io::ErrorKind::WouldBlock.into()),
-            result => result,
-        })?;
+        let hello = read_hello(|_, bytes| pcdock_net::read_nonblocking_pipe(&mut reader, bytes))?;
         #[cfg(unix)]
         let hello = read_hello(|remaining, bytes| {
             reader.set_recv_timeout(Some(remaining))?;
@@ -730,6 +726,38 @@ mod tests {
         assert_eq!(kind, KIND_VIDEO);
         let f = VideoFrame::parse(&payload).unwrap();
         assert_eq!((f.phone, f.pts_us, f.jpeg), (1, 5, vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn local_pipe_hello_list_and_frames() {
+        // На Windows сервер и клиент читают трубу в режиме PIPE_NOWAIT: «данных пока нет» не должно рвать связь.
+        let events = Arc::new(Mutex::new(VecDeque::from([Event::Connected {
+            version: 2,
+            capabilities: 0,
+            peer_name: "fake".into(),
+        }])));
+        let mut farm = Farm::new();
+        farm.add_phone(1, Box::new(Fake { connected: false, events: events.clone() })).unwrap();
+        let serve = Serve::with_token(farm, Some("pw".into()));
+        let name = format!("pcdock-client-test-{}", std::process::id());
+        serve.run_local(&name).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let c = Client::connect_local(&name, Some("pw")).unwrap();
+        assert_eq!(c.hello()["protocol"], 1);
+        // Пауза: сервер и клиент успевают несколько раз прочитать пустую трубу.
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(c.request(json!({"op": "List"})).unwrap()["phones"], json!([1]));
+        let bin = c.take_binary().unwrap();
+        c.request(json!({"op": "Watch", "phone": 1})).unwrap();
+        events.lock().unwrap().push_back(Event::Video(pcdock_core::packet::VideoFrame {
+            codec: 1,
+            key_frame: true,
+            pts_us: 7,
+            data: vec![4, 5],
+        }));
+        let (kind, payload) = bin.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(kind, KIND_VIDEO);
+        assert_eq!(VideoFrame::parse(&payload).unwrap().pts_us, 7);
     }
 
     #[test]

@@ -348,6 +348,8 @@ fn local_watch_and_frame() {
     std::thread::sleep(Duration::from_millis(100));
 
     let mut sock = LocalStream::connect(name.to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+    // На Windows у трубы нет таймаута чтения; клиент теста блокирующий, сервер — в режиме PIPE_NOWAIT.
+    #[cfg(unix)]
     sock.set_recv_timeout(Some(Duration::from_secs(5))).unwrap();
     let recv = |sock: &mut LocalStream| -> (u8, Vec<u8>) {
         let mut len = [0u8; 4];

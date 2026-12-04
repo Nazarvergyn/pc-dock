@@ -633,15 +633,54 @@ struct NonblockingPipe(local_socket::Stream);
 #[cfg(windows)]
 impl Read for NonblockingPipe {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        const ERROR_NO_DATA: i32 = 232;
-        match self.0.read(dst) {
-            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA) || e.kind() == io::ErrorKind::WouldBlock => {
+        match read_nonblocking_pipe(&mut self.0, dst) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
-                Err(io::ErrorKind::WouldBlock.into())
+                Err(e)
             }
             result => result,
         }
     }
+}
+
+/// Чтение из именованного канала в режиме `PIPE_NOWAIT`: «данных пока нет» — `WouldBlock`, закрытый канал — `Ok(0)`.
+///
+/// Без данных `ReadFile` отвечает `ERROR_NO_DATA` (232), std переводит его в `BrokenPipe`, а `interprocess`
+/// превращает `BrokenPipe` в `Ok(0)` — то есть в конец потока, и соединение рвалось сразу после приветствия.
+/// Поэтому сначала спрашиваем `PeekNamedPipe`, сколько байт ждёт, и читаем только когда они есть.
+#[cfg(windows)]
+pub fn read_nonblocking_pipe(stream: &mut local_socket::Stream, dst: &mut [u8]) -> io::Result<usize> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let local_socket::Stream::NamedPipe(pipe) = &*stream;
+    let mut available = 0u32;
+    // SAFETY: дескриптор живой (его держит `stream`), буфер не передаём, счётчик — локальная переменная.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_handle().as_raw_handle() as _,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(code) if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32 => Ok(0),
+            _ => Err(e),
+        };
+    }
+    if available == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    stream.read(dst)
 }
 
 #[cfg(windows)]
