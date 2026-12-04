@@ -6,11 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use interprocess::local_socket::{
-    self,
-    traits::{Listener as _, Stream as _},
-    ListenerOptions, ToNsName,
-};
+#[cfg(not(windows))]
+use interprocess::local_socket::traits::Stream as _;
+use interprocess::local_socket::{self, traits::Listener as _, ListenerOptions, ToNsName};
 use interprocess::TryClone;
 use serde_json::{json, Value};
 use tungstenite::{
@@ -578,18 +576,26 @@ impl<D: Send + 'static> Hub<D> {
         self.listen("local".into(), move || listener.accept(), |me, stream| {
             let Some(connection) = me.reserve(None) else { return };
             #[cfg(not(windows))]
-            let configured = stream.set_recv_timeout(Some(READ_POLL))
-                .and_then(|_| stream.set_send_timeout(Some(WRITE_TIMEOUT)));
-            #[cfg(windows)]
-            let configured = stream.set_nonblocking(true);
-            if configured.is_err() {
-                return;
+            {
+                let configured = stream.set_recv_timeout(Some(READ_POLL))
+                    .and_then(|_| stream.set_send_timeout(Some(WRITE_TIMEOUT)));
+                if configured.is_err() {
+                    return;
+                }
+                if let Ok(reader) = stream.try_clone() {
+                    me.serve_stream(connection, reader, stream);
+                }
             }
+            // Windows: блокирующая труба под затворами (см. `pipe.rs`); живость соединения проверяет сторож.
+            #[cfg(windows)]
             if let Ok(reader) = stream.try_clone() {
-                #[cfg(windows)]
-                me.serve_stream(connection, NonblockingPipe(reader), NonblockingPipe(stream));
-                #[cfg(not(windows))]
-                me.serve_stream(connection, reader, stream);
+                let alive = |c: &Arc<Connection>| -> Option<crate::pipe::Alive> {
+                    let c = c.clone();
+                    Some(Box::new(move || c.active()))
+                };
+                let rd = crate::pipe::GatedPipe::new(reader, None, alive(&connection));
+                let wr = crate::pipe::GatedPipe::new(stream, Some(WRITE_TIMEOUT), alive(&connection));
+                me.serve_stream(connection, rd, wr);
             }
         })?;
         Ok(())
@@ -614,7 +620,10 @@ impl<D: Send + 'static> Hub<D> {
         let me = self.clone();
         let writer = thread::Builder::new().name(format!("write-{id}")).spawn(move || {
             while let Some(msg) = connection.out.pop_blocking() {
-                if !write_all_live(&mut wr, &connection, &encode(&msg)) {
+                if let Err(e) = write_all_live(&mut wr, &connection, &encode(&msg)) {
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        eprintln!("клиент {id}: запись не прошла за {} с — отключаю", WRITE_TIMEOUT.as_secs());
+                    }
                     break;
                 }
                 connection.touch();
@@ -627,27 +636,11 @@ impl<D: Send + 'static> Hub<D> {
     }
 }
 
-#[cfg(windows)]
-struct NonblockingPipe(local_socket::Stream);
-
-#[cfg(windows)]
-impl Read for NonblockingPipe {
-    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        match read_nonblocking_pipe(&mut self.0, dst) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-                Err(e)
-            }
-            result => result,
-        }
-    }
-}
-
-/// Чтение из именованного канала в режиме `PIPE_NOWAIT`: «данных пока нет» — `WouldBlock`, закрытый канал — `Ok(0)`.
+/// Чтение без ожидания: «данных пока нет» — `WouldBlock`, закрытый канал — `Ok(0)`. Клиент читает так
+/// приветствие со сроком 5 с: у блокирующей трубы нет таймаута чтения.
 ///
-/// Без данных `ReadFile` отвечает `ERROR_NO_DATA` (232), std переводит его в `BrokenPipe`, а `interprocess`
-/// превращает `BrokenPipe` в `Ok(0)` — то есть в конец потока, и соединение рвалось сразу после приветствия.
-/// Поэтому сначала спрашиваем `PeekNamedPipe`, сколько байт ждёт, и читаем только когда они есть.
+/// Сначала спрашиваем `PeekNamedPipe`, сколько байт ждёт, и читаем только когда они есть (в режиме
+/// `PIPE_NOWAIT` пустой `ReadFile` давал `ERROR_NO_DATA`, а `interprocess` превращал его в конец потока).
 #[cfg(windows)]
 pub fn read_nonblocking_pipe(stream: &mut local_socket::Stream, dst: &mut [u8]) -> io::Result<usize> {
     use std::os::windows::io::{AsHandle, AsRawHandle};
@@ -683,32 +676,25 @@ pub fn read_nonblocking_pipe(stream: &mut local_socket::Stream, dst: &mut [u8]) 
     stream.read(dst)
 }
 
-#[cfg(windows)]
-impl Write for NonblockingPipe {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        match self.0.write(data) {
-            Ok(0) => Err(io::ErrorKind::WouldBlock.into()),
-            result => result,
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn write_all_live(wr: &mut impl Write, c: &Connection, mut data: &[u8]) -> bool {
+/// Пишет пакет целиком за `WRITE_TIMEOUT`; не успел — `TimedOut`, соединение закрыто — `ConnectionAborted`.
+fn write_all_live(wr: &mut impl Write, c: &Connection, mut data: &[u8]) -> io::Result<()> {
     let end = Instant::now() + WRITE_TIMEOUT;
-    while !data.is_empty() && c.active() && Instant::now() < end {
+    while !data.is_empty() {
+        if !c.active() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        if Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         match wr.write(data) {
-            Ok(0) => return false,
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
-            Err(_) => return false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+            Err(e) => return Err(e),
         }
     }
-    data.is_empty()
+    Ok(())
 }
 
 fn read_exact_live(rd: &mut impl Read, c: &Connection, mut dst: &mut [u8]) -> bool {

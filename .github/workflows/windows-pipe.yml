@@ -1,0 +1,54 @@
+name: Windows pipe
+
+# Локальная труба pcdockd на настоящем Windows: большие пакеты в обе стороны и простой без разрыва.
+# Задание «old» прогоняет тот же тест на коде до исправления — он должен падать.
+
+on:
+  push:
+    branches: [pynelo-device-commands]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pipe:
+    name: Pipe (${{ matrix.code }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.code == 'old' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [new, old]
+    defaults:
+      run:
+        working-directory: sdk
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Old code with the new test
+        if: matrix.code == 'old'
+        shell: bash
+        run: |
+          cp pcdock-client/tests/big_pipe.rs "$RUNNER_TEMP/big_pipe.rs"
+          git checkout e8ab2db -- pcdock-net pcdock-client/src pcdock-serve
+          cp "$RUNNER_TEMP/big_pipe.rs" pcdock-client/tests/big_pipe.rs
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: sdk
+      - name: Big packets over the pipe
+        run: cargo test --locked -p pcdock-client --test big_pipe -- --nocapture
+      - name: pcdock-net and pcdock-client
+        if: matrix.code == 'new'
+        run: cargo test --locked -p pcdock-net -p pcdock-client
+      - name: e2e
+        if: matrix.code == 'new'
+        run: cargo test --locked -p pcdock-serve --test e2e

@@ -170,48 +170,14 @@ impl Drop for UnixWriter {
     }
 }
 
+/// Windows: писатель трубы; при закрытии будит заблокированного читателя (см. `pcdock_net::GatedPipe`).
 #[cfg(windows)]
-struct PipeReader(LocalStream, Arc<std::sync::atomic::AtomicBool>);
-
-#[cfg(windows)]
-impl Read for PipeReader {
-    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
-        while !self.1.load(Ordering::Acquire) {
-            match pcdock_net::read_nonblocking_pipe(&mut self.0, data) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                result => return result,
-            }
-        }
-        Ok(0)
-    }
-}
-
-#[cfg(windows)]
-struct PipeWriter(LocalStream, Arc<std::sync::atomic::AtomicBool>);
+struct PipeWriter(pcdock_net::GatedPipe, Arc<pcdock_net::PipeGate>);
 
 #[cfg(windows)]
 impl Write for PipeWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.0.write(data)
-    }
-
-    fn write_all(&mut self, mut data: &[u8]) -> std::io::Result<()> {
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        while !data.is_empty() {
-            if std::time::Instant::now() >= end {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            match self.write(data) {
-                Ok(0) => thread::sleep(Duration::from_millis(5)),
-                Ok(n) => data = &data[n..],
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -222,7 +188,7 @@ impl Write for PipeWriter {
 #[cfg(windows)]
 impl Drop for PipeWriter {
     fn drop(&mut self) {
-        self.1.store(true, Ordering::Release);
+        self.1.close();
     }
 }
 
@@ -268,8 +234,6 @@ impl Client {
     pub fn connect_local(name: &str, token: Option<&str>) -> Result<Self, Error> {
         let ns = name.to_ns_name::<GenericNamespaced>().map_err(|e| Error::Io(format!("{e:?}")))?;
         let stream = LocalStream::connect(ns).map_err(|e| Error::Io(e.to_string()))?;
-        #[cfg(windows)]
-        stream.set_nonblocking(true).map_err(|e| Error::Io(e.to_string()))?;
         #[cfg(unix)]
         stream.set_send_timeout(Some(Duration::from_secs(5))).map_err(|e| Error::Io(e.to_string()))?;
         let mut reader = stream.try_clone().map_err(|e| Error::Io(e.to_string()))?;
@@ -282,10 +246,13 @@ impl Client {
         })?;
         #[cfg(unix)]
         reader.set_recv_timeout(None).map_err(|e| Error::Io(e.to_string()))?;
+        // Windows: труба блокирующая; запись пакета дольше 5 с отменяется, как таймаут у TCP и unix-сокета.
         #[cfg(windows)]
         {
-            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            Self::start(Box::new(PipeReader(reader, closed.clone())), Box::new(PipeWriter(stream, closed)), hello, token)
+            let reader = pcdock_net::GatedPipe::new(reader, None, None);
+            let gate = reader.gate();
+            let writer = pcdock_net::GatedPipe::new(stream, Some(Duration::from_secs(5)), None);
+            Self::start(Box::new(reader), Box::new(PipeWriter(writer, gate)), hello, token)
         }
         #[cfg(unix)]
         Self::start(Box::new(reader), Box::new(UnixWriter(stream)), hello, token)

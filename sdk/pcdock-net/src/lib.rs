@@ -10,11 +10,15 @@
 
 mod hub;
 mod outbox;
+#[cfg(windows)]
+mod pipe;
 
-pub use hub::{Client, Handler, Hub, WeakHub};
 #[cfg(windows)]
 pub use hub::read_nonblocking_pipe;
+pub use hub::{Client, Handler, Hub, WeakHub};
 pub use outbox::{Outbox, MAX_JSON_PACKET};
+#[cfg(windows)]
+pub use pipe::{GatedPipe, PipeGate};
 
 /// Тип пакета: JSON.
 pub const KIND_JSON: u8 = 0;
