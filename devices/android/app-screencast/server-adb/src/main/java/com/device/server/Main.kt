@@ -52,6 +52,9 @@ object Main {
         Looper.loop()
     }
 
+    /** Пауза перед n-й повторной попыткой захвата: 2, 4, 8, 16, 32, 60, 60… с (pynelo, временно). */
+    internal fun captureRetryMs(n: Int): Long = minOf(60_000L, 2000L shl (n - 1).coerceIn(0, 5))
+
     class Server : HostLink.Listener {
         private val screen = ScreenInfo()
         private val injector = Injector(screen)
@@ -61,6 +64,7 @@ object Main {
         private val capture: Capture = Capture(
             screen,
             onFrame = { token, jpeg, pts ->
+                captureFailures = 0
                 synchronized(mediaLock) {
                     if (videoRequest === token) link?.offerVideo(Messages.videoFrame(jpeg, pts).encode())
                 }
@@ -76,14 +80,22 @@ object Main {
                 events.add {
                     if (videoRequest === token) {
                         videoRequest = null
-                        link?.sendControl(Messages.status(0, why).encode())
-                        scheduleStreamRetry()
+                        // ВРЕМЕННО (pynelo, 07.12.2026): свой код статуса и растущая пауза 2 → 4 → … → 60 с вместо
+                        // status(0) и повтора каждые 2 с — убрать, когда автор сделает своё; см.
+                        // docs/pcdock-requests/server-adb-capture-api33.md (pynelo)
+                        captureFailures++
+                        val wait = captureRetryMs(captureFailures)
+                        link?.sendControl(Messages.status(Proto.STATUS_CAPTURE_UNAVAILABLE,
+                            "capture unavailable (attempt $captureFailures, retry in ${wait / 1000} s): $why").encode())
+                        scheduleStreamRetry(wait)
                     }
                 }
             },
         )
         @Volatile
         private var videoRequest: Any? = null
+        /** Сбоев захвата подряд (сбрасывает первый кадр). */
+        @Volatile private var captureFailures = 0
         private val supportsAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         @Volatile private var audioRequest: Any? = null
         private val audio = AudioCap(
@@ -298,11 +310,11 @@ object Main {
         private var requestedStream: com.device.media.SetStream? = null
         private var retryPending = false
 
-        private fun scheduleStreamRetry() {
+        private fun scheduleStreamRetry(delayMs: Long = 2000) {
             if (retryPending || requestedStream == null) return
             retryPending = true
             Thread({
-                Thread.sleep(2000)
+                Thread.sleep(delayMs)
                 events.add {
                     retryPending = false
                     requestedStream?.let(::onSetStream)

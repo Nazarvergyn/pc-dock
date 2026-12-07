@@ -44,6 +44,12 @@ object Proto {
     const val STATUS_AUDIO_UNAVAILABLE = 2
     const val STATUS_INPUT_UNSUPPORTED = 3
     const val STATUS_PROJECTION_STARTED = 4
+    /**
+     * ВРЕМЕННО (pynelo, 07.12.2026): server-adb не смог захватить экран; detail — причина и через сколько секунд
+     * следующая попытка (пауза растёт). Номер вдали от кодов автора — убрать, когда автор сделает своё; см.
+     * docs/pcdock-requests/server-adb-capture-api33.md (pynelo).
+     */
+    const val STATUS_CAPTURE_UNAVAILABLE = 0x70
 }
 
 class Packet(val type: Int, val flags: Int, val payload: ByteArray) {

@@ -48,4 +48,20 @@ class InjectorTest {
         assertEquals(listOf<Byte>(1, 2, 3, 4), List(4) { a.get(it) })
         assertSame(a, pixels.pack(source, 2, 2, 3))
     }
+
+    // ВРЕМЕННО (pynelo, 07.12.2026): захват SurfaceControl и пауза повторов — убрать вместе с латкой; см.
+    // docs/pcdock-requests/server-adb-capture-api33.md (pynelo)
+    @Test
+    fun legacyDisplayIsSecureOnlyBeforeAndroid12() {
+        assertTrue(secureDisplay(29, "REL"))
+        assertTrue(secureDisplay(30, "REL"))
+        assertFalse(secureDisplay(30, "S"))
+        assertFalse(secureDisplay(31, "REL"))
+        assertFalse(secureDisplay(33, "REL"))
+    }
+
+    @Test
+    fun captureRetryPauseGrowsToAMinute() {
+        assertEquals(listOf(2L, 4L, 8L, 16L, 32L, 60L, 60L, 60L), listOf(1, 2, 3, 4, 5, 6, 7, 50).map { Main.captureRetryMs(it) / 1000 })
+    }
 }

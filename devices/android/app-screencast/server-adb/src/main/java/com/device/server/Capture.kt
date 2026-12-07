@@ -50,6 +50,9 @@ class Capture(
     private var manager: DisplayManager? = null
     private var reader: ImageReader? = null
     private var display: VirtualDisplay? = null
+    // ВРЕМЕННО (pynelo, 07.12.2026): дисплей SurfaceControl для Android 13 и старше — убрать, когда автор сделает своё;
+    // см. docs/pcdock-requests/server-adb-capture-api33.md (pynelo)
+    private var legacy: LegacyDisplay? = null
     private var running = false
     private var lastFrameAt = 0L
     private var lastJpeg: ByteArray? = null
@@ -187,27 +190,55 @@ class Capture(
         val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         r.setOnImageAvailableListener({ onImage(it, w, h) }, handler)
         reader = r
-        display = mirrorDisplay(dm, d, w, h, r.surface)
+        val way = mirror(dm, d, w, h, r.surface)
         geometry = Geometry(d, w, h)
-        Log.i(tag, "Захват: ${d.width}x${d.height} rot=${d.rotation} -> поток ${w}x$h")
+        Log.i(tag, "Захват ($way): ${d.width}x${d.height} rot=${d.rotation} -> поток ${w}x$h")
     }
 
-    private fun mirrorDisplay(dm: DisplayManager, d: DisplayState, w: Int, h: Int, surface: Surface): VirtualDisplay {
-        val modern = runCatching {
-            val create = DisplayManager::class.java.getDeclaredMethod(
-                "createVirtualDisplay", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, Surface::class.java,
-            )
-            create.invoke(dm, "pcdock", w, h, 0, surface) as VirtualDisplay
+    /**
+     * ВРЕМЕННО (pynelo, 07.12.2026): между закрытым `DisplayManager` (Android 14+) и публичным — `SurfaceControl`
+     * (Android 13 и старше, как scrcpy) — убрать, когда автор сделает своё; см.
+     * docs/pcdock-requests/server-adb-capture-api33.md (pynelo). → каким способом идёт захват (для журнала)
+     */
+    private fun mirror(dm: DisplayManager, d: DisplayState, w: Int, h: Int, surface: Surface): String {
+        val modern = runCatching { hiddenMirror(dm, w, h, surface) }
+        modern.getOrNull()?.let {
+            display = it
+            return "DisplayManager"
         }
-        modern.getOrNull()?.let { return it }
-        Log.i(tag, "Зеркалирование по номеру дисплея недоступно, пробую публичный API", modern.exceptionOrNull())
+        val sc = runCatching { LegacyDisplay.create(d, LegacyDisplay.layerStack(), w, h, surface) }
+        sc.getOrNull()?.let {
+            legacy = it
+            return "SurfaceControl secure=${LegacyDisplay.secure}"
+        }
+        try {
+            display = mirrorDisplay(dm, d, w, h, surface, modern.exceptionOrNull())
+            return "DisplayManager AUTO_MIRROR"
+        } catch (e: Throwable) {
+            sc.exceptionOrNull()?.let(e::addSuppressed)
+            throw e
+        }
+    }
+
+    private fun hiddenMirror(dm: DisplayManager, w: Int, h: Int, surface: Surface): VirtualDisplay {
+        val create = DisplayManager::class.java.getDeclaredMethod(
+            "createVirtualDisplay", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Surface::class.java,
+        )
+        return create.invoke(dm, "pcdock", w, h, 0, surface) as VirtualDisplay
+    }
+
+    /** Публичный `AUTO_MIRROR` (shell обычно не пускают: нужен `CAPTURE_VIDEO_OUTPUT`) — последняя попытка. */
+    private fun mirrorDisplay(
+        dm: DisplayManager, d: DisplayState, w: Int, h: Int, surface: Surface, hiddenError: Throwable?,
+    ): VirtualDisplay {
+        Log.i(tag, "Зеркалирование по номеру дисплея и SurfaceControl недоступны, пробую публичный API", hiddenError)
         try {
             return dm.createVirtualDisplay("pcdock", w, h, d.dpi, surface, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR)
                 ?: error("DisplayManager вернул пустой виртуальный дисплей")
         } catch (e: Throwable) {
-            modern.exceptionOrNull()?.let(e::addSuppressed)
-            throw IllegalStateException("захват через DisplayManager недоступен на Android API ${android.os.Build.VERSION.SDK_INT}", e)
+            hiddenError?.let(e::addSuppressed)
+            throw IllegalStateException("захват экрана недоступен на Android API ${android.os.Build.VERSION.SDK_INT}", e)
         }
     }
 
@@ -222,6 +253,8 @@ class Capture(
         } catch (_: Throwable) {
         }
         display = null
+        legacy?.release()
+        legacy = null
         try {
             reader?.setOnImageAvailableListener(null, null)
             reader?.close()
