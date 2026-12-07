@@ -19,6 +19,7 @@ object Hidden {
         val current = atClass.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }
         val getContext = atClass.getDeclaredMethod("getSystemContext")
         atClass.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(thread, true)
+        fillConfigurationController(atClass, thread)
         val previous = current.get(null)
         current.set(null, thread)
         try {
@@ -27,6 +28,22 @@ object Hidden {
             runCatching { current.set(null, previous) }.exceptionOrNull()?.let(e::addSuppressed)
             throw e
         }
+    }
+
+    /**
+     * ВРЕМЕННО (pynelo, 07.12.2026): на Android 16 у созданного вручную `ActivityThread` пусто `mConfigurationController`,
+     * и `getSystemContext()` падает с NullPointerException (`ConfigurationController.getConfiguration()`). Заполняем
+     * его, как scrcpy (`Workarounds.fillConfigurationController`) — убрать, когда автор сделает своё; см.
+     * docs/pcdock-requests/server-adb-android16-context.md (pynelo). Поля нет (старый Android) — ничего не делаем.
+     */
+    private fun fillConfigurationController(atClass: Class<*>, thread: Any) {
+        val field = runCatching { atClass.getDeclaredField("mConfigurationController") }.getOrNull() ?: return
+        field.isAccessible = true
+        if (field.get(thread) != null) return
+        val controller = Class.forName("android.app.ConfigurationController")
+        val internal = Class.forName("android.app.ActivityThreadInternal")
+        val ctor = controller.getDeclaredConstructor(internal).apply { isAccessible = true }
+        field.set(thread, ctor.newInstance(thread))
     }
 
     /** Системный контекст с именем пакета shell. */
