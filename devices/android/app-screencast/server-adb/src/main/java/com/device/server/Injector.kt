@@ -272,7 +272,15 @@ class Injector(private val screen: ScreenInfo) {
     private fun injectAccepted(event: InputEvent) {
         // InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1.
         val mode = if (waitForResult) 1 else 0
-        check(inject.invoke(manager, event, mode) == true) { "Android отклонил событие ввода" }
+        // ВРЕМЕННО (pynelo, 07.12.2026): причина отказа — из InvocationTargetException наружу (MIUI без «Отладка по USB
+        // (настройки безопасности)» — SecurityException «…requires INJECT_EVENTS permission»), иначе ПК видит только
+        // «InvocationTargetException» — убрать, когда автор сделает своё; см. docs/pcdock-requests/input-rejected.md (pynelo)
+        val accepted = try {
+            inject.invoke(manager, event, mode)
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.cause ?: e
+        }
+        check(accepted == true) { "Android отклонил событие ввода" }
     }
 
     /** Побудка: нажатие и отпускание KEYCODE_WAKEUP. */
