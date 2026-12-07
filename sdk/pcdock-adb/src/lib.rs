@@ -20,6 +20,10 @@ use pcdock_core::session::{Config, Event, Session, State, Transmit};
 /// Таймауты по умолчанию.
 pub const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// ВРЕМЕННО (pynelo, 07.12.2026): начало ошибки ввода, который Android отклонил; удерживаемое уже отпущено (ReleaseAll),
+/// связь цела — убрать, когда автор сделает своё; см. docs/pcdock-requests/input-rejected.md (pynelo).
+pub const INPUT_REJECTED: &str = "input_rejected: ";
+
 /// Источник фактов для фермы: устройства, видимые ADB-серверу. Нет сервера — пусто.
 pub struct AdbDiscovery {
     adb: Adb,
@@ -739,8 +743,18 @@ impl AdbLink {
                 if reply.ok {
                     return self.wait_rotation_ack();
                 }
-                // Телефон мог применить часть отчётов. Закрытие канала инициирует releaseAll.
-                return Err(LinkError::Gone(reply.body));
+                // ВРЕМЕННО (pynelo, 07.12.2026): Android отклонил событие (injectInputEvent = false) — это отказ
+                // команды, а не потеря телефона: явный ReleaseAll вместо закрытия канала, ошибка `input_rejected:`
+                // без переподключения — убрать, когда автор сделает своё; см. docs/pcdock-requests/input-rejected.md
+                // (pynelo). Не удалось отпустить — как у автора: закрытие канала инициирует releaseAll.
+                if release_all {
+                    return Err(LinkError::Gone(reply.body));
+                }
+                return match self.confirm_input(&InputCmd::ReleaseAll) {
+                    Ok(()) => Err(LinkError::Fatal(format!("{INPUT_REJECTED}{}", reply.body))),
+                    Err(LinkError::Fatal(e)) => Err(LinkError::Gone(format!("{}; releaseAll: {e}", reply.body))),
+                    Err(e) => Err(e),
+                };
             }
         }
         Err(LinkError::Gone("ADB-сервер не подтвердил применение ввода".into()))
@@ -1200,55 +1214,86 @@ mod tests {
         assert_eq!(seen.lock().unwrap().spawned_open, 0, "закрытие потока завершает процесс");
     }
 
-    #[test]
-    fn adb_link_pumps_session_over_tcp() {
-        // Пара сокетов: один конец у связи, другой играет телефон.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let phone = std::thread::spawn(move || {
+    /// Телефон для тестов связи: HELLO с `ADB_INPUT_ACK`, подтверждает пакеты ввода; `reject_first` — первый Android
+    /// отклоняет. Возвращает флаги пакетов ввода по порядку (0 — отчёты, 1 — ReleaseAll).
+    fn fake_phone(listener: TcpListener, reject_first: bool) -> std::thread::JoinHandle<Vec<u8>> {
+        use pcdock_core::packet::{CommandResult, PacketReader};
+        std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
-            // Читаем HELLO от хоста, отвечаем своим HELLO.
+            s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            let mut reader = PacketReader::new();
             let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).unwrap();
-            assert!(n > 0);
-            let hb = Hello {
-                version_max: 2,
-                version_min: 2,
-                capabilities: 0,
-                role: Role::Device,
-                name: "phone".into(),
-            }
-            .to_packet()
-            .encode();
-            s.write_all(&hb).unwrap();
-            // Держим сокет открытым, пока хост качает ввод: вычитываем всё
-            // до закрытия хостом (Ok(0)) или нескольких таймаутов подряд.
+            let mut inputs = Vec::new();
             let mut idle = 0;
             loop {
                 match s.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(_) => idle = 0,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::TimedOut
-                            || e.kind() == std::io::ErrorKind::WouldBlock =>
-                    {
+                    Ok(n) => {
+                        idle = 0;
+                        reader.push(&buf[..n]);
+                    }
+                    Err(_) => {
                         idle += 1;
-                        if idle >= 10 {
+                        if idle >= 15 {
                             break;
                         }
                     }
-                    Err(_) => break,
+                }
+                while let Some(p) = reader.next_packet() {
+                    match p.ptype {
+                        PacketType::Hello => {
+                            let hello = Hello {
+                                version_max: 2,
+                                version_min: 2,
+                                capabilities: caps::ADB_INPUT_ACK,
+                                role: Role::Device,
+                                name: "phone".into(),
+                            };
+                            s.write_all(&hello.to_packet().encode()).unwrap();
+                        }
+                        PacketType::AdbInput => {
+                            let req = u32::from_be_bytes(p.payload[..4].try_into().unwrap());
+                            inputs.push(p.flags);
+                            let ok = !(reject_first && inputs.len() == 1);
+                            let body = if ok { String::new() } else {
+                                "injection failed: java.lang.IllegalStateException: Android отклонил событие ввода".into()
+                            };
+                            s.write_all(&CommandResult { req, ok, body }.to_packet().encode()).unwrap();
+                        }
+                        _ => {}
+                    }
                 }
             }
-        });
+            inputs
+        })
+    }
+
+    /// Связь с подтверждением ввода (как `AdbLink::new`) поверх `fake_phone`, сессия активна.
+    fn active_link(addr: std::net::SocketAddr) -> AdbLink {
         let stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-        let mut link = AdbLink::with_stream(Session::new(Config::default()), stream);
+        let mut config = Config::default();
+        config.capabilities |= caps::ADB_INPUT_ACK;
+        let mut link = AdbLink::with_stream(Session::new(config), stream);
         link.session.start(1000);
-        // Насос: HELLO ушёл, ответ разобран — сессия активна.
-        link.poll().unwrap();
-        link.poll().unwrap();
+        for _ in 0..20 {
+            link.poll().unwrap();
+            if link.session.state() == State::Active {
+                break;
+            }
+        }
+        assert_eq!(link.session.state(), State::Active);
+        link
+    }
+
+    #[test]
+    fn adb_link_pumps_session_over_tcp() {
+        // Пара сокетов: один конец у связи, другой играет телефон (подтверждает ввод — ADB_INPUT_ACK обязателен
+        // для нажатий с 0.1.0-alpha.4; раньше телефон здесь молчал, и тест падал на «обновите APK сервера ADB»).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phone = fake_phone(listener, false);
+        let mut link = active_link(addr);
         assert!(link.is_connected());
         // Ввод уходит без ошибок (кнопка мыши при включённой мыши по умолчанию).
         link.input(&InputCmd::MouseButton { button: MouseButton::Left, down: true }).unwrap();
@@ -1267,5 +1312,24 @@ mod tests {
         link.shutdown();
         assert!(!link.is_connected());
         phone.join().unwrap();
+    }
+
+    /// ВРЕМЕННО (pynelo, 07.12.2026): отклонённое Android нажатие — ошибка команды `input_rejected:` и явный
+    /// ReleaseAll, канал не закрывается, следующий ввод проходит — убрать, когда автор сделает своё; см.
+    /// docs/pcdock-requests/input-rejected.md (pynelo).
+    #[test]
+    fn rejected_input_keeps_the_link_and_releases_all() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phone = fake_phone(listener, true);
+        let mut link = active_link(addr);
+        let tap = |phase| InputCmd::Touch { cid: 0, phase, x: 0.5, y: 0.5, width: None, height: None, pressure: None };
+        let err = link.input_confirmed(&tap(TouchPhase::Down)).unwrap_err();
+        assert!(matches!(&err, LinkError::Fatal(e) if e.starts_with(INPUT_REJECTED) && e.contains("отклонил событие ввода")), "{err}");
+        assert!(link.is_connected(), "отказ нажатия не рвёт связь");
+        link.input_confirmed(&tap(TouchPhase::Down)).unwrap();
+        link.input_confirmed(&tap(TouchPhase::Up)).unwrap();
+        link.shutdown();
+        assert_eq!(phone.join().unwrap(), [0, 1, 0, 0], "нажатие, ReleaseAll, затем следующее нажатие и отпускание");
     }
 }

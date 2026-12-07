@@ -604,6 +604,11 @@ impl Shared {
                     if owner.held.is_empty() && owner.cleanup.is_none() {
                         owners.remove(&phone);
                     }
+                } else if result.as_ref().is_err_and(|e| e.starts_with(pcdock_adb::INPUT_REJECTED)) {
+                    // ВРЕМЕННО (pynelo, 07.12.2026): Android отклонил ввод, связь уже отпустила всё (ReleaseAll) —
+                    // владельца снимаем сразу, иначе следующий ввод получает `busy` — убрать, когда автор сделает
+                    // своё; см. docs/pcdock-requests/input-rejected.md (pynelo).
+                    owners.remove(&phone);
                 } else {
                     // Команда могла примениться частично. Сначала освобождаем состояние.
                     owner.begin_cleanup();
