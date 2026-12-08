@@ -2,6 +2,7 @@ package com.device.media
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.graphics.Rect
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
@@ -21,7 +22,13 @@ import org.json.JSONObject
  *    если состояние не то; плитка «Интернет» открывает окно со своим переключателем Wi-Fi — нажимаем его; закрыть шторку.
  *    Xiaomi/MIUI с «Центром управления»: глобальное действие открывает левую шторку уведомлений, плитки там нет —
  *    "tile_not_found" за ~1,5 с; хост открывает правую шторку жестом от правого верхнего угла и повторяет запрос;
- * 4. ответ — по факту `WifiManager.isWifiEnabled` (ждём до [CONFIRM_MS]).
+ * 4. ответ — по факту `WifiManager.isWifiEnabled` (ждём до [CONFIRM_MS], но не дольше [BUDGET_MS] от начала).
+ *
+ * ВРЕМЕННО (pynelo, 08.12.2026): Samsung One UI 8 (Android 16) — большая плитка из двух кнопок с одним описанием
+ * («WiFi, <сеть>»): нажатие на всю плитку открывает окно Wi-Fi (showDetail), переключает только кнопка-значок внутри —
+ * при равной оценке берём вложенную кнопку ([inside]). Весь ответ укладывается в [BUDGET_MS]: хост ждёт
+ * `CompanionCall` 10 с, дольше — вместо кода ошибки «компаньон не ответил». Убрать, когда у автора будет своё
+ * (pynelo: docs/pcdock-requests/set-wifi.md).
  */
 object WifiToggle {
     private const val CONFIRM_MS = 10_000L
@@ -29,6 +36,8 @@ object WifiToggle {
     /** Xiaomi/MIUI: «Центр управления» — плитки в другой шторке; ждём недолго, дальше хост откроет её жестом */
     private const val XIAOMI_TILE_WAIT_MS = 1_200L
     private const val CLICK_SETTLE_MS = 3_000L
+    /** Весь ответ — до 8,5 с: хост (pcdock-client) ждёт `CompanionCall` 10 с */
+    private const val BUDGET_MS = 8_500L
 
     fun error(code: String, ms: Long, enabled: Boolean? = null): String {
         val j = JSONObject().put("ok", false).put("error", code)
@@ -53,14 +62,18 @@ object WifiToggle {
         } catch (e: Throwable) {
             false
         }
-        if (apiAccepted && waitState(wm, on, CONFIRM_MS)) return ok(on, "api", ms())
+        if (apiAccepted && waitState(wm, on, left(t0))) return ok(on, "api", ms())
 
         val svc = ScreenTreeService.instance ?: return error("no_service", ms(), wm.isWifiEnabled)
         val r = viaQuickSettings(svc, wm, on)
         close(svc)
         if (r != null) return error(r, ms(), wm.isWifiEnabled)
-        return if (waitState(wm, on, CONFIRM_MS)) ok(on, "quick_settings", ms()) else error("timeout", ms(), wm.isWifiEnabled)
+        return if (waitState(wm, on, left(t0))) ok(on, "quick_settings", ms()) else error("timeout", ms(), wm.isWifiEnabled)
     }
+
+    /** Сколько ещё ждать подтверждения: [CONFIRM_MS], но в пределах [BUDGET_MS] от начала команды */
+    private fun left(t0: Long): Long =
+        minOf(CONFIRM_MS, BUDGET_MS - (SystemClock.elapsedRealtime() - t0)).coerceAtLeast(0)
 
     private fun isXiaomi(): Boolean {
         val m = (Build.MANUFACTURER ?: "").lowercase()
@@ -169,9 +182,10 @@ object WifiToggle {
             walk(root, 0) { n ->
                 if (!n.isVisibleToUser) return@walk
                 val s = maxOf(score(norm(n.contentDescription)), score(norm(n.text)))
-                if (s > bestScore) {
+                if (s > 0 && s >= bestScore) {
                     val target = clickable(n)
-                    if (target != null) {
+                    // Равная оценка — только кнопка внутри найденной (значок большой плитки One UI 8)
+                    if (target != null && (s > bestScore || inside(bounds(target), bounds(best)))) {
                         best = target
                         bestScore = s
                     }
@@ -179,6 +193,18 @@ object WifiToggle {
             }
         }
         return best
+    }
+
+    private fun bounds(n: AccessibilityNodeInfo?): IntArray? {
+        val r = Rect()
+        n?.getBoundsInScreen(r) ?: return null
+        return intArrayOf(r.left, r.top, r.right, r.bottom)
+    }
+
+    /** Прямоугольник [l, t, r, b] `inner` лежит внутри `outer` и меньше его (не тот же узел) */
+    internal fun inside(inner: IntArray?, outer: IntArray?): Boolean {
+        if (inner == null || outer == null || inner.contentEquals(outer)) return false
+        return inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
     }
 
     /** Сам узел или ближайший нажимаемый предок (у плитки надпись — дочерний TextView). */
