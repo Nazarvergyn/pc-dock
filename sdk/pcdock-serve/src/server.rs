@@ -560,6 +560,7 @@ impl Shared {
     ) -> Result<(), String> {
         let effect = input_effect(&cmd);
         let changes_hold = matches!(&effect, InputEffect::Press(_) | InputEffect::Lift(_) | InputEffect::Clear(_));
+        let clears_all = matches!(&effect, InputEffect::Clear(None));
         let end = Instant::now() + Duration::from_secs(5);
         let mut owners = self.input_owners.lock().unwrap();
         if !matches!(&effect, InputEffect::None) {
@@ -567,7 +568,11 @@ impl Shared {
                 return Err("клиент отключился".into());
             }
             if let Some(owner) = owners.get(&phone) {
-                if owner.client != client || owner.cleanup.is_some() {
+                // ВРЕМЕННО (pynelo, 15.12.2026): во время уборки владелец может отпускать (Lift/ReleaseAll) — это
+                // и есть уборка; иначе отпускание после сбоя получало `busy` — убрать, когда автор сделает своё; см.
+                // docs/pcdock-requests/input-rejected.md (pynelo).
+                let releasing = matches!(&effect, InputEffect::Lift(_) | InputEffect::Clear(_));
+                if owner.client != client || (owner.cleanup.is_some() && !releasing) {
                     return Err(format!("busy: ввод телефона {phone} занят"));
                 }
             }
@@ -601,7 +606,8 @@ impl Shared {
                         InputEffect::Clear(None) => owner.held.clear(),
                         _ => {}
                     }
-                    if owner.held.is_empty() && owner.cleanup.is_none() {
+                    // Принятый ReleaseAll владельца — та же уборка, что идёт в фоне (pynelo, 15.12.2026).
+                    if owner.held.is_empty() && (owner.cleanup.is_none() || clears_all) {
                         owners.remove(&phone);
                     }
                 } else if result.as_ref().is_err_and(|e| e.starts_with(pcdock_adb::INPUT_REJECTED)) {

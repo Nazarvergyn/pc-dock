@@ -711,6 +711,29 @@ impl AdbLink {
     }
 
     fn confirm_input(&mut self, cmd: &InputCmd) -> Result<(), LinkError> {
+        let Err(body) = self.send_confirmed(cmd)? else { return Ok(()) };
+        // Отказ самого ReleaseAll, вызванного снаружи, — как у автора: закрытие канала инициирует releaseAll на телефоне.
+        if matches!(cmd, InputCmd::ReleaseAll) {
+            return Err(LinkError::Gone(body));
+        }
+        // ВРЕМЕННО (pynelo, 07.12.2026; 15.12.2026): Android отклонил событие (injectInputEvent = false) — это отказ
+        // команды, а не потеря телефона: явный ReleaseAll вместо закрытия канала, ошибка `input_rejected:` без
+        // переподключения. Телефон ответил и на ReleaseAll (пусть отказом: Android не принял ACTION_CANCEL уже
+        // отменённого жеста) — канал жив, это тоже `input_rejected:`; `Gone` — только если ответа нет или сокет упал.
+        // Исходная причина отказа остаётся в тексте. Убрать, когда автор сделает своё; см.
+        // docs/pcdock-requests/input-rejected.md (pynelo).
+        match self.send_confirmed(&InputCmd::ReleaseAll) {
+            Ok(Ok(())) => Err(LinkError::Fatal(format!("{INPUT_REJECTED}{body}"))),
+            Ok(Err(release)) => Err(LinkError::Fatal(format!("{INPUT_REJECTED}{body}; releaseAll: {release}"))),
+            Err(LinkError::Fatal(e)) => Err(LinkError::Fatal(format!("{INPUT_REJECTED}{body}; releaseAll: {e}"))),
+            Err(LinkError::Gone(e)) => Err(LinkError::Gone(format!("{body}; releaseAll: {e}"))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Отправляет ввод с подтверждением. Внешняя ошибка — беда канала или сессии; `Ok(Err(текст))` — телефон ответил
+    /// отказом (канал жив).
+    fn send_confirmed(&mut self, cmd: &InputCmd) -> Result<Result<(), String>, LinkError> {
         if self.session.state() != State::Active {
             return Err(LinkError::Fatal("сессия телефона ещё не готова".into()));
         }
@@ -741,20 +764,9 @@ impl AdbLink {
             self.poll_wire()?;
             if let Some(reply) = self.session.take_command_result(req) {
                 if reply.ok {
-                    return self.wait_rotation_ack();
+                    return self.wait_rotation_ack().map(Ok);
                 }
-                // ВРЕМЕННО (pynelo, 07.12.2026): Android отклонил событие (injectInputEvent = false) — это отказ
-                // команды, а не потеря телефона: явный ReleaseAll вместо закрытия канала, ошибка `input_rejected:`
-                // без переподключения — убрать, когда автор сделает своё; см. docs/pcdock-requests/input-rejected.md
-                // (pynelo). Не удалось отпустить — как у автора: закрытие канала инициирует releaseAll.
-                if release_all {
-                    return Err(LinkError::Gone(reply.body));
-                }
-                return match self.confirm_input(&InputCmd::ReleaseAll) {
-                    Ok(()) => Err(LinkError::Fatal(format!("{INPUT_REJECTED}{}", reply.body))),
-                    Err(LinkError::Fatal(e)) => Err(LinkError::Gone(format!("{}; releaseAll: {e}", reply.body))),
-                    Err(e) => Err(e),
-                };
+                return Ok(Err(reply.body));
             }
         }
         Err(LinkError::Gone("ADB-сервер не подтвердил применение ввода".into()))
@@ -1214,9 +1226,9 @@ mod tests {
         assert_eq!(seen.lock().unwrap().spawned_open, 0, "закрытие потока завершает процесс");
     }
 
-    /// Телефон для тестов связи: HELLO с `ADB_INPUT_ACK`, подтверждает пакеты ввода; `reject_first` — первый Android
+    /// Телефон для тестов связи: HELLO с `ADB_INPUT_ACK`, подтверждает пакеты ввода; первые `reject` пакетов Android
     /// отклоняет. Возвращает флаги пакетов ввода по порядку (0 — отчёты, 1 — ReleaseAll).
-    fn fake_phone(listener: TcpListener, reject_first: bool) -> std::thread::JoinHandle<Vec<u8>> {
+    fn fake_phone(listener: TcpListener, reject: usize) -> std::thread::JoinHandle<Vec<u8>> {
         use pcdock_core::packet::{CommandResult, PacketReader};
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -1254,7 +1266,7 @@ mod tests {
                         PacketType::AdbInput => {
                             let req = u32::from_be_bytes(p.payload[..4].try_into().unwrap());
                             inputs.push(p.flags);
-                            let ok = !(reject_first && inputs.len() == 1);
+                            let ok = inputs.len() > reject;
                             let body = if ok { String::new() } else {
                                 "injection failed: java.lang.IllegalStateException: Android отклонил событие ввода".into()
                             };
@@ -1292,7 +1304,7 @@ mod tests {
         // для нажатий с 0.1.0-alpha.4; раньше телефон здесь молчал, и тест падал на «обновите APK сервера ADB»).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let phone = fake_phone(listener, false);
+        let phone = fake_phone(listener, 0);
         let mut link = active_link(addr);
         assert!(link.is_connected());
         // Ввод уходит без ошибок (кнопка мыши при включённой мыши по умолчанию).
@@ -1321,12 +1333,35 @@ mod tests {
     fn rejected_input_keeps_the_link_and_releases_all() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let phone = fake_phone(listener, true);
+        let phone = fake_phone(listener, 1);
         let mut link = active_link(addr);
         let tap = |phase| InputCmd::Touch { cid: 0, phase, x: 0.5, y: 0.5, width: None, height: None, pressure: None };
         let err = link.input_confirmed(&tap(TouchPhase::Down)).unwrap_err();
         assert!(matches!(&err, LinkError::Fatal(e) if e.starts_with(INPUT_REJECTED) && e.contains("отклонил событие ввода")), "{err}");
         assert!(link.is_connected(), "отказ нажатия не рвёт связь");
+        link.input_confirmed(&tap(TouchPhase::Down)).unwrap();
+        link.input_confirmed(&tap(TouchPhase::Up)).unwrap();
+        link.shutdown();
+        assert_eq!(phone.join().unwrap(), [0, 1, 0, 0], "нажатие, ReleaseAll, затем следующее нажатие и отпускание");
+    }
+
+    /// ВРЕМЕННО (pynelo, 15.12.2026): Android отклонил и движение, и ACTION_CANCEL отпускания (ReleaseAll ответил
+    /// отказом) — канал жив, поэтому это `input_rejected:` с исходной причиной, а не «устройство пропало»; связь цела,
+    /// следующее нажатие проходит — убрать, когда автор сделает своё; см. docs/pcdock-requests/input-rejected.md (pynelo).
+    #[test]
+    fn rejected_release_all_keeps_the_link() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phone = fake_phone(listener, 2);
+        let mut link = active_link(addr);
+        let tap = |phase| InputCmd::Touch { cid: 0, phase, x: 0.5, y: 0.5, width: None, height: None, pressure: None };
+        let err = link.input_confirmed(&tap(TouchPhase::Down)).unwrap_err();
+        assert!(
+            matches!(&err, LinkError::Fatal(e) if e.starts_with(INPUT_REJECTED)
+                && e.contains("отклонил событие ввода") && e.contains("; releaseAll: ")),
+            "{err}"
+        );
+        assert!(link.is_connected(), "отказ ReleaseAll при живом канале не рвёт связь");
         link.input_confirmed(&tap(TouchPhase::Down)).unwrap();
         link.input_confirmed(&tap(TouchPhase::Up)).unwrap();
         link.shutdown();

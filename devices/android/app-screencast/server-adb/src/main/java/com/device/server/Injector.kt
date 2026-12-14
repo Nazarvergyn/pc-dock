@@ -128,8 +128,14 @@ class Injector(private val screen: ScreenInfo) {
             }
             val action = if (contacts.size == 1) MotionEvent.ACTION_UP
             else MotionEvent.ACTION_POINTER_UP or (known shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-            send(action, SystemClock.uptimeMillis(), s)
-            contacts.removeAt(known)
+            // ВРЕМЕННО (pynelo, 15.12.2026): палец отпущен и тогда, когда Android не принял отпускание (жест он уже
+            // отменил) — иначе палец «висит» в списке, а ACTION_CANCEL уборки тоже отклоняется; см.
+            // docs/pcdock-requests/input-rejected.md (pynelo)
+            try {
+                send(action, SystemClock.uptimeMillis(), s)
+            } finally {
+                contacts.removeAt(known)
+            }
         }
         return null
     }
@@ -155,10 +161,41 @@ class Injector(private val screen: ScreenInfo) {
             InputDevice.SOURCE_TOUCHSCREEN, 0,
         )
         try {
-            injectAccepted(e)
+            injectAccepted(e, touchActionName(action), debugRejects(action))
         } finally {
             e.recycle()
         }
+    }
+
+    // ВРЕМЕННО (pynelo, 15.12.2026): отладка отказов Android без «капризного» телефона. Есть файл
+    // /data/local/tmp/pcdock-reject-up — движение, отпускание и ACTION_CANCEL пальца применяются как обычно, но
+    // отвечают «Android отклонил событие ввода» (жест на телефоне не залипает); в файле `once` — один раз, затем файл
+    // удаляется. Создать может только shell (adb). Убрать вместе с латкой; см. docs/pcdock-requests/input-rejected.md
+    // (pynelo)
+    private var debugRejectCheckedAt = 0L
+    private var debugRejectMode: String? = null
+
+    private fun debugRejects(action: Int): Boolean {
+        val masked = action and MotionEvent.ACTION_MASK
+        if (masked == MotionEvent.ACTION_DOWN || masked == MotionEvent.ACTION_POINTER_DOWN) return false
+        val now = SystemClock.uptimeMillis()
+        if (now - debugRejectCheckedAt >= 1000) {
+            debugRejectCheckedAt = now
+            debugRejectMode = try {
+                java.io.File(DEBUG_REJECT_FILE).takeIf { it.exists() }?.readText()?.trim()
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        val mode = debugRejectMode ?: return false
+        if (mode == "once") {
+            debugRejectMode = null
+            try {
+                java.io.File(DEBUG_REJECT_FILE).delete()
+            } catch (_: Throwable) {
+            }
+        }
+        return true
     }
 
     // ----- мышь -----
@@ -218,7 +255,7 @@ class Injector(private val screen: ScreenInfo) {
             InputDevice.SOURCE_MOUSE, 0,
         )
         try {
-            injectAccepted(e)
+            injectAccepted(e, "mouse ${MotionEvent.actionToString(action)}")
         } finally {
             e.recycle()
         }
@@ -264,12 +301,12 @@ class Injector(private val screen: ScreenInfo) {
         val code = Keymap.androidKey(usage)
         if (code == 0) return false
         val e = KeyEvent(keyDownTimes[usage] ?: now, now, action, code, 0, meta, 0, 0, 0, InputDevice.SOURCE_KEYBOARD)
-        injectAccepted(e)
+        injectAccepted(e, if (action == KeyEvent.ACTION_DOWN) "key down" else "key up")
         if (action == KeyEvent.ACTION_DOWN) keyDownTimes[usage] = now else keyDownTimes.remove(usage)
         return true
     }
 
-    private fun injectAccepted(event: InputEvent) {
+    private fun injectAccepted(event: InputEvent, what: String, debugReject: Boolean = false) {
         // InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_RESULT = 1.
         val mode = if (waitForResult) 1 else 0
         // ВРЕМЕННО (pynelo, 07.12.2026): причина отказа — из InvocationTargetException наружу (MIUI без «Отладка по USB
@@ -280,14 +317,19 @@ class Injector(private val screen: ScreenInfo) {
         } catch (e: java.lang.reflect.InvocationTargetException) {
             throw e.cause ?: e
         }
-        check(accepted == true) { "Android отклонил событие ввода" }
+        // ВРЕМЕННО (pynelo, 15.12.2026): в тексте и в журнале — какое действие отклонено (down/move/up/cancel); см.
+        // docs/pcdock-requests/input-rejected.md (pynelo)
+        if (accepted != true || debugReject) {
+            Log.w(tag, "Android отклонил $what${if (debugReject) " (отладка: $DEBUG_REJECT_FILE)" else ""}")
+            throw InputRejected(what)
+        }
     }
 
     /** Побудка: нажатие и отпускание KEYCODE_WAKEUP. */
     fun wake(): String? = try {
         val now = SystemClock.uptimeMillis()
         for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            injectAccepted(KeyEvent(now, now, action, KeyEvent.KEYCODE_WAKEUP, 0, 0, 0, 0, 0, InputDevice.SOURCE_KEYBOARD))
+            injectAccepted(KeyEvent(now, now, action, KeyEvent.KEYCODE_WAKEUP, 0, 0, 0, 0, 0, InputDevice.SOURCE_KEYBOARD), "wake")
         }
         null
     } catch (e: Throwable) {
@@ -312,8 +354,16 @@ class Injector(private val screen: ScreenInfo) {
         }
         if (contacts.isNotEmpty()) {
             release("touch") {
-                send(MotionEvent.ACTION_CANCEL, now, screen.current())
-                contacts.clear()
+                // ВРЕМЕННО (pynelo, 15.12.2026): Android не принял ACTION_CANCEL — значит, жест он уже отменил сам:
+                // пальцы отпущены, это не сбой; список пальцев очищается в любом случае, иначе каждый следующий
+                // ReleaseAll снова шлёт отклоняемый CANCEL; см. docs/pcdock-requests/input-rejected.md (pynelo)
+                try {
+                    send(MotionEvent.ACTION_CANCEL, now, screen.current())
+                } catch (rejected: InputRejected) {
+                    Log.i(tag, "ACTION_CANCEL не принят: жест уже отменён Android, пальцы считаем отпущенными")
+                } finally {
+                    contacts.clear()
+                }
             }
         }
         if (mouseButtons != 0) {
@@ -339,6 +389,23 @@ class Injector(private val screen: ScreenInfo) {
         mouseScreen = null
         return failure
     }
+}
+
+/** ВРЕМЕННО (pynelo, 15.12.2026): файл отладочных отказов ввода, см. `Injector.debugRejects`. */
+internal const val DEBUG_REJECT_FILE = "/data/local/tmp/pcdock-reject-up"
+
+/** Android вернул false на injectInputEvent: событие `what` (down/move/up/cancel…) не принято. */
+internal class InputRejected(val what: String) : IllegalStateException("Android отклонил событие ввода ($what)")
+
+/** Короткое имя действия касания для журнала и текста отказа: down, pointer_down, move, up, pointer_up, cancel. */
+internal fun touchActionName(action: Int): String = when (action and MotionEvent.ACTION_MASK) {
+    MotionEvent.ACTION_DOWN -> "down"
+    MotionEvent.ACTION_POINTER_DOWN -> "pointer_down"
+    MotionEvent.ACTION_MOVE -> "move"
+    MotionEvent.ACTION_UP -> "up"
+    MotionEvent.ACTION_POINTER_UP -> "pointer_up"
+    MotionEvent.ACTION_CANCEL -> "cancel"
+    else -> "action $action"
 }
 
 internal fun geometryChanged(old: DisplayState?, new: DisplayState): Boolean =

@@ -64,4 +64,16 @@ class InjectorTest {
     fun captureRetryPauseGrowsToAMinute() {
         assertEquals(listOf(2L, 4L, 8L, 16L, 32L, 60L, 60L, 60L), listOf(1, 2, 3, 4, 5, 6, 7, 50).map { Main.captureRetryMs(it) / 1000 })
     }
+
+    // ВРЕМЕННО (pynelo, 15.12.2026): отказ Android называет действие — docs/pcdock-requests/input-rejected.md (pynelo)
+    @Test
+    fun rejectedInputNamesTheTouchAction() {
+        assertEquals("up", touchActionName(android.view.MotionEvent.ACTION_UP))
+        assertEquals("move", touchActionName(android.view.MotionEvent.ACTION_MOVE))
+        assertEquals("cancel", touchActionName(android.view.MotionEvent.ACTION_CANCEL))
+        assertEquals("pointer_up", touchActionName(android.view.MotionEvent.ACTION_POINTER_UP or (1 shl 8)))
+        val rejected = InputRejected("up")
+        assertTrue(rejected.message!!.startsWith("Android отклонил событие ввода"))
+        assertTrue(rejected is IllegalStateException)
+    }
 }
