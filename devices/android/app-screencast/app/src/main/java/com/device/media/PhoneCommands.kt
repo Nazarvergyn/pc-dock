@@ -44,6 +44,8 @@ object PhoneCommands {
             "SetWifi" -> JSONObject(WifiToggle.run(ctx, j.getBoolean("on")))
             "PublicIp" -> JSONObject(IpCheck.run(ctx, j.optString("url").ifEmpty { "https://api.ipify.org?format=json" }))
             "HttpLocal" -> JSONObject(HttpLocal.run(ctx, j.toString()))
+            "AppPermState" -> MediaAccess.state(ctx, j.getString("package"))
+            "OpenAppSettings" -> MediaAccess.openSettings(ctx, j.getString("package"))
             "ScreenTree" -> {
                 val after = j.optLong("after", -1)
                 val snapshot = ScreenTreeCache.read(after, j.optLong("wait_ms", 0))
