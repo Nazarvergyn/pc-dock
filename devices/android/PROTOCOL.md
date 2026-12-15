@@ -276,6 +276,11 @@ u8   max_fps        0 = без ограничения
 | `ScreenRecordStop` | `id` | `ok`, `path`, `bytes`, `duration_ms`, `frames`, `width`, `height`, `stopped_by` (`host`, `max_s`, `projection`) или `ok: false, error` (`no_frames`, `encoder_failed`, `not_found`) | добавка pynelo; после автоостановки отдаёт тот же итог |
 | `ScreenRecordRead` | `id`, `offset`, `max?` (до 1 МиБ, по умолчанию 512 КиБ) | `ok`, `offset`, `size`, `eof`, `data` (base64) | добавка pynelo; файл записи частями — передачи файлов без ADB в pc-dock нет |
 | `ScreenRecordDelete` | `id` | `ok`, `deleted` | добавка pynelo; забытые записи удаляются при следующей через сутки |
+| `PhoneSpace` | | `current_user`, `foreground_user`, `foreground_package`, `users` (`[{id, full, running}]`) | добавка pynelo; компаньон работает в пользователе на экране (AOA соединяется с ним), поэтому текущий пользователь — свой (`uid / 100000`); в `users` — свой (полный) и видимые ему профили (`LauncherApps.getProfiles`, `full: false`); другие полные пользователи без ADB не видны; пакет на экране — как `ForegroundApp` (нет права — `null`) |
+| `MediaToUser` | `src` (`/sdcard/…`), `user` | `path`, `duration_ms` | добавка pynelo; только свой пользователь: файл уже лежит у него, галерея пересканирует его (`MediaScannerConnection`), длительность видео — из галереи, если Android её даёт (без права на чтение медиа — `null`); другой пользователь — `needs_adb: …` |
+| `UserMediaDelete` | `user`, `paths?`, `older_than_days?` | `deleted` | добавка pynelo; только свой пользователь, `ContentResolver.delete` по `_data` или `relative_path LIKE 'DCIM/pynelo/%'` и `date_added`; чужие записи галереи Android удалять не даёт — `needs_adb: …`; другой пользователь — `needs_adb: …` |
+| `SwitchUser` | `user` | `current_user` | добавка pynelo; свой пользователь — сразу ответ; переключить телефон без ADB нельзя — `needs_adb: …` |
+| `LaunchAppUser` | `package`, `user` | `package` | добавка pynelo; свой пользователь — как `LaunchApp`; профиль, видимый этому пользователю (клон приложений, рабочий) — `LauncherApps.startMainActivity`; иначе `needs_adb: …` |
 
 ## 10. Очереди и таймауты
 

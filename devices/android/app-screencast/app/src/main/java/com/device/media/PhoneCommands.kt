@@ -53,6 +53,14 @@ object PhoneCommands {
             "ScreenRecordStop" -> ScreenRecord.stop(ctx, j.getString("id"))
             "ScreenRecordRead" -> ScreenRecord.read(ctx, j)
             "ScreenRecordDelete" -> ScreenRecord.delete(ctx, j.getString("id"))
+            "PhoneSpace" -> PhoneSpace.state(ctx)
+            "MediaToUser" -> PhoneSpace.mediaToUser(ctx, j.getString("src"), j.getInt("user"))
+            "UserMediaDelete" -> PhoneSpace.userMediaDelete(
+                ctx, j.getInt("user"), j.optJSONArray("paths"),
+                if (j.isNull("older_than_days")) null else j.getInt("older_than_days"),
+            )
+            "SwitchUser" -> PhoneSpace.switchUser(j.getInt("user"))
+            "LaunchAppUser" -> PhoneSpace.launch(ctx, j.getString("package"), j.getInt("user"))
             "ScreenTree" -> {
                 val after = j.optLong("after", -1)
                 val snapshot = ScreenTreeCache.read(after, j.optLong("wait_ms", 0))
