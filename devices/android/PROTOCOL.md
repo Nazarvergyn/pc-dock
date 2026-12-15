@@ -269,6 +269,9 @@ u8   max_fps        0 = без ограничения
 | `HttpLocal` | `method` (GET/POST), `url` (частный IPv4), `headers?`, `body?`, `timeout_ms?` | `ok`, `code`, `body`, `headers`, `ms` или `ok: false, error` | добавка pynelo; запрос через Wi-Fi телефона (админка роутера) |
 | `AppPermState` | `package` | `package`, `installed`, `sdk`, `images`, `video`, `selected`, `legacy` (true/false; null — не запрашивает) | добавка pynelo; `checkPermission` для основного пользователя телефона |
 | `OpenAppSettings` | `package` | `package` | добавка pynelo; экран «О приложении» (`ACTION_APPLICATION_DETAILS_SETTINGS`); выдать разрешение другому приложению без ADB нельзя — хост нажимает «Разрешить все» через службу спецвозможностей |
+| `SelfState` | | `version_code`, `version_name`, `sdk`, `accessibility`, `accessibility_running`, `overlay`, `usage`, `notifications` | добавка pynelo; что из настройки «один раз» уже сделано (без ADB) |
+| `OpenScreen` | `screen` (`accessibility`, `overlay`, `usage`, `url`), `url?` (https) | `started`, `notified` | добавка pynelo; экран настроек или ссылка на самом телефоне; из фона Android может не пустить — тогда уведомление с тем же переходом |
+| `AppProfiles` | `package` | `package`, `users` (id пользователей Android со значком пакета), `installed_here` | добавка pynelo; «второе пространство»/клонирование приложений (профили, видимые этому пользователю) |
 
 ## 10. Очереди и таймауты
 

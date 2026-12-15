@@ -46,6 +46,9 @@ object PhoneCommands {
             "HttpLocal" -> JSONObject(HttpLocal.run(ctx, j.toString()))
             "AppPermState" -> MediaAccess.state(ctx, j.getString("package"))
             "OpenAppSettings" -> MediaAccess.openSettings(ctx, j.getString("package"))
+            "SelfState" -> PhoneSetup.state(ctx)
+            "OpenScreen" -> PhoneSetup.open(ctx, j.getString("screen"), j.optString("url").ifEmpty { null })
+            "AppProfiles" -> PhoneSetup.profiles(ctx, j.getString("package"))
             "ScreenTree" -> {
                 val after = j.optLong("after", -1)
                 val snapshot = ScreenTreeCache.read(after, j.optLong("wait_ms", 0))
