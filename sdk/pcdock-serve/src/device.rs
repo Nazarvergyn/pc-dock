@@ -819,6 +819,75 @@ pub fn parse_ip(out: &str) -> Option<String> {
     s.parse::<std::net::IpAddr>().ok().map(|_| s.to_string())
 }
 
+// ВРЕМЕННО (pynelo): PublicIp по ADB на телефонах без curl и wget (Redmi Android 11: `curl: not found`,
+// `toybox: Unknown command wget`; OPPO Android 15 — «внешний адрес не получен», публикация стояла). `toybox nc`
+// есть везде: запрос HTTP/1.0 пишем сами. Только http:// — TLS через nc не сделать.
+
+/// `http://хост[:порт][/путь]` (уже прошёл `check_url`) → (хост, порт, путь); https и прочее — `None`.
+pub fn http_parts(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(split);
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|p| *p > 0)?),
+        None => (authority, 80),
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !host.starts_with(['-', '.']);
+    let path_ok = path.chars().all(|c| c.is_ascii_alphanumeric() || "/._?=&%-~+".contains(c));
+    if !host_ok || !path_ok {
+        return None;
+    }
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('?') {
+        format!("/{path}")
+    } else {
+        path.to_string()
+    };
+    Some((host.to_string(), port, path))
+}
+
+/// Запрос HTTP/1.0 через `toybox nc`. Вход nc держим открытым (`sleep 3`), иначе nc выходит до ответа (Redmi
+/// 15.12.2026). Хост и путь — из `http_parts` (без кавычек и пробелов); `%` в пути удваивается для printf.
+pub fn nc_http_command(url: &str) -> Option<String> {
+    let (host, port, path) = http_parts(url)?;
+    let path = path.replace('%', "%%");
+    let host_header = if port == 80 { host.clone() } else { format!("{host}:{port}") };
+    Some(format!(
+        "(printf 'GET {path} HTTP/1.0\\r\\nHost: {host_header}\\r\\nConnection: close\\r\\n\\r\\n'; sleep 3) | toybox nc -w 5 {host} {port}"
+    ))
+}
+
+/// Адрес из вывода PublicIp: весь вывод — адрес (curl, wget), иначе тело ответа HTTP после пустой строки (nc) или
+/// строки вывода с конца; строка — адрес текстом или JSON `{"ip": "…"}`. Ошибки оболочки (`curl: not found`) и
+/// заголовки адресом не считаются.
+pub fn parse_ip_reply(out: &str) -> Option<String> {
+    if let Some(ip) = parse_ip(out) {
+        return Some(ip);
+    }
+    let body = out
+        .find("HTTP/1.")
+        .map(|start| &out[start..])
+        .and_then(|reply| {
+            reply.find("\r\n\r\n").map(|end| &reply[end + 4..]).or_else(|| reply.find("\n\n").map(|end| &reply[end + 2..]))
+        })
+        .unwrap_or(out);
+    body.lines().rev().map(str::trim).find_map(|line| {
+        parse_ip(line).or_else(|| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            parse_ip(v["ip"].as_str()?)
+        })
+    })
+}
+
+/// Строка состояния ответа HTTP (`HTTP/1.1 301 Moved Permanently`), если она есть в выводе.
+pub fn http_status(out: &str) -> Option<&str> {
+    out.lines().map(str::trim).find(|l| l.starts_with("HTTP/1."))
+}
+
 fn line_value(out: &str, key: &str) -> Option<String> {
     out.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_string()))
 }
@@ -1750,11 +1819,17 @@ impl DeviceBackend for AdbDevice {
                     Some(u) => check_url(u)?,
                     None => "http://api.ipify.org".to_string(),
                 };
-                let out =
-                    self.sh_until(serial, &format!("curl -s -m 5 '{url}' || toybox wget -q -T 5 -O - '{url}'"), deadline)?;
-                parse_ip(&out)
-                    .map(|ip| json!({ "ip": ip }))
-                    .ok_or_else(|| "внешний адрес не получен".to_string())
+                let mut command = format!("curl -s -m 5 '{url}' || toybox wget -q -T 5 -O - '{url}'");
+                // ВРЕМЕННО (pynelo): в shell Android нет curl, а в toybox нет wget — третья попытка через toybox nc
+                if let Some(nc) = nc_http_command(&url) {
+                    command.push_str(" || ");
+                    command.push_str(&nc);
+                }
+                let out = self.sh_until(serial, &command, deadline)?;
+                parse_ip_reply(&out).map(|ip| json!({ "ip": ip })).ok_or_else(|| match http_status(&out) {
+                    Some(status) => format!("внешний адрес не получен: {status}"),
+                    None => "внешний адрес не получен".to_string(),
+                })
             }
             DeviceOp::Button { name } => {
                 let code = button_keycode(name).ok_or_else(|| format!("неизвестная кнопка: {name}"))?;
@@ -2076,6 +2151,32 @@ mod tests {
             companion_body(&DeviceOp::UserMediaDelete { user: 10, paths: vec![], older_than_days: None }).unwrap(),
             json!({"op": "UserMediaDelete", "user": 10, "paths": [], "older_than_days": null})
         );
+    }
+
+    #[test]
+    fn public_ip_over_toybox_nc() {
+        assert_eq!(http_parts("http://api.ipify.org"), Some(("api.ipify.org".into(), 80, "/".into())));
+        assert_eq!(http_parts("http://api.ipify.org?format=json"), Some(("api.ipify.org".into(), 80, "/?format=json".into())));
+        assert_eq!(http_parts("http://10.0.0.1:8080/ip/v4"), Some(("10.0.0.1".into(), 8080, "/ip/v4".into())));
+        for bad in ["https://api.ipify.org", "http://", "http://a.b:0/", "http://a.b:x/", "http://-a.b/", "http://a b/", "http://a.b/'x", "ftp://a.b"] {
+            assert_eq!(http_parts(bad), None, "{bad}");
+        }
+        assert_eq!(
+            nc_http_command("http://api.ipify.org").unwrap(),
+            "(printf 'GET / HTTP/1.0\\r\\nHost: api.ipify.org\\r\\nConnection: close\\r\\n\\r\\n'; sleep 3) | toybox nc -w 5 api.ipify.org 80"
+        );
+        let nc = nc_http_command("http://h.example:8080/a%20b").unwrap();
+        assert!(nc.contains("GET /a%%20b HTTP/1.0") && nc.contains("Host: h.example:8080") && nc.ends_with("nc -w 5 h.example 8080"), "{nc}");
+        assert_eq!(nc_http_command("https://app.pynelo.com/api/v1/ip"), None);
+        // curl и wget нет (Redmi Android 11), ответ nc — заголовки, пустая строка, адрес
+        let out = "/system/bin/sh: curl: not found\ntoybox: Unknown command wget\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\n89.232.6.15";
+        assert_eq!(parse_ip_reply(out), Some("89.232.6.15".into()));
+        assert_eq!(parse_ip_reply("HTTP/1.0 200 OK\r\n\r\n{\"ip\":\"2001:db8::1\"}\n"), Some("2001:db8::1".into()));
+        assert_eq!(parse_ip_reply(" 1.2.3.4\n"), Some("1.2.3.4".into()));
+        let moved = "curl: not found\nHTTP/1.1 301 Moved Permanently\r\nLocation: https://x/\r\n\r\nMoved Permanently";
+        assert_eq!(parse_ip_reply(moved), None);
+        assert_eq!(http_status(moved), Some("HTTP/1.1 301 Moved Permanently"));
+        assert_eq!(parse_ip_reply("curl: not found\ntoybox: Unknown command wget\n"), None);
     }
 
     #[test]

@@ -149,7 +149,7 @@
 | `CompanionCall` | `phone`, `call` (`{"op": …}`) | команда прямо компаньону по [протоколу ПК ↔ Android](../../devices/android/PROTOCOL.md#9-команды-компаньону-без-adb), `data` ответа компаньона |
 | `CompanionRestart` | `phone` | остановить и запустить приложение-компаньон; `data.accessibility_was_on`: была ли включена служба спецвозможностей |
 | `CompanionInstall` | `phone`, `path`, `sha256?` | `InstallApk` APK компаньона, затем права и запуск; ответ как у `CompanionPermissions` |
-| `PublicIp` | `phone`, `url?` | `data.ip`; `url`: свой адрес проверки (http/https, в ответе адрес в тексте) |
+| `PublicIp` | `phone`, `url?` | `data.ip`; `url`: свой адрес проверки (http/https, в ответе адрес текстом или JSON `{"ip": …}`). По ADB: `curl`, затем `toybox wget`, затем (добавка pynelo, только `http://`) запрос HTTP/1.0 через `toybox nc` — на многих телефонах нет ни curl, ни wget; `https://` без curl не проверить. Нет адреса — ошибка со строкой состояния HTTP, если она была |
 | `SetWifi` | `phone`, `on` | `data.previous`: был ли Wi-Fi включён |
 | `StayAwake` | `phone`, `on` | `data.previous`: прежнее значение настройки |
 | `ScreenState` | `phone` | `wakefulness`, `on`, `locked` |
