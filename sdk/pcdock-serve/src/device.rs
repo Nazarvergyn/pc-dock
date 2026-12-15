@@ -861,6 +861,32 @@ pub fn nc_http_command(url: &str) -> Option<String> {
     ))
 }
 
+/// Куда идёт запрос через nc: сам адрес, если он http://; https через nc не сделать — тогда эхо адреса по http
+/// (`http://api.ipify.org/`, только адрес текстом, без секретов).
+pub const NC_FALLBACK_URL: &str = "http://api.ipify.org/";
+
+const VIA_MARK: &str = "pcdock-via:";
+
+/// Команда PublicIp по ADB: curl → toybox wget → nc (HTTP/1.0). Удачная попытка дописывает строку
+/// `pcdock-via:curl|wget|nc` — по ней ответ говорит, чем получен адрес. `url` прошёл `check_url`.
+pub fn public_ip_command(url: &str) -> String {
+    let nc = nc_http_command(url)
+        .or_else(|| nc_http_command(NC_FALLBACK_URL))
+        .expect("NC_FALLBACK_URL — http://");
+    format!(
+        "{{ curl -s -m 5 '{url}' && echo && echo {VIA_MARK}curl; }} || \
+         {{ toybox wget -q -T 5 -O - '{url}' && echo && echo {VIA_MARK}wget; }} || \
+         {{ {nc}; echo; echo {VIA_MARK}nc; }}"
+    )
+}
+
+/// Вывод PublicIp → (вывод без строки-метки, чем получен: `curl`, `wget`, `nc` или `None`).
+pub fn split_via(out: &str) -> (String, Option<String>) {
+    let via = out.lines().rev().find_map(|l| l.trim().strip_prefix(VIA_MARK)).map(str::to_string);
+    let rest = out.lines().filter(|l| !l.trim().starts_with(VIA_MARK)).collect::<Vec<_>>().join("\n");
+    (rest, via)
+}
+
 /// Адрес из вывода PublicIp: весь вывод — адрес (curl, wget), иначе тело ответа HTTP после пустой строки (nc) или
 /// строки вывода с конца; строка — адрес текстом или JSON `{"ip": "…"}`. Ошибки оболочки (`curl: not found`) и
 /// заголовки адресом не считаются.
@@ -1819,17 +1845,14 @@ impl DeviceBackend for AdbDevice {
                     Some(u) => check_url(u)?,
                     None => "http://api.ipify.org".to_string(),
                 };
-                let mut command = format!("curl -s -m 5 '{url}' || toybox wget -q -T 5 -O - '{url}'");
                 // ВРЕМЕННО (pynelo): в shell Android нет curl, а в toybox нет wget — третья попытка через toybox nc
-                if let Some(nc) = nc_http_command(&url) {
-                    command.push_str(" || ");
-                    command.push_str(&nc);
-                }
-                let out = self.sh_until(serial, &command, deadline)?;
-                parse_ip_reply(&out).map(|ip| json!({ "ip": ip })).ok_or_else(|| match http_status(&out) {
+                let out = self.sh_until(serial, &public_ip_command(&url), deadline)?;
+                let (out, via) = split_via(&out);
+                let ip = parse_ip_reply(&out).ok_or_else(|| match http_status(&out) {
                     Some(status) => format!("внешний адрес не получен: {status}"),
                     None => "внешний адрес не получен".to_string(),
-                })
+                })?;
+                Ok(json!({ "ip": ip, "via": via }))
             }
             DeviceOp::Button { name } => {
                 let code = button_keycode(name).ok_or_else(|| format!("неизвестная кнопка: {name}"))?;
@@ -2177,6 +2200,23 @@ mod tests {
         assert_eq!(parse_ip_reply(moved), None);
         assert_eq!(http_status(moved), Some("HTTP/1.1 301 Moved Permanently"));
         assert_eq!(parse_ip_reply("curl: not found\ntoybox: Unknown command wget\n"), None);
+        // https (адрес pynelo) — nc идёт к эху адреса по http, http — к самому адресу
+        let https = public_ip_command("https://app.pynelo.com/api/v1/ip");
+        assert!(https.starts_with("{ curl -s -m 5 'https://app.pynelo.com/api/v1/ip' && echo && echo pcdock-via:curl; } || "), "{https}");
+        assert!(https.contains("{ toybox wget -q -T 5 -O - 'https://app.pynelo.com/api/v1/ip' && echo && echo pcdock-via:wget; } || "), "{https}");
+        assert!(https.contains(&format!("{{ {}; echo; echo pcdock-via:nc; }}", nc_http_command("http://api.ipify.org/").unwrap())), "{https}");
+        // Ровно эта строка проверена на Redmi Android 11 (15.12.2026): curl и wget нет, адрес — через nc
+        assert_eq!(
+            https,
+            "{ curl -s -m 5 'https://app.pynelo.com/api/v1/ip' && echo && echo pcdock-via:curl; } || { toybox wget -q -T 5 -O - 'https://app.pynelo.com/api/v1/ip' && echo && echo pcdock-via:wget; } || { (printf 'GET / HTTP/1.0\\r\\nHost: api.ipify.org\\r\\nConnection: close\\r\\n\\r\\n'; sleep 3) | toybox nc -w 5 api.ipify.org 80; echo; echo pcdock-via:nc; }"
+        );
+        let http = public_ip_command("http://10.0.0.1:8080/ip");
+        assert!(http.contains("Host: 10.0.0.1:8080") && http.contains("toybox nc -w 5 10.0.0.1 8080") && !http.contains("ipify"), "{http}");
+        let (rest, via) = split_via(&format!("{out}\npcdock-via:nc\n"));
+        assert_eq!((parse_ip_reply(&rest), via.as_deref()), (Some("89.232.6.15".into()), Some("nc")));
+        let (rest, via) = split_via("1.2.3.4\npcdock-via:curl\n");
+        assert_eq!((parse_ip_reply(&rest), via.as_deref()), (Some("1.2.3.4".into()), Some("curl")));
+        assert_eq!(split_via("x").1, None);
     }
 
     #[test]
