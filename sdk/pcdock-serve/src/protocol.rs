@@ -268,6 +268,37 @@ pub enum ClientMsg {
     CompanionRestart {
         phone: u32,
     },
+    /// ВРЕМЕННО (pynelo): пространства телефона (пользователи Android). `data`: `current_user`, `foreground_user`,
+    /// `foreground_package`, `users` (`[{id, full, running}]`).
+    PhoneSpace {
+        phone: u32,
+    },
+    /// ВРЕМЕННО (pynelo): файл `/sdcard/…` — в галерею пользователя `user` по тому же пути. `data`: `path`, `duration_ms`.
+    MediaToUser {
+        phone: u32,
+        src: String,
+        user: u32,
+    },
+    /// ВРЕМЕННО (pynelo): убрать из галереи пользователя `user` файлы `paths` или всё в `DCIM/pynelo/` старше N дней.
+    UserMediaDelete {
+        phone: u32,
+        user: u32,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        older_than_days: Option<u32>,
+    },
+    /// ВРЕМЕННО (pynelo): переключить телефон на пользователя и дождаться. `data.current_user`.
+    SwitchUser {
+        phone: u32,
+        user: u32,
+    },
+    /// ВРЕМЕННО (pynelo): открыть приложение в пользователе телефона (профиль: клон приложений, рабочий профиль).
+    LaunchAppUser {
+        phone: u32,
+        package: String,
+        user: u32,
+    },
     /// Начать запись касаний человека в сценарий (по ADB). Ответ `RecordState`; дальше событие `RecordState` при каждом изменении.
     RecordStart {
         phone: u32,

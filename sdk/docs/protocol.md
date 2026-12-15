@@ -82,7 +82,7 @@
 Команды `DeviceInfo`, `DeviceStats`, `AppInfo`, `ForceStop`, `ClearAppData`, `UninstallApp`, `InstallApk`, `Logcat`, `SetMobileData`,
 `StayAwake`, `ScreenState`, `Button` отвечают событием `{"ev":"DeviceResult","phone":N,"op":"ИМЯ","data":{…}}` (с тем же `id`). Выполняются
 по ADB в общем пуле с ограниченной очередью (при заполнении возвращается `Error`); у телефона должен быть известен серийник и доступен ADB, иначе ответ `Error`.
-`pcdockd --no-device-ops` отключает эти команды. Для AOA часть команд выполняется компаньоном. Поиск по UI использует кэш службы спецвозможностей; при недоступном кэше ADB использует `uiautomator dump`.
+`pcdockd --no-device-ops` отключает эти команды. Для AOA часть команд выполняется компаньоном. Добавка pynelo: телефон по USB (AOA), у которого ADB этого серийника сейчас нет (отладка по USB не разрешена, `offline`, нет сервера ADB), тоже получает через компаньона каждую команду, которую компаньон умеет (`PhoneSpace`, `LaunchApp`, `Info`…), а не ошибку ADB; с ADB — как раньше. Поиск по UI использует кэш службы спецвозможностей; при недоступном кэше ADB использует `uiautomator dump`.
 
 Элемент экрана (`UiFind`, `UiDump` …): `text`, `desc`, `id`, `class`, `package`, `kind`, `bounds` `[l,t,r,b]` в пикселях, `x`, `y` (центр), `w`, `h` в долях экрана
 (готовы для касания), `clickable`, `enabled`, `checked`, `focused`, `scrollable`. Селектор: `text`, `text_contains`, `id` (целиком или короткое имя), `desc`,
@@ -164,6 +164,11 @@
 | `TypeText` | `phone`, `text` | набрать текст в поле в фокусе (по ADB печатный ASCII) |
 | `NetworkInfo` | `phone` | `data.online`, `data.local_ip`, `data.interface` |
 | `SetAirplaneMode` | `phone`, `on` | режим полёта |
+| `PhoneSpace` | `phone` | `data.current_user`, `data.foreground_user`, `data.foreground_package` (пользователь и пакет окна на экране), `data.users` (`[{id, full, running}]`: `full` — полный пользователь, своё «пространство»; профиль — клон приложений, рабочий профиль). Добавка pynelo |
+| `MediaToUser` | `phone`, `src` (`/sdcard/…`, фото или видео), `user` (1…10000) | файл основного пользователя — в галерею пользователя `user` по тому же пути: `data.path` (`/storage/emulated/<user>/…`), `data.duration_ms` (видео; ждём до 10 с, нет — `null`). Повтор того же файла заменяет прежнюю запись. Ошибки: `not_found: …` (нет файла), `failed: … шаг size/insert/id/write/verify: …`. Добавка pynelo |
+| `UserMediaDelete` | `phone`, `user` (1…10000), `paths?` (`/storage/emulated/<user>/…`), `older_than_days?` (1…3650) | убрать из галереи пользователя файлы `paths` и/или всё в `DCIM/pynelo/` старше N дней; нужен хотя бы один из двух. Добавка pynelo |
+| `SwitchUser` | `phone`, `user` (0…10000) | переключить телефон на пользователя (`am switch-user`) и дождаться (до 30 с, иначе `timeout: …`): `data.current_user`. Добавка pynelo |
+| `LaunchAppUser` | `phone`, `package`, `user` (0…10000) | открыть приложение в пользователе телефона (`am start --user`; профиль — поверх текущего); нет значка запуска там — `not_found: …`; блок-лист запуска действует. Добавка pynelo |
 | `SetBlocklist` | `packages` | список подсказок запуска (маска `*` в начале или конце), общий на демон; `Ok` |
 | `SetStream` | `phone, video, audio` | |
 | `FilePut` | `phone, dest, size, media?` | `FileReady {transfer}`, затем данные клиента (тип 3), итог `FileDone`/`FileFailed` |

@@ -25,7 +25,9 @@ use pcdock_farm::{Farm, FarmEvent};
 use pcdock_net::{Handler, Hub, MAX_PACKET_SIZE};
 use serde_json::{json, Value};
 
-use super::device::{check_package, companion_body, is_blocked, DeviceBackend, DeviceOp};
+use super::device::{
+    check_package, check_space_op, companion_body, is_blocked, route_via_companion, DeviceBackend, DeviceOp,
+};
 use super::files::{FileOptions, FileTransferState, DEFAULT_ROOTS, MAX_FILE};
 use super::protocol::{encode_audio, encode_video, ClientMsg, ServerMsg, PKG_AUDIO, PKG_FILE, PKG_VIDEO};
 use super::record::{element_target, exact_target, gesture_step, Input, Ranges, Recording, Tracker};
@@ -507,6 +509,7 @@ const VIEW_OPS: &[&str] = &[
     "ScreenState",
     "NetworkInfo",
     "MobileNetworkInfo",
+    "PhoneSpace",
 ];
 const INPUT_OPS: &[&str] = &[
     "TouchEx",
@@ -523,7 +526,17 @@ const INPUT_OPS: &[&str] = &[
     "Button",
     "TypeText",
 ];
-const FILE_OPS: &[&str] = &["FilePut", "FileGet", "FileList", "FileDelete", "FileCancel", "FileCancelRequest"];
+const FILE_OPS: &[&str] = &[
+    "FilePut",
+    "FileGet",
+    "FileList",
+    "FileDelete",
+    "FileCancel",
+    "FileCancelRequest",
+    // ВРЕМЕННО (pynelo): файлы постов в галерее другого пользователя
+    "MediaToUser",
+    "UserMediaDelete",
+];
 const ADMIN_OPS: &[&str] =
     &["InstallApk", "CompanionInstall", "UninstallApp", "ClearAppData", "SetPackageVerifier", "SetBlocklist", "Pin", "Unpin"];
 
@@ -1524,6 +1537,23 @@ impl Handler<ClientState> for Handle {
             ClientMsg::SetAirplaneMode { phone, on } => {
                 device_call(phone, Ok(DeviceOp::SetAirplane { on }))
             }
+            ClientMsg::PhoneSpace { phone } => device_call(phone, Ok(DeviceOp::PhoneSpace)),
+            ClientMsg::MediaToUser { phone, src, user } => {
+                let op = DeviceOp::MediaToUser { src, user };
+                device_call(phone, check_space_op(&op).map(|_| op))
+            }
+            ClientMsg::UserMediaDelete { phone, user, paths, older_than_days } => {
+                let op = DeviceOp::UserMediaDelete { user, paths, older_than_days };
+                device_call(phone, check_space_op(&op).map(|_| op))
+            }
+            ClientMsg::SwitchUser { phone, user } => {
+                let op = DeviceOp::SwitchUser { user };
+                device_call(phone, check_space_op(&op).map(|_| op))
+            }
+            ClientMsg::LaunchAppUser { phone, package, user } => {
+                let op = DeviceOp::LaunchAppUser { package, user };
+                device_call(phone, check_space_op(&op).map(|_| op))
+            }
             ClientMsg::Button { phone, name } => {
                 let op = if super::device::button_keycode(&name).is_some() {
                     Ok(DeviceOp::Button { name })
@@ -1637,7 +1667,10 @@ impl Handle {
         }
         let package = match &op {
             DeviceOp::LaunchApp { package, .. } => Some(package.as_str()),
-            DeviceOp::CompanionCall { body } if body["op"] == "LaunchApp" => body["package"].as_str(),
+            DeviceOp::LaunchAppUser { package, .. } => Some(package.as_str()),
+            DeviceOp::CompanionCall { body } if body["op"] == "LaunchApp" || body["op"] == "LaunchAppUser" => {
+                body["package"].as_str()
+            }
             _ => None,
         };
         if let Some(package) = package {
@@ -1667,10 +1700,15 @@ impl Handle {
         };
         // Буфер обмена по ADB недоступен; без серийника (AOA) ADB тоже нет: идём через компаньона на телефоне.
         let aoa_tree = info.transport == Some(pcdock_core::link::Transport::Usb) && op.reads_tree();
-        let via_companion = matches!(
-            op,
-            DeviceOp::GetClipboard | DeviceOp::SetClipboard { .. } | DeviceOp::CompanionCall { .. }
-        ) || info.serial.is_none();
+        // ВРЕМЕННО (pynelo): USB-телефон, у которого ADB этого серийника сейчас нет (отладка не разрешена), — тоже
+        // через компаньона, если он команду умеет (`route_via_companion`).
+        let via_companion = route_via_companion(
+            matches!(op, DeviceOp::GetClipboard | DeviceOp::SetClipboard { .. } | DeviceOp::CompanionCall { .. }),
+            info.serial.is_some(),
+            info.transport == Some(pcdock_core::link::Transport::Usb) && !aoa_tree,
+            companion_body(&op).is_some(),
+            || info.serial.as_deref().is_some_and(|serial| backend.adb_ready(serial)),
+        );
         let companion = if via_companion { companion_body(&op) } else { None };
         if via_companion && companion.is_none() && info.serial.is_none() && !aoa_tree {
             return fail("у телефона неизвестен серийник: нужен ADB (компаньон эту команду не умеет)".into());
@@ -2392,6 +2430,11 @@ fn map_input(msg: ClientMsg) -> Result<(PhoneId, InputCmd), String> {
         | ClientMsg::CompanionRestart { .. }
         | ClientMsg::CompanionCall { .. }
         | ClientMsg::CompanionInstall { .. }
+        | ClientMsg::PhoneSpace { .. }
+        | ClientMsg::MediaToUser { .. }
+        | ClientMsg::UserMediaDelete { .. }
+        | ClientMsg::SwitchUser { .. }
+        | ClientMsg::LaunchAppUser { .. }
         | ClientMsg::SetAirplaneMode { .. }
         | ClientMsg::LaunchApp { .. }
         | ClientMsg::ListApps { .. }

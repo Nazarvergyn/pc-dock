@@ -49,10 +49,16 @@ impl LinkFactory for IdleFactory {
 #[derive(Default)]
 struct Fake {
     calls: Mutex<Vec<(String, DeviceOp, Vec<String>)>>,
+    /// ADB этого серийника недоступен (отладка по USB не разрешена).
+    no_adb: bool,
 }
 
 impl DeviceBackend for Fake {
     fn display_rotation(&self, _: &str) -> Option<u8> { Some(0) }
+
+    fn adb_ready(&self, _: &str) -> bool {
+        !self.no_adb
+    }
 
     fn input_lines(
         &self,
@@ -108,9 +114,13 @@ fn serve(serial: Option<&str>, device: Option<Arc<Fake>>) -> Serve {
 }
 
 fn device_server(serial: Option<&str>, device: Option<Arc<dyn DeviceBackend>>) -> Serve {
+    transport_server(Transport::Adb, serial, device)
+}
+
+fn transport_server(transport: Transport, serial: Option<&str>, device: Option<Arc<dyn DeviceBackend>>) -> Serve {
     let mut farm = Farm::new();
     let sighting = Sighting {
-        transport: Transport::Adb,
+        transport,
         address: "ADDR".into(),
         serial: serial.map(String::from),
         issue: None,
@@ -258,6 +268,8 @@ fn blocklist_stops_launch_but_not_other_apps() {
         assert!(r["detail"].as_str().unwrap().contains("блок-лист"));
         let r =
             c.ask(json!({"op": "CompanionCall", "phone": p, "call": {"op": "LaunchApp", "package": pkg}}));
+        assert!(r["detail"].as_str().unwrap().contains("блок-лист"), "{r}");
+        let r = c.ask(json!({"op": "LaunchAppUser", "phone": p, "package": pkg, "user": 999}));
         assert!(r["detail"].as_str().unwrap().contains("блок-лист"), "{r}");
     }
     let r = c.ask(json!({"op": "LaunchApp", "phone": p, "package": "com.good.app"}));
@@ -540,4 +552,88 @@ fn list_explains_why_a_phone_is_not_ready_and_bad_check_url_is_rejected() {
     let p = phone_id(&mut c);
     let r = c.ask(json!({"op": "PublicIp", "phone": p, "url": "http://ok.example/ip"}));
     assert_eq!(r["ev"], "DeviceResult", "{r}");
+}
+
+/// ВРЕМЕННО (pynelo): команды пространств телефона доходят до исполнителя с теми же аргументами, плохие — нет.
+#[test]
+fn phone_space_commands_reach_the_backend_and_bad_ones_do_not() {
+    let fake = Arc::new(Fake::default());
+    let server = serve(Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
+    let p = phone_id(&mut c);
+    for bad in [
+        json!({"op": "MediaToUser", "phone": p, "src": "/sdcard/DCIM/a.mp4", "user": 0}),
+        json!({"op": "MediaToUser", "phone": p, "src": "/sdcard/a b.mp4", "user": 10}),
+        json!({"op": "MediaToUser", "phone": p, "src": "/sdcard/a.txt", "user": 10}),
+        json!({"op": "UserMediaDelete", "phone": p, "user": 10, "paths": [], "older_than_days": null}),
+        json!({"op": "UserMediaDelete", "phone": p, "user": 10, "paths": ["/storage/emulated/0/a.mp4"]}),
+        json!({"op": "SwitchUser", "phone": p, "user": -1}),
+        json!({"op": "SwitchUser", "phone": p, "user": 10001}),
+        json!({"op": "LaunchAppUser", "phone": p, "package": "x; reboot", "user": 10}),
+    ] {
+        let r = c.ask(bad.clone());
+        assert_eq!(r["ev"], "Error", "{bad} -> {r}");
+    }
+    assert!(fake.calls.lock().unwrap().is_empty());
+    let cmds = [
+        ("PhoneSpace", json!({}), DeviceOp::PhoneSpace),
+        (
+            "MediaToUser",
+            json!({"src": "/sdcard/DCIM/pynelo/p/00.mp4", "user": 10}),
+            DeviceOp::MediaToUser { src: "/sdcard/DCIM/pynelo/p/00.mp4".into(), user: 10 },
+        ),
+        (
+            "UserMediaDelete",
+            json!({"user": 10, "paths": [], "older_than_days": 7}),
+            DeviceOp::UserMediaDelete { user: 10, paths: vec![], older_than_days: Some(7) },
+        ),
+        ("SwitchUser", json!({"user": 0}), DeviceOp::SwitchUser { user: 0 }),
+        (
+            "LaunchAppUser",
+            json!({"package": "com.instagram.android", "user": 999}),
+            DeviceOp::LaunchAppUser { package: "com.instagram.android".into(), user: 999 },
+        ),
+    ];
+    for (op, extra, _) in &cmds {
+        let mut m = extra.clone();
+        m["op"] = json!(op);
+        m["phone"] = json!(p);
+        let r = c.ask(m);
+        assert_eq!((r["ev"].as_str(), r["op"].as_str()), (Some("DeviceResult"), Some(*op)), "{op}: {r}");
+    }
+    let calls = fake.calls.lock().unwrap();
+    let got: Vec<DeviceOp> = calls.iter().map(|c| c.1.clone()).collect();
+    assert_eq!(got, cmds.into_iter().map(|c| c.2).collect::<Vec<_>>());
+}
+
+/// ВРЕМЕННО (pynelo): USB-телефон, у которого ADB не разрешён, получает команду через компаньона (а не ошибку ADB);
+/// с ADB — по-прежнему ADB; команда, которой компаньон не умеет, — к ADB как раньше.
+#[test]
+fn usb_phone_without_adb_goes_through_the_companion() {
+    let fake = Arc::new(Fake { no_adb: true, ..Default::default() });
+    let server = transport_server(Transport::Usb, Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
+    let p = phone_id(&mut c);
+    for m in [
+        json!({"op": "PhoneSpace", "phone": p}),
+        json!({"op": "SwitchUser", "phone": p, "user": 10}),
+        json!({"op": "DeviceInfo", "phone": p}),
+    ] {
+        let r = c.ask(m.clone());
+        // Связи с компаньоном в тесте нет: ошибка именно компаньона, до ADB дело не доходит
+        assert_eq!(r["ev"], "Error", "{m} -> {r}");
+        assert!(r["detail"].as_str().unwrap().contains("компаньон"), "{m} -> {r}");
+    }
+    assert!(fake.calls.lock().unwrap().is_empty());
+    let r = c.ask(json!({"op": "DeviceStats", "phone": p}));
+    assert_eq!(r["ev"], "DeviceResult", "{r}");
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+
+    let fake = Arc::new(Fake::default());
+    let server = transport_server(Transport::Usb, Some("SER1"), Some(fake.clone()));
+    let mut c = Conn::open(server.run_tcp("127.0.0.1:0").unwrap());
+    let p = phone_id(&mut c);
+    let r = c.ask(json!({"op": "PhoneSpace", "phone": p}));
+    assert_eq!(r["ev"], "DeviceResult", "{r}");
+    assert_eq!(fake.calls.lock().unwrap()[0].1, DeviceOp::PhoneSpace);
 }

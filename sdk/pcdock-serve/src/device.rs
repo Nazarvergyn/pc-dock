@@ -140,6 +140,29 @@ pub enum DeviceOp {
         path: String,
         sha256: Option<String>,
     },
+    // ВРЕМЕННО (pynelo): пространства телефона (пользователи Android) и файлы постов в галерее другого пользователя.
+    /// Текущий пользователь, пользователь и пакет окна на экране, список пользователей.
+    PhoneSpace,
+    /// Файл `/sdcard/…` основного пользователя — в галерею пользователя `user` по тому же пути.
+    MediaToUser {
+        src: String,
+        user: u32,
+    },
+    /// Убрать из галереи пользователя `user` файлы `paths` или всё в `DCIM/pynelo/` старше `older_than_days`.
+    UserMediaDelete {
+        user: u32,
+        paths: Vec<String>,
+        older_than_days: Option<u32>,
+    },
+    /// Переключить телефон на пользователя (`am switch-user`) и дождаться.
+    SwitchUser {
+        user: u32,
+    },
+    /// Открыть приложение в пользователе телефона (профиль: клон приложений, рабочий профиль).
+    LaunchAppUser {
+        package: String,
+        user: u32,
+    },
 }
 
 /// Пакет приложения-компаньона на телефоне.
@@ -204,6 +227,11 @@ impl DeviceOp {
             Self::InputRanges => "InputRanges",
             Self::CompanionCall { .. } => "CompanionCall",
             Self::CompanionInstall { .. } => "CompanionInstall",
+            Self::PhoneSpace => "PhoneSpace",
+            Self::MediaToUser { .. } => "MediaToUser",
+            Self::UserMediaDelete { .. } => "UserMediaDelete",
+            Self::SwitchUser { .. } => "SwitchUser",
+            Self::LaunchAppUser { .. } => "LaunchAppUser",
         }
     }
 }
@@ -244,6 +272,12 @@ pub trait DeviceBackend: Send + Sync {
     ) -> Result<(), String> {
         Err("запись касаний по этому пути не поддерживается".into())
     }
+
+    /// ВРЕМЕННО (pynelo): можно ли сейчас выполнить команду по ADB этого серийника (`device`, а не `unauthorized`,
+    /// `offline` или нет сервера ADB). Нет — USB-телефон получает команду через компаньона (`via_companion`).
+    fn adb_ready(&self, _serial: &str) -> bool {
+        true
+    }
 }
 
 /// Исполнитель по ADB.
@@ -251,6 +285,7 @@ pub struct AdbDevice {
     adb: Adb,
     server_apk: Option<std::path::PathBuf>,
     screen_tree_retry: Mutex<HashMap<String, Instant>>,
+    adb_ready_cache: Mutex<HashMap<String, (Instant, bool)>>,
 }
 
 impl AdbDevice {
@@ -260,6 +295,7 @@ impl AdbDevice {
             adb: adb_server.map(Adb::new).unwrap_or_else(Adb::local),
             server_apk: None,
             screen_tree_retry: Mutex::default(),
+            adb_ready_cache: Mutex::default(),
         }
     }
 
@@ -329,8 +365,227 @@ pub fn companion_body(op: &DeviceOp) -> Option<Value> {
         DeviceOp::Button { name } => json!({"op": "Button", "name": name}),
         DeviceOp::ScreenState => json!({"op": "ScreenState"}),
         DeviceOp::NetworkInfo => json!({"op": "NetworkInfo"}),
+        DeviceOp::PhoneSpace => json!({"op": "PhoneSpace"}),
+        DeviceOp::MediaToUser { src, user } => json!({"op": "MediaToUser", "src": src, "user": user}),
+        DeviceOp::UserMediaDelete { user, paths, older_than_days } => {
+            json!({"op": "UserMediaDelete", "user": user, "paths": paths, "older_than_days": older_than_days})
+        }
+        DeviceOp::SwitchUser { user } => json!({"op": "SwitchUser", "user": user}),
+        DeviceOp::LaunchAppUser { package, user } => {
+            json!({"op": "LaunchAppUser", "package": package, "user": user})
+        }
         _ => return None,
     })
+}
+
+/// ВРЕМЕННО (pynelo): идти ли через компаньона. Как у автора: буфер обмена и `CompanionCall` — всегда, без
+/// серийника (AOA) — всегда. Добавка: телефон по USB, компаньон команду умеет, а ADB этого серийника сейчас нет
+/// (отладка не разрешена, `offline`, нет сервера ADB) — тоже компаньон, а не ошибка ADB. `adb_ready` спрашивается
+/// только в этом случае.
+pub fn route_via_companion(forced: bool, serial_known: bool, usb: bool, has_body: bool, adb_ready: impl FnOnce() -> bool) -> bool {
+    forced || !serial_known || (usb && has_body && !adb_ready())
+}
+
+// ---------- ВРЕМЕННО (pynelo): пространства телефона и галерея другого пользователя ----------
+//
+// Перенесено из моста pynelo (app/src-tauri/src/dock/bridge/files.rs, docs/pcdock-requests/second-space-media.md):
+// те же команды, разбор и ответы. «Второе пространство» — другой пользователь Android: FilePut кладёт файлы
+// основному пользователю (`/sdcard` оболочки ADB — всегда пользователь 0), Instagram в пространстве 10 их не видит.
+// Хранилище другого пользователя оболочке недоступно (`/storage/emulated/10`: Permission denied, Redmi 15.12.2026),
+// а галерея — доступна: `content insert --user N` создаёт запись (файл MediaStore выбирает сам:
+// `/storage/emulated/N/<relative_path>/<имя>`), `content write --user N` пишет в неё байты, после записи галерея
+// сама сканирует файл (длительность видео есть).
+
+/// Сколько ждать запись файла в галерею другого пользователя (видео поста — до сотен МБ).
+const SPACE_WRITE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Уборка галереи пользователя.
+const SPACE_CLEAN_TIMEOUT: Duration = Duration::from_secs(180);
+/// Сколько ждать длительность видео в галерее после записи (Redmi 10.12.2026: ~3 с).
+const SPACE_MEDIA_WAIT: Duration = Duration::from_secs(10);
+/// Сколько ждать переключения телефона на другого пользователя (экран блокировки, загрузка пространства).
+const SPACE_SWITCH_WAIT: Duration = Duration::from_secs(30);
+const SPACE_POLL: Duration = Duration::from_millis(500);
+
+fn safe_path_chars(p: &str) -> bool {
+    p.len() <= 512
+        && !p.split('/').any(|s| s == "..")
+        && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+}
+
+/// Путь на телефоне: только `/sdcard/…`, без `..`, кавычек и пробелов (уходит в shell).
+pub fn check_sdcard_path(p: &str) -> Result<(), String> {
+    if p.starts_with("/sdcard/") && safe_path_chars(p) {
+        Ok(())
+    } else {
+        Err(format!("недопустимый путь на телефоне: {p:?}"))
+    }
+}
+
+/// Путь в хранилище пользователя `user`: `/storage/emulated/<user>/…` с теми же ограничениями.
+pub fn check_user_path(p: &str, user: u32) -> Result<(), String> {
+    if p.starts_with(&format!("/storage/emulated/{user}/")) && safe_path_chars(p) {
+        Ok(())
+    } else {
+        Err(format!("недопустимый путь на телефоне: {p:?}"))
+    }
+}
+
+/// Проверка аргументов команд пространств до телефона. Пользователь Android: 0…10 000 (обычные — 0, 10, 11…;
+/// клоны прошивок — 95, 150, 999); галерея другого пользователя — не 0.
+pub fn check_space_op(op: &DeviceOp) -> Result<(), String> {
+    let other = |user: u32| if (1..=10_000).contains(&user) { Ok(()) } else { Err("user — 1…10000".to_string()) };
+    let any = |user: u32| if user <= 10_000 { Ok(()) } else { Err("user — 0…10000".to_string()) };
+    match op {
+        DeviceOp::MediaToUser { src, user } => {
+            other(*user)?;
+            check_sdcard_path(src)?;
+            media_kind(src).map(|_| ()).ok_or_else(|| format!("не фото и не видео в /sdcard: {src:?}"))
+        }
+        DeviceOp::UserMediaDelete { user, paths, older_than_days } => {
+            other(*user)?;
+            if paths.is_empty() && older_than_days.is_none() {
+                return Err("paths | older_than_days".into());
+            }
+            if paths.len() > 256 {
+                return Err("paths — до 256".into());
+            }
+            if older_than_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+                return Err("older_than_days — 1…3650".into());
+            }
+            paths.iter().try_for_each(|p| check_user_path(p, *user))
+        }
+        DeviceOp::SwitchUser { user } => any(*user),
+        DeviceOp::LaunchAppUser { package, user } => {
+            any(*user)?;
+            check_package(package)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `am get-current-user` + первая строка `…ResumedActivity…` из `dumpsys activity activities` → (текущий пользователь,
+/// пользователь и пакет окна на экране). Строка окна: `mResumedActivity: ActivityRecord{129a24f u0 com.miui.home/.Launcher t2}`
+/// (Android 11), `ResumedActivity: ActivityRecord{21581044 u10 com.instagram.android/… t8}` (Android 16).
+pub fn parse_phone_space(out: &str) -> (Option<u64>, Option<u64>, Option<String>) {
+    let current = out
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|l| l.parse().ok());
+    let fg = out.lines().filter(|l| l.contains("ResumedActivity") && l.contains("ActivityRecord{")).find_map(|l| {
+        let rec = l.split("ActivityRecord{").nth(1)?;
+        let mut it = rec.split_whitespace();
+        let _hash = it.next()?;
+        let user = it.next()?.strip_prefix('u')?.parse::<u64>().ok()?;
+        let pkg = it.next()?.split('/').next()?.to_string();
+        Some((user, pkg))
+    });
+    (current, fg.as_ref().map(|x| x.0), fg.map(|x| x.1))
+}
+
+/// `pm list users` → `[{id, full, running}]`: `UserInfo{10:Second space:400} running` → полный ли (флаг FULL 0x400),
+/// запущен ли. Профили (клон приложений, рабочий профиль) — не полные: их приложения открываются поверх текущего
+/// пользователя (`am start --user N`), в полного — только переключением телефона.
+pub fn parse_users(out: &str) -> Vec<Value> {
+    out.lines()
+        .filter_map(|l| {
+            let rest = l.split("UserInfo{").nth(1)?;
+            let (inner, tail) = rest.split_once('}')?;
+            let id = inner.split(':').next()?.trim().parse::<u64>().ok()?;
+            let flags = inner.rsplit(':').next().and_then(|f| u64::from_str_radix(f.trim(), 16).ok()).unwrap_or(0);
+            Some(json!({ "id": id, "full": flags & 0x400 != 0, "running": tail.contains("running") }))
+        })
+        .collect()
+}
+
+/// Строка `cmd package resolve-activity --brief` → компонент (`пакет/активность`), последняя строка с `/`.
+pub fn parse_component(out: &str) -> Option<String> {
+    out.lines().map(str::trim).rfind(|l| l.contains('/') && !l.contains(' ')).map(String::from)
+}
+
+/// Таблица галереи и тип файла по расширению (`None` — не фото и не видео).
+pub fn media_kind(p: &str) -> Option<(&'static str, &'static str)> {
+    let ext = p.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
+    Some(match ext.as_str() {
+        "mp4" => ("video", "video/mp4"),
+        "mov" => ("video", "video/quicktime"),
+        "m4v" => ("video", "video/x-m4v"),
+        "3gp" => ("video", "video/3gpp"),
+        "webm" => ("video", "video/webm"),
+        "mkv" => ("video", "video/x-matroska"),
+        "jpg" | "jpeg" => ("images", "image/jpeg"),
+        "png" => ("images", "image/png"),
+        "webp" => ("images", "image/webp"),
+        "heic" => ("images", "image/heic"),
+        "gif" => ("images", "image/gif"),
+        _ => return None,
+    })
+}
+
+/// `/sdcard/…` → `/storage/emulated/0/…`: так путь лежит в `_data` галереи.
+pub fn storage_path(p: &str) -> String {
+    match p.strip_prefix("/sdcard") {
+        Some(rest) => format!("/storage/emulated/0{rest}"),
+        None => p.to_string(),
+    }
+}
+
+/// Команды переноса `/sdcard/<rel>` в галерею пользователя `user`: (путь там, убрать прежнюю запись, создать запись,
+/// узнать её id и размер). Пути проверены `check_sdcard_path` — без кавычек и пробелов.
+pub fn to_user_cmds(src: &str, user: u32) -> Option<(String, String, String, String)> {
+    let rel = src.strip_prefix("/sdcard/")?;
+    let (dir, name) = rel.rsplit_once('/')?;
+    let (table, mime) = media_kind(name)?;
+    let dest = format!("/storage/emulated/{user}/{rel}");
+    let del = format!("content delete --user {user} --uri content://media/external/file --where \"_data='{dest}'\"");
+    let ins = format!(
+        "content insert --user {user} --uri content://media/external/{table}/media --bind _display_name:s:{name} --bind relative_path:s:{dir}/ --bind mime_type:s:{mime}"
+    );
+    let id = format!(
+        "content query --user {user} --uri content://media/external/{table}/media --projection _id:_size --where \"_data='{dest}'\""
+    );
+    Some((dest, del, ins, id))
+}
+
+/// `_id=…` и `_size=…` из первой строки `content query`.
+pub fn parse_id_size(out: &str) -> (Option<u64>, Option<u64>) {
+    let row = out.lines().find(|l| l.trim_start().starts_with("Row:")).unwrap_or("");
+    let num = |k: &str| {
+        row.split(k)
+            .nth(1)
+            .and_then(|v| v.split(|c: char| c == ',' || c.is_whitespace()).next())
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    (num("_id="), num("_size="))
+}
+
+/// Ответ `content query … --projection _data:duration` → длительность, мс; `duration=NULL`, 0, «No result found.» — `None`.
+pub fn parse_duration(out: &str) -> Option<u64> {
+    out.lines()
+        .filter(|l| l.trim_start().starts_with("Row:"))
+        .filter_map(|l| {
+            let v = l.split("duration=").nth(1)?;
+            v.split(|c: char| c == ',' || c.is_whitespace()).next()?.parse::<u64>().ok()
+        })
+        .find(|d| *d > 0)
+}
+
+/// Уборка папки постов в галерее пользователя: файлы, добавленные раньше `before` (UTC, с).
+pub fn clean_user_cmd(user: u32, before: i64) -> String {
+    format!(
+        "content delete --user {user} --uri content://media/external/file --where \"relative_path LIKE 'DCIM/pynelo/%' AND date_added < {before}\""
+    )
+}
+
+/// Главная строка ошибки команды Android: с `Error`/`Exception`, иначе первая непустая.
+fn main_line(text: &str) -> &str {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next().unwrap_or("");
+    lines.find(|l| l.contains("Error") || l.contains("Exception")).unwrap_or(first)
+}
+
+fn failed_text(text: &str) -> bool {
+    text.contains("Error") || text.contains("Exception")
 }
 
 // ---------- разбор вывода команд (без телефона, проверяется тестами) ----------
@@ -920,6 +1175,126 @@ impl AdbDevice {
     }
 }
 
+// ВРЕМЕННО (pynelo): пространства телефона по ADB (см. выше, перенос из моста pynelo).
+impl AdbDevice {
+    fn phone_space(&self, serial: &str) -> Result<Value, String> {
+        let out = self.sh(serial, "am get-current-user; dumpsys activity activities | grep -m 3 ResumedActivity")?;
+        let (current, user, package) = parse_phone_space(&out);
+        let current = current.ok_or("failed: телефон не сказал текущего пользователя")?;
+        let users = self.sh(serial, "pm list users").map(|o| parse_users(&o)).unwrap_or_default();
+        Ok(json!({ "current_user": current, "foreground_user": user, "foreground_package": package, "users": users }))
+    }
+
+    fn current_user(&self, serial: &str) -> Option<u32> {
+        self.sh(serial, "am get-current-user").ok()?.trim().parse().ok()
+    }
+
+    fn switch_user(&self, serial: &str, user: u32) -> Result<Value, String> {
+        let out = self.sh(serial, &format!("am switch-user {user}"))?;
+        if failed_text(&out) {
+            return Err(format!("failed: {}", main_line(&out)));
+        }
+        let start = Instant::now();
+        loop {
+            if self.current_user(serial) == Some(user) {
+                return Ok(json!({ "current_user": user }));
+            }
+            if start.elapsed() >= SPACE_SWITCH_WAIT {
+                return Err(format!("timeout: телефон не переключился в пространство {user}"));
+            }
+            std::thread::sleep(SPACE_POLL);
+        }
+    }
+
+    fn launch_app_user(&self, serial: &str, package: &str, user: u32) -> Result<Value, String> {
+        let out = self.sh(
+            serial,
+            &format!(
+                "cmd package resolve-activity --brief --user {user} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {package}"
+            ),
+        )?;
+        let component = parse_component(&out)
+            .ok_or_else(|| format!("not_found: {package} не стоит в пространстве телефона {user}"))?;
+        // Компонент пришёл с телефона: в shell — только в одинарных кавычках и без них внутри
+        if !component.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '$')) {
+            return Err(format!("failed: странный компонент запуска: {component:?}"));
+        }
+        let out = self.sh(serial, &format!("am start --user {user} -n '{component}'"))?;
+        if failed_text(&out) {
+            return Err(format!("failed: {}", main_line(&out)));
+        }
+        Ok(json!({}))
+    }
+
+    /// Файл основного пользователя — в галерею пользователя `user` (запись галереи + байты), видео — с ожиданием
+    /// длительности. Сбой — с шагом (size → insert → id → write → verify) в тексте ошибки.
+    fn media_to_user(&self, serial: &str, src: &str, user: u32) -> Result<Value, String> {
+        let mut step = "size";
+        self.media_to_user_steps(serial, src, user, &mut step).map_err(|e| {
+            let (code, text) = e.split_once(": ").filter(|(code, _)| *code == "not_found").unwrap_or(("failed", &e));
+            format!("{code}: MediaToUser {src} → пространство {user}, шаг {step}: {text}")
+        })
+    }
+
+    fn media_to_user_steps(&self, serial: &str, src: &str, user: u32, step: &mut &'static str) -> Result<Value, String> {
+        let (dest, del, ins, idq) =
+            to_user_cmds(src, user).ok_or_else(|| format!("не фото и не видео в /sdcard: {src:?}"))?;
+        let size = self.sh(serial, &format!("stat -c %s {src}"))?.trim().parse::<u64>().ok().filter(|s| *s > 0);
+        let Some(size) = size else { return Err(format!("not_found: на телефоне нет файла {src}")) };
+        // Повтор: прежняя копия убирается, иначе галерея назовёт новую «00 (1).mp4»
+        let _ = self.sh(serial, &del);
+        *step = "insert";
+        let out = self.sh(serial, &ins)?;
+        if failed_text(&out) {
+            return Err(format!("галерея пользователя телефона {user} не приняла файл: {}", main_line(&out)));
+        }
+        *step = "id";
+        let (id, _) = parse_id_size(&self.sh(serial, &idq)?);
+        let id = id.ok_or_else(|| format!("в галерее пользователя телефона {user} нет записи {dest}"))?;
+        let (table, _) = media_kind(src).unwrap_or(("images", ""));
+        *step = "write";
+        let write = format!("content write --user {user} --uri content://media/external/{table}/media/{id} < {}", storage_path(src));
+        let out = self.adb.exec_text_with_timeout(serial, &write, SPACE_WRITE_TIMEOUT)?;
+        if failed_text(&out) {
+            return Err(format!("файл не записан пользователю телефона {user}: {}", main_line(&out)));
+        }
+        *step = "verify";
+        let (_, got) = parse_id_size(&self.sh(serial, &idq)?);
+        if got != Some(size) {
+            let got = got.map_or_else(|| "?".to_string(), |g| g.to_string());
+            return Err(format!("у пользователя телефона {user} {got} байт вместо {size}"));
+        }
+        let mut duration = None;
+        if table == "video" {
+            let q = format!(
+                "content query --user {user} --uri content://media/external/video/media --projection _data:duration --where \"_data='{dest}'\""
+            );
+            let start = Instant::now();
+            loop {
+                duration = self.sh(serial, &q).ok().and_then(|o| parse_duration(&o));
+                if duration.is_some() || start.elapsed() >= SPACE_MEDIA_WAIT {
+                    break;
+                }
+                std::thread::sleep(SPACE_POLL);
+            }
+        }
+        Ok(json!({ "path": dest, "duration_ms": duration }))
+    }
+
+    fn user_media_delete(&self, serial: &str, user: u32, paths: &[String], days: Option<u32>) -> Result<Value, String> {
+        let mut cmds: Vec<String> = paths
+            .iter()
+            .map(|p| format!("content delete --user {user} --uri content://media/external/file --where \"_data='{p}'\""))
+            .collect();
+        if let Some(days) = days {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            cmds.push(clean_user_cmd(user, now - i64::from(days) * 86_400));
+        }
+        self.adb.exec_text_with_timeout(serial, &cmds.join("; "), SPACE_CLEAN_TIMEOUT)?;
+        Ok(json!({}))
+    }
+}
+
 pub(crate) fn tree_result(tree: &crate::ui::UiTree, op: &DeviceOp) -> Result<Value, String> {
     match op {
         DeviceOp::UiDump => Ok(json!({ "width": tree.width, "height": tree.height,
@@ -1386,7 +1761,39 @@ impl DeviceBackend for AdbDevice {
                 self.run_checked(serial, &format!("input keyevent {code}"))?;
                 Ok(json!({}))
             }
+            DeviceOp::PhoneSpace
+            | DeviceOp::MediaToUser { .. }
+            | DeviceOp::UserMediaDelete { .. }
+            | DeviceOp::SwitchUser { .. }
+            | DeviceOp::LaunchAppUser { .. } => {
+                check_space_op(op).map_err(|e| format!("bad_request: {e}"))?;
+                match op {
+                    DeviceOp::MediaToUser { src, user } => self.media_to_user(serial, src, *user),
+                    DeviceOp::UserMediaDelete { user, paths, older_than_days } => {
+                        self.user_media_delete(serial, *user, paths, *older_than_days)
+                    }
+                    DeviceOp::SwitchUser { user } => self.switch_user(serial, *user),
+                    DeviceOp::LaunchAppUser { package, user } => self.launch_app_user(serial, package, *user),
+                    _ => self.phone_space(serial),
+                }
+            }
         }
+    }
+
+    fn adb_ready(&self, serial: &str) -> bool {
+        let now = Instant::now();
+        if let Some(&(at, ready)) = self.adb_ready_cache.lock().unwrap().get(serial) {
+            if now.duration_since(at) < Duration::from_secs(2) {
+                return ready;
+            }
+        }
+        let ready = self
+            .adb
+            .device_states()
+            .map(|states| states.iter().any(|(s, state)| s == serial && state == "device"))
+            .unwrap_or(false);
+        self.adb_ready_cache.lock().unwrap().insert(serial.to_string(), (now, ready));
+        ready
     }
 }
 
@@ -1558,6 +1965,117 @@ mod tests {
             is_blocked(&l, "com.bad.app") && is_blocked(&l, "org.evil.x") && is_blocked(&l, "a.b.cloner")
         );
         assert!(!is_blocked(&l, "com.bad.app2") && !is_blocked(&l, "org.good") && !is_blocked(&[], "x.y"));
+    }
+
+    /// Второе пространство (pynelo, 15.12.2026): разбор ответов телефона и команды галереи другого пользователя —
+    /// те же случаи, что в тестах моста pynelo (Redmi Android 11, Galaxy Android 16).
+    #[test]
+    fn second_space_parsing() {
+        let a11 = "0\n    mResumedActivity: ActivityRecord{129a24f u0 com.miui.home/.launcher.Launcher t2}\n";
+        assert_eq!(parse_phone_space(a11), (Some(0), Some(0), Some("com.miui.home".into())));
+        let a16 = "10\n  ResumedActivity: ActivityRecord{21581044 u10 com.instagram.android/com.instagram.mainactivity.MainActivity t8}\n";
+        assert_eq!(parse_phone_space(a16), (Some(10), Some(10), Some("com.instagram.android".into())));
+        assert_eq!(parse_phone_space("0\n"), (Some(0), None, None));
+        let users = parse_users("Users:\n\tUserInfo{0:Owner:c13} running\n\tUserInfo{10:Second space:400}\n\tUserInfo{999:XSpace:801010}\n");
+        assert_eq!(
+            users,
+            vec![
+                json!({"id": 0, "full": true, "running": true}),
+                json!({"id": 10, "full": true, "running": false}),
+                json!({"id": 999, "full": false, "running": false})
+            ]
+        );
+        let (dest, del, ins, id) = to_user_cmds("/sdcard/DCIM/pynelo/p1/00.mp4", 10).unwrap();
+        assert_eq!(dest, "/storage/emulated/10/DCIM/pynelo/p1/00.mp4");
+        assert_eq!(
+            del,
+            "content delete --user 10 --uri content://media/external/file --where \"_data='/storage/emulated/10/DCIM/pynelo/p1/00.mp4'\""
+        );
+        assert_eq!(
+            ins,
+            "content insert --user 10 --uri content://media/external/video/media --bind _display_name:s:00.mp4 --bind relative_path:s:DCIM/pynelo/p1/ --bind mime_type:s:video/mp4"
+        );
+        assert!(id.starts_with("content query --user 10 --uri content://media/external/video/media --projection _id:_size"));
+        assert!(to_user_cmds("/sdcard/DCIM/pynelo/p1/cover.jpg", 10).unwrap().2.contains("external/images/media"));
+        assert_eq!(to_user_cmds("/sdcard/DCIM/pynelo/p1/x.txt", 10), None, "не фото и не видео");
+        assert_eq!(to_user_cmds("/storage/emulated/0/x.mp4", 10), None, "только /sdcard/…");
+        assert_eq!(parse_id_size("Row: 0 _id=1000000018, _size=3999934\n"), (Some(1000000018), Some(3999934)));
+        assert_eq!(parse_id_size("No result found.\n"), (None, None));
+        assert_eq!(parse_duration("Row: 0 _data=/storage/emulated/10/a.mp4, duration=15033\n"), Some(15033));
+        assert_eq!(parse_duration("Row: 0 _data=/storage/emulated/10/a.mp4, duration=NULL\n"), None);
+        assert_eq!(
+            parse_component("com.instagram.android/com.instagram.mainactivity.LauncherActivity\n"),
+            Some("com.instagram.android/com.instagram.mainactivity.LauncherActivity".into())
+        );
+        assert_eq!(parse_component("priority=0 preferredOrder=0\nNo activity found\n"), None);
+        assert!(check_user_path("/storage/emulated/10/DCIM/pynelo/p/00.mp4", 10).is_ok());
+        for bad in ["/storage/emulated/0/DCIM/a.mp4", "/storage/emulated/10/../0/a", "/storage/emulated/10/a b", "/sdcard/a.mp4"] {
+            assert!(check_user_path(bad, 10).is_err(), "{bad}");
+        }
+        assert_eq!(
+            clean_user_cmd(10, 1700000000),
+            "content delete --user 10 --uri content://media/external/file --where \"relative_path LIKE 'DCIM/pynelo/%' AND date_added < 1700000000\""
+        );
+        assert_eq!(main_line("\nStarting: Intent\nError: Activity not started\n"), "Error: Activity not started");
+    }
+
+    #[test]
+    fn space_arguments_are_checked() {
+        let ok = [
+            DeviceOp::MediaToUser { src: "/sdcard/DCIM/pynelo/p/00.mp4".into(), user: 10 },
+            DeviceOp::UserMediaDelete { user: 10, paths: vec!["/storage/emulated/10/DCIM/pynelo/p/00.mp4".into()], older_than_days: None },
+            DeviceOp::UserMediaDelete { user: 999, paths: vec![], older_than_days: Some(7) },
+            DeviceOp::SwitchUser { user: 0 },
+            DeviceOp::LaunchAppUser { package: "com.instagram.android".into(), user: 999 },
+        ];
+        for op in ok {
+            assert!(check_space_op(&op).is_ok(), "{op:?}");
+        }
+        let bad = [
+            DeviceOp::MediaToUser { src: "/sdcard/DCIM/a.mp4".into(), user: 0 },
+            DeviceOp::MediaToUser { src: "/sdcard/DCIM/a.mp4".into(), user: 10_001 },
+            DeviceOp::MediaToUser { src: "/data/x.mp4".into(), user: 10 },
+            DeviceOp::MediaToUser { src: "/sdcard/a b.mp4".into(), user: 10 },
+            DeviceOp::MediaToUser { src: "/sdcard/a.mp4;reboot".into(), user: 10 },
+            DeviceOp::MediaToUser { src: "/sdcard/DCIM/x.txt".into(), user: 10 },
+            DeviceOp::UserMediaDelete { user: 10, paths: vec![], older_than_days: None },
+            DeviceOp::UserMediaDelete { user: 10, paths: vec![], older_than_days: Some(0) },
+            DeviceOp::UserMediaDelete { user: 10, paths: vec!["/storage/emulated/0/a.mp4".into()], older_than_days: None },
+            DeviceOp::UserMediaDelete { user: 10, paths: vec!["/storage/emulated/10/a'.mp4".into()], older_than_days: None },
+            DeviceOp::SwitchUser { user: 10_001 },
+            DeviceOp::LaunchAppUser { package: "com.x; reboot".into(), user: 10 },
+        ];
+        for op in bad {
+            assert!(check_space_op(&op).is_err(), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn companion_route_is_chosen_only_without_adb_on_usb() {
+        let never = || -> bool { panic!("ADB спрашивать незачем") };
+        // Как у автора: буфер обмена/CompanionCall и телефон без серийника — компаньон, ADB не спрашиваем
+        assert!(route_via_companion(true, true, false, true, never));
+        assert!(route_via_companion(false, false, false, false, never));
+        // ADB-телефон и команда без тела компаньона — ADB, не спрашиваем
+        assert!(!route_via_companion(false, true, false, true, never));
+        assert!(!route_via_companion(false, true, true, false, never));
+        // USB-телефон с серийником: ADB есть — ADB, нет (unauthorized) — компаньон
+        assert!(!route_via_companion(false, true, true, true, || true));
+        assert!(route_via_companion(false, true, true, true, || false));
+        for op in [
+            DeviceOp::PhoneSpace,
+            DeviceOp::MediaToUser { src: "/sdcard/a.mp4".into(), user: 10 },
+            DeviceOp::UserMediaDelete { user: 10, paths: vec![], older_than_days: Some(1) },
+            DeviceOp::SwitchUser { user: 10 },
+            DeviceOp::LaunchAppUser { package: "a.b".into(), user: 10 },
+        ] {
+            let body = companion_body(&op).unwrap();
+            assert_eq!(body["op"], op.name(), "{op:?}");
+        }
+        assert_eq!(
+            companion_body(&DeviceOp::UserMediaDelete { user: 10, paths: vec![], older_than_days: None }).unwrap(),
+            json!({"op": "UserMediaDelete", "user": 10, "paths": [], "older_than_days": null})
+        );
     }
 
     #[test]
