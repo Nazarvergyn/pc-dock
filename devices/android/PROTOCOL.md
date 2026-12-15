@@ -272,6 +272,10 @@ u8   max_fps        0 = без ограничения
 | `SelfState` | | `version_code`, `version_name`, `sdk`, `accessibility`, `accessibility_running`, `overlay`, `usage`, `notifications` | добавка pynelo; что из настройки «один раз» уже сделано (без ADB) |
 | `OpenScreen` | `screen` (`accessibility`, `overlay`, `usage`, `url`), `url?` (https) | `started`, `notified` | добавка pynelo; экран настроек или ссылка на самом телефоне; из фона Android может не пустить — тогда уведомление с тем же переходом |
 | `AppProfiles` | `package` | `package`, `users` (id пользователей Android со значком пакета), `installed_here` | добавка pynelo; «второе пространство»/клонирование приложений (профили, видимые этому пользователю) |
+| `ScreenRecordStart` | `size?` (короткая сторона, 0 — как экран; по умолчанию 540), `bitrate_kbps?` (1500), `max_s?` (600, до 10800) | `ok`, `id`, `width`, `height`, `max_s` или `ok: false, error` (`no_projection`, `busy`, `encoder_failed`), `message` | добавка pynelo; H.264 в mp4 в папке приложения через ту же MediaProjection (кадры для ПК идут дальше); одна запись за раз, по сроку останавливается сама |
+| `ScreenRecordStop` | `id` | `ok`, `path`, `bytes`, `duration_ms`, `frames`, `width`, `height`, `stopped_by` (`host`, `max_s`, `projection`) или `ok: false, error` (`no_frames`, `encoder_failed`, `not_found`) | добавка pynelo; после автоостановки отдаёт тот же итог |
+| `ScreenRecordRead` | `id`, `offset`, `max?` (до 1 МиБ, по умолчанию 512 КиБ) | `ok`, `offset`, `size`, `eof`, `data` (base64) | добавка pynelo; файл записи частями — передачи файлов без ADB в pc-dock нет |
+| `ScreenRecordDelete` | `id` | `ok`, `deleted` | добавка pynelo; забытые записи удаляются при следующей через сутки |
 
 ## 10. Очереди и таймауты
 

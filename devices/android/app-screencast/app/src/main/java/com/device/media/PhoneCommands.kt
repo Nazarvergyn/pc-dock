@@ -49,6 +49,10 @@ object PhoneCommands {
             "SelfState" -> PhoneSetup.state(ctx)
             "OpenScreen" -> PhoneSetup.open(ctx, j.getString("screen"), j.optString("url").ifEmpty { null })
             "AppProfiles" -> PhoneSetup.profiles(ctx, j.getString("package"))
+            "ScreenRecordStart" -> ScreenRecord.start(ctx, j)
+            "ScreenRecordStop" -> ScreenRecord.stop(ctx, j.getString("id"))
+            "ScreenRecordRead" -> ScreenRecord.read(ctx, j)
+            "ScreenRecordDelete" -> ScreenRecord.delete(ctx, j.getString("id"))
             "ScreenTree" -> {
                 val after = j.optLong("after", -1)
                 val snapshot = ScreenTreeCache.read(after, j.optLong("wait_ms", 0))

@@ -31,6 +31,8 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.WindowManager
+import android.os.Looper
+import java.util.concurrent.CountDownLatch
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
@@ -99,6 +101,8 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     private val audioLock = Any()
     private var audioRetryPending = false
     private var virtualDisplay: VirtualDisplay? = null
+    // Добавка pynelo: идущая запись экрана (ScreenRecord.kt) — VirtualDisplay пишет в неё, она рисует и в imageReader
+    private var recorder: ScreenRecorder? = null
     private var imageReader: ImageReader? = null
     private lateinit var usbManager: UsbManager
     private lateinit var displayManager: DisplayManager
@@ -426,6 +430,10 @@ class ScreenCaptureService : Service(), HostLink.Listener {
     }
 
     private fun stopCaptureResources() {
+        recorder?.let {
+            recorder = null
+            ScreenRecord.captureLost(it)
+        }
         try {
             if (displayListenerRegistered) displayManager.unregisterDisplayListener(displayListener)
         } catch (_: Exception) {
@@ -557,10 +565,23 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         )
         val oldReader = imageReader
         val reader = newReader(fresh)
+        val rec = recorder
         try {
-            vd.resize(fresh.streamW, fresh.streamH, fresh.dpi)
-            vd.surface = reader.surface
+            if (rec != null) {
+                // Идёт запись: VirtualDisplay пишет в неё, а она — в новый imageReader
+                val (w, h) = rec.sourceSize(fresh.screenW, fresh.screenH, fresh.streamW, fresh.streamH)
+                vd.resize(w, h, fresh.dpi)
+                rec.retarget(reader.surface, fresh.streamW, fresh.streamH, w, h)
+            } else {
+                vd.resize(fresh.streamW, fresh.streamH, fresh.dpi)
+                vd.surface = reader.surface
+            }
         } catch (e: Exception) {
+            if (rec != null) {
+                recorder = null
+                runCatching { rec.dropMirror() }
+                ScreenRecord.captureLost(rec)
+            }
             runCatching { vd.resize(old.streamW, old.streamH, old.dpi) }
                 .exceptionOrNull()?.let(e::addSuppressed)
             runCatching { vd.surface = oldReader?.surface }
@@ -585,6 +606,57 @@ class ScreenCaptureService : Service(), HostLink.Listener {
         lastJpeg = null // кадр прежнего размера отправлять нельзя
         layout = fresh
         sendDisplayInfo()
+    }
+
+    // ---------- запись экрана (добавка pynelo, ScreenRecord.kt) ----------
+
+    private fun <T> onCapture(block: () -> T): T {
+        val h = handler ?: throw ScreenRecorder.Failure("no_projection", "захват экрана не запущен")
+        if (Looper.myLooper() == h.looper) return block()
+        val latch = CountDownLatch(1)
+        var result: Result<T>? = null
+        if (!h.post { result = runCatching(block); latch.countDown() }) {
+            throw ScreenRecorder.Failure("no_projection", "захват экрана остановлен")
+        }
+        if (!latch.await(15, TimeUnit.SECONDS)) throw ScreenRecorder.Failure("encoder_failed", "захват не ответил за 15 с")
+        return result!!.getOrThrow()
+    }
+
+    /** Начать запись: VirtualDisplay пишет в неё (а она — и в imageReader для ПК). Ошибка — ScreenRecorder.Failure */
+    fun attachRecorder(rec: ScreenRecorder) = onCapture {
+        val vd = virtualDisplay
+        val reader = imageReader
+        val l = layout
+        if (!projectionAlive || vd == null || reader == null || l == null) {
+            throw ScreenRecorder.Failure("no_projection", "нет разрешения на запись экрана")
+        }
+        if (recorder != null) throw ScreenRecorder.Failure("busy", "уже идёт запись")
+        rec.prepare(l.screenW, l.screenH)
+        val (w, h) = rec.sourceSize(l.screenW, l.screenH, l.streamW, l.streamH)
+        val input = rec.begin(w, h)
+        try {
+            vd.surface = input
+            if (w != l.streamW || h != l.streamH) vd.resize(w, h, l.dpi)
+        } catch (e: Exception) {
+            runCatching { vd.resize(l.streamW, l.streamH, l.dpi) }
+            runCatching { vd.surface = imageReader?.surface }
+            throw ScreenRecorder.Failure("encoder_failed", "экран не переключился на запись: ${e.message}")
+        }
+        recorder = rec
+        // VirtualDisplay отпустил ImageReader — теперь к нему подключается GL записи (кадры для ПК идут дальше)
+        rec.mirror(reader.surface, l.streamW, l.streamH)
+    }
+
+    /** Конец записи: VirtualDisplay снова пишет прямо в imageReader (файл дописывает ScreenRecord) */
+    fun detachRecorder(rec: ScreenRecorder) = onCapture {
+        if (recorder !== rec) return@onCapture
+        recorder = null
+        // GL отпускает ImageReader до того, как к нему снова подключится VirtualDisplay
+        runCatching { rec.dropMirror() }
+        val vd = virtualDisplay ?: return@onCapture
+        val l = layout ?: return@onCapture
+        vd.resize(l.streamW, l.streamH, l.dpi)
+        vd.surface = imageReader?.surface
     }
 
     private fun sendDisplayInfo() {
