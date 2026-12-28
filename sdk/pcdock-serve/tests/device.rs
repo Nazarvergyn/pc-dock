@@ -608,8 +608,8 @@ fn phone_space_commands_reach_the_backend_and_bad_ones_do_not() {
         ),
         (
             "AppLock",
-            json!({"package": "com.zhiliaoapp.musically", "locked": true}),
-            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true) },
+            json!({"package": "com.zhiliaoapp.musically", "locked": true, "message": "Включите VPN"}),
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true), message: Some("Включите VPN".into()) },
         ),
     ];
     for (op, extra, _) in &cmds {

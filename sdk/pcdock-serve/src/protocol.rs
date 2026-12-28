@@ -309,11 +309,14 @@ pub enum ClientMsg {
     },
     /// ВРЕМЕННО (pynelo): заблокировать приложение соцсети (`am force-stop` + `pm suspend`), разблокировать или спросить
     /// (`locked` нет), пользователь 0, только по ADB. `data`: `package`, `installed`, `locked` — как на телефоне.
+    /// `message` — текст окна Android при попытке открыть заблокированное.
     AppLock {
         phone: u32,
         package: String,
         #[serde(default)]
         locked: Option<bool>,
+        #[serde(default)]
+        message: Option<String>,
     },
     /// Начать запись касаний человека в сценарий (по ADB). Ответ `RecordState`; дальше событие `RecordState` при каждом изменении.
     RecordStart {

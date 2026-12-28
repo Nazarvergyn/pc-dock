@@ -1558,8 +1558,8 @@ impl Handler<ClientState> for Handle {
                 let op = DeviceOp::AppPermGrant { package, users, perms };
                 device_call(phone, check_space_op(&op).map(|_| op))
             }
-            ClientMsg::AppLock { phone, package, locked } => {
-                let op = DeviceOp::AppLock { package, locked };
+            ClientMsg::AppLock { phone, package, locked, message } => {
+                let op = DeviceOp::AppLock { package, locked, message };
                 device_call(phone, check_space_op(&op).map(|_| op))
             }
             ClientMsg::Button { phone, name } => {

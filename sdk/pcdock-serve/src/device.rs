@@ -174,6 +174,8 @@ pub enum DeviceOp {
     AppLock {
         package: String,
         locked: Option<bool>,
+        /// Что показать в окне Android при попытке открыть заблокированное.
+        message: Option<String>,
     },
 }
 
@@ -548,12 +550,19 @@ pub fn check_space_op(op: &DeviceOp) -> Result<(), String> {
                 android_permission(p).map(|_| ()).ok_or_else(|| format!("perms — microphone | camera, не {p:?}"))
             })
         }
-        DeviceOp::AppLock { package, .. } => {
+        DeviceOp::AppLock { package, message, .. } => {
             check_package(package)?;
+            message.as_deref().map_or(Ok(()), check_lock_message)?;
             if lockable(package) { Ok(()) } else { Err(format!("{package}: блокируются только приложения соцсетей")) }
         }
         _ => Ok(()),
     }
+}
+
+/// Текст окна блокировки идёт в shell в одинарных кавычках, а Android подставляет в него имя приложения вместо `%`.
+fn check_lock_message(m: &str) -> Result<(), String> {
+    let bad = m.trim().is_empty() || m.chars().count() > 400 || m.chars().any(|c| c == '\'' || c == '%' || c.is_control());
+    if bad { Err("message — 1–400 знаков, одной строкой, без ' и %".into()) } else { Ok(()) }
 }
 
 /// `am get-current-user` + первая строка `…ResumedActivity…` из `dumpsys activity activities` → (текущий пользователь,
@@ -1397,7 +1406,7 @@ impl AdbDevice {
 
     /// Заблокировать или разблокировать приложение и прочитать состояние с телефона: ответу `pm` не верим.
     /// Блокировка — после принудительной остановки: приостановка сама фоновую работу не прекращает.
-    fn app_lock(&self, serial: &str, package: &str, locked: Option<bool>) -> Result<Value, String> {
+    fn app_lock(&self, serial: &str, package: &str, locked: Option<bool>, message: Option<&str>) -> Result<Value, String> {
         let state = || suspended_of(&self.sh(serial, &format!("dumpsys package {package} 2>&1"))?, package);
         let Some(now) = state()? else {
             return Ok(json!({ "package": package, "installed": false, "locked": false }));
@@ -1407,9 +1416,12 @@ impl AdbDevice {
             if want {
                 self.sh(serial, &format!("am force-stop --user 0 {package}"))?;
             }
-            if want != now {
-                let verb = if want { "suspend" } else { "unsuspend" };
-                said = self.sh(serial, &format!("pm {verb} --user 0 {package} 2>&1"))?;
+            // Уже заблокировано, а текст новый — повторная блокировка его меняет
+            if want && (!now || message.is_some()) {
+                let text = message.map(|m| format!("--dialogMessage '{m}' ")).unwrap_or_default();
+                said = self.sh(serial, &format!("pm suspend {text}--user 0 {package} 2>&1"))?;
+            } else if want != now {
+                said = self.sh(serial, &format!("pm unsuspend --user 0 {package} 2>&1"))?;
             }
         }
         let now = state()?.ok_or_else(|| format!("{package}: приложение пропало"))?;
@@ -2009,7 +2021,7 @@ impl DeviceBackend for AdbDevice {
                     }
                     DeviceOp::SwitchUser { user } => self.switch_user(serial, *user),
                     DeviceOp::AppPermGrant { package, users, perms } => self.app_perm_grant(serial, package, users, perms),
-                    DeviceOp::AppLock { package, locked } => self.app_lock(serial, package, *locked),
+                    DeviceOp::AppLock { package, locked, message } => self.app_lock(serial, package, *locked, message.as_deref()),
                     DeviceOp::LaunchAppUser { package, user } => self.launch_app_user(serial, package, *user),
                     _ => self.phone_space(serial),
                 }
@@ -2265,8 +2277,8 @@ mod tests {
             DeviceOp::SwitchUser { user: 0 },
             DeviceOp::LaunchAppUser { package: "com.instagram.android".into(), user: 999 },
             DeviceOp::AppPermGrant { package: "com.instagram.androie".into(), users: vec![0, 999], perms: vec!["microphone".into(), "camera".into()] },
-            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true) },
-            DeviceOp::AppLock { package: "com.instagram.androie".into(), locked: None },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true), message: Some("pynelo: включите VPN (США) — «TikTok» откроется сам".into()) },
+            DeviceOp::AppLock { package: "com.instagram.androie".into(), locked: None, message: None },
         ];
         for op in ok {
             assert!(check_space_op(&op).is_ok(), "{op:?}");
@@ -2288,9 +2300,13 @@ mod tests {
             DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![], perms: vec!["camera".into()] },
             DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![0], perms: vec![] },
             DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![0], perms: vec!["location".into()] },
-            DeviceOp::AppLock { package: "com.android.systemui".into(), locked: Some(true) },
-            DeviceOp::AppLock { package: "ch.protonvpn.android".into(), locked: Some(true) },
-            DeviceOp::AppLock { package: "com.zhiliaoapp.musically; reboot".into(), locked: Some(true) },
+            DeviceOp::AppLock { package: "com.android.systemui".into(), locked: Some(true), message: None },
+            DeviceOp::AppLock { package: "ch.protonvpn.android".into(), locked: Some(true), message: None },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically; reboot".into(), locked: Some(true), message: None },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true), message: Some("x'; reboot; '".into()) },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true), message: Some("100% x".into()) },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true), message: Some("a\nb".into()) },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true), message: Some("я".repeat(401)) },
         ];
         for op in bad {
             assert!(check_space_op(&op).is_err(), "{op:?}");
@@ -2320,7 +2336,7 @@ mod tests {
         assert!(suspended_of("Can't find service: package", p).is_err());
         // Данные чужого пакета своими не считаются
         assert_eq!(suspended_of(&d(line), "com.zhiliaoapp.musical"), Ok(None));
-        assert!(companion_body(&DeviceOp::AppLock { package: p.into(), locked: Some(true) }).is_none(), "только по ADB");
+        assert!(companion_body(&DeviceOp::AppLock { package: p.into(), locked: Some(true), message: None }).is_none(), "только по ADB");
     }
 
     #[test]
