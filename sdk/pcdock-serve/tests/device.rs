@@ -570,6 +570,8 @@ fn phone_space_commands_reach_the_backend_and_bad_ones_do_not() {
         json!({"op": "SwitchUser", "phone": p, "user": -1}),
         json!({"op": "SwitchUser", "phone": p, "user": 10001}),
         json!({"op": "LaunchAppUser", "phone": p, "package": "x; reboot", "user": 10}),
+        json!({"op": "AppPermGrant", "phone": p, "package": "x; reboot", "users": [0], "perms": ["microphone"]}),
+        json!({"op": "AppPermGrant", "phone": p, "package": "a.b", "users": [0], "perms": ["location"]}),
     ] {
         let r = c.ask(bad.clone());
         assert_eq!(r["ev"], "Error", "{bad} -> {r}");
@@ -592,6 +594,15 @@ fn phone_space_commands_reach_the_backend_and_bad_ones_do_not() {
             "LaunchAppUser",
             json!({"package": "com.instagram.android", "user": 999}),
             DeviceOp::LaunchAppUser { package: "com.instagram.android".into(), user: 999 },
+        ),
+        (
+            "AppPermGrant",
+            json!({"package": "com.instagram.androie", "users": [0], "perms": ["microphone", "camera"]}),
+            DeviceOp::AppPermGrant {
+                package: "com.instagram.androie".into(),
+                users: vec![0],
+                perms: vec!["microphone".into(), "camera".into()],
+            },
         ),
     ];
     for (op, extra, _) in &cmds {

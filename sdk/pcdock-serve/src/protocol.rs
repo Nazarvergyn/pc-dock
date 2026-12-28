@@ -299,6 +299,14 @@ pub enum ClientMsg {
         package: String,
         user: u32,
     },
+    /// ВРЕМЕННО (pynelo): выдать приложению разрешения (`microphone`, `camera`) у пользователей телефона, только по ADB.
+    /// `data`: `granted`, `skipped` (не запрашивает), `failed` — строки `пользователь:разрешение[: причина]`.
+    AppPermGrant {
+        phone: u32,
+        package: String,
+        users: Vec<u32>,
+        perms: Vec<String>,
+    },
     /// Начать запись касаний человека в сценарий (по ADB). Ответ `RecordState`; дальше событие `RecordState` при каждом изменении.
     RecordStart {
         phone: u32,

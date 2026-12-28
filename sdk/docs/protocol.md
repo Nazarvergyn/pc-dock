@@ -169,6 +169,7 @@
 | `UserMediaDelete` | `phone`, `user` (1…10000), `paths?` (`/storage/emulated/<user>/…`), `older_than_days?` (1…3650) | убрать из галереи пользователя файлы `paths` и/или всё в `DCIM/pynelo/` старше N дней; нужен хотя бы один из двух. Добавка pynelo |
 | `SwitchUser` | `phone`, `user` (0…10000) | переключить телефон на пользователя (`am switch-user`) и дождаться (до 30 с, иначе `timeout: …`): `data.current_user`. Добавка pynelo |
 | `LaunchAppUser` | `phone`, `package`, `user` (0…10000) | открыть приложение в пользователе телефона (`am start --user`; профиль — поверх текущего); нет значка запуска там — `not_found: …`; блок-лист запуска действует. Добавка pynelo |
+| `AppPermGrant` | `phone`, `package`, `users` (0…10000), `perms` (`microphone` \| `camera`) | выдать приложению микрофон и камеру (`pm grant --user`), только по ADB, роль `full`; `data`: `granted`, `skipped` (не запрашивает), `failed`. Добавка pynelo |
 | `SetBlocklist` | `packages` | список подсказок запуска (маска `*` в начале или конце), общий на демон; `Ok` |
 | `SetStream` | `phone, video, audio` | |
 | `FilePut` | `phone, dest, size, media?` | `FileReady {transfer}`, затем данные клиента (тип 3), итог `FileDone`/`FileFailed` |

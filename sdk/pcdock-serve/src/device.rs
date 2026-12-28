@@ -163,6 +163,12 @@ pub enum DeviceOp {
         package: String,
         user: u32,
     },
+    /// ВРЕМЕННО (pynelo): выдать приложению `package` разрешения `perms` (`microphone`, `camera`) у пользователей `users`.
+    AppPermGrant {
+        package: String,
+        users: Vec<u32>,
+        perms: Vec<String>,
+    },
 }
 
 /// Пакет приложения-компаньона на телефоне.
@@ -232,6 +238,7 @@ impl DeviceOp {
             Self::UserMediaDelete { .. } => "UserMediaDelete",
             Self::SwitchUser { .. } => "SwitchUser",
             Self::LaunchAppUser { .. } => "LaunchAppUser",
+            Self::AppPermGrant { .. } => "AppPermGrant",
         }
     }
 }
@@ -430,6 +437,28 @@ pub fn check_user_path(p: &str, user: u32) -> Result<(), String> {
     }
 }
 
+/// Какие разрешения чужого приложения выдаёт `AppPermGrant`. Список закрытый: геолокации, контактов, SMS тут нет и быть
+/// не должно.
+pub fn android_permission(name: &str) -> Option<&'static str> {
+    match name {
+        "microphone" => Some("android.permission.RECORD_AUDIO"),
+        "camera" => Some("android.permission.CAMERA"),
+        _ => None,
+    }
+}
+
+/// Ответ `pm grant`: Ok(true) — выдано, Ok(false) — приложение это разрешение не запрашивает (не ошибка), Err — причина.
+pub fn grant_reply(out: &str) -> Result<bool, String> {
+    let low = out.to_lowercase();
+    if low.contains("has not requested permission") || low.contains("unknown permission") {
+        return Ok(false);
+    }
+    if failed_text(out) || low.contains("not found") || low.contains("not allowed") {
+        return Err(main_line(out).to_string());
+    }
+    Ok(true)
+}
+
 /// Проверка аргументов команд пространств до телефона. Пользователь Android: 0…10 000 (обычные — 0, 10, 11…;
 /// клоны прошивок — 95, 150, 999); галерея другого пользователя — не 0.
 pub fn check_space_op(op: &DeviceOp) -> Result<(), String> {
@@ -458,6 +487,16 @@ pub fn check_space_op(op: &DeviceOp) -> Result<(), String> {
         DeviceOp::LaunchAppUser { package, user } => {
             any(*user)?;
             check_package(package)
+        }
+        DeviceOp::AppPermGrant { package, users, perms } => {
+            check_package(package)?;
+            if users.is_empty() || users.len() > 32 || perms.is_empty() {
+                return Err("users (1…32), perms".into());
+            }
+            users.iter().try_for_each(|u| any(*u))?;
+            perms.iter().try_for_each(|p| {
+                android_permission(p).map(|_| ()).ok_or_else(|| format!("perms — microphone | camera, не {p:?}"))
+            })
         }
         _ => Ok(()),
     }
@@ -1284,6 +1323,24 @@ impl AdbDevice {
         self.sh(serial, "am get-current-user").ok()?.trim().parse().ok()
     }
 
+    /// `pm grant` на каждое разрешение: уже выданное — без изменений; «Только в этот раз» после перезагрузки или долгого
+    /// простоя Android снимает сам, поэтому хост зовёт команду перед каждым прогоном.
+    fn app_perm_grant(&self, serial: &str, package: &str, users: &[u32], perms: &[String]) -> Result<Value, String> {
+        let (mut granted, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for user in users {
+            for name in perms {
+                let Some(perm) = android_permission(name) else { continue };
+                let key = format!("{user}:{name}");
+                match grant_reply(&self.sh(serial, &format!("pm grant --user {user} {package} {perm} 2>&1"))?) {
+                    Ok(true) => granted.push(key),
+                    Ok(false) => skipped.push(key),
+                    Err(why) => failed.push(format!("{key}: {why}")),
+                }
+            }
+        }
+        Ok(json!({ "granted": granted, "skipped": skipped, "failed": failed }))
+    }
+
     fn switch_user(&self, serial: &str, user: u32) -> Result<Value, String> {
         let out = self.sh(serial, &format!("am switch-user {user}"))?;
         if failed_text(&out) {
@@ -1863,7 +1920,8 @@ impl DeviceBackend for AdbDevice {
             | DeviceOp::MediaToUser { .. }
             | DeviceOp::UserMediaDelete { .. }
             | DeviceOp::SwitchUser { .. }
-            | DeviceOp::LaunchAppUser { .. } => {
+            | DeviceOp::LaunchAppUser { .. }
+            | DeviceOp::AppPermGrant { .. } => {
                 check_space_op(op).map_err(|e| format!("bad_request: {e}"))?;
                 match op {
                     DeviceOp::MediaToUser { src, user } => self.media_to_user(serial, src, *user),
@@ -1871,6 +1929,7 @@ impl DeviceBackend for AdbDevice {
                         self.user_media_delete(serial, *user, paths, *older_than_days)
                     }
                     DeviceOp::SwitchUser { user } => self.switch_user(serial, *user),
+                    DeviceOp::AppPermGrant { package, users, perms } => self.app_perm_grant(serial, package, users, perms),
                     DeviceOp::LaunchAppUser { package, user } => self.launch_app_user(serial, package, *user),
                     _ => self.phone_space(serial),
                 }
@@ -2125,6 +2184,7 @@ mod tests {
             DeviceOp::UserMediaDelete { user: 999, paths: vec![], older_than_days: Some(7) },
             DeviceOp::SwitchUser { user: 0 },
             DeviceOp::LaunchAppUser { package: "com.instagram.android".into(), user: 999 },
+            DeviceOp::AppPermGrant { package: "com.instagram.androie".into(), users: vec![0, 999], perms: vec!["microphone".into(), "camera".into()] },
         ];
         for op in ok {
             assert!(check_space_op(&op).is_ok(), "{op:?}");
@@ -2142,10 +2202,31 @@ mod tests {
             DeviceOp::UserMediaDelete { user: 10, paths: vec!["/storage/emulated/10/a'.mp4".into()], older_than_days: None },
             DeviceOp::SwitchUser { user: 10_001 },
             DeviceOp::LaunchAppUser { package: "com.x; reboot".into(), user: 10 },
+            DeviceOp::AppPermGrant { package: "com.x; reboot".into(), users: vec![0], perms: vec!["camera".into()] },
+            DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![], perms: vec!["camera".into()] },
+            DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![0], perms: vec![] },
+            DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![0], perms: vec!["location".into()] },
         ];
         for op in bad {
             assert!(check_space_op(&op).is_err(), "{op:?}");
         }
+    }
+
+    #[test]
+    fn permission_grant_replies() {
+        assert_eq!(android_permission("microphone"), Some("android.permission.RECORD_AUDIO"));
+        for never in ["location", "android.permission.ACCESS_FINE_LOCATION", "contacts", ""] {
+            assert_eq!(android_permission(never), None, "{never}");
+        }
+        assert_eq!(grant_reply(""), Ok(true));
+        assert_eq!(
+            grant_reply("java.lang.SecurityException: Package a.b has not requested permission android.permission.CAMERA"),
+            Ok(false)
+        );
+        assert!(grant_reply("Exception occurred while executing 'grant':\njava.lang.SecurityException: grantRuntimePermission: Neither user 2000 …").is_err());
+        assert!(grant_reply("java.lang.IllegalArgumentException: Unknown package: a.b").is_err());
+        // Компаньон выдать чужое разрешение не может — команда только по ADB
+        assert!(companion_body(&DeviceOp::AppPermGrant { package: "a.b".into(), users: vec![0], perms: vec!["camera".into()] }).is_none());
     }
 
     #[test]
