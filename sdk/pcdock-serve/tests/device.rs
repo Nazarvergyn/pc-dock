@@ -572,6 +572,8 @@ fn phone_space_commands_reach_the_backend_and_bad_ones_do_not() {
         json!({"op": "LaunchAppUser", "phone": p, "package": "x; reboot", "user": 10}),
         json!({"op": "AppPermGrant", "phone": p, "package": "x; reboot", "users": [0], "perms": ["microphone"]}),
         json!({"op": "AppPermGrant", "phone": p, "package": "a.b", "users": [0], "perms": ["location"]}),
+        json!({"op": "AppLock", "phone": p, "package": "com.android.systemui", "locked": true}),
+        json!({"op": "AppLock", "phone": p, "package": "com.instagram.android; reboot", "locked": true}),
     ] {
         let r = c.ask(bad.clone());
         assert_eq!(r["ev"], "Error", "{bad} -> {r}");
@@ -603,6 +605,11 @@ fn phone_space_commands_reach_the_backend_and_bad_ones_do_not() {
                 users: vec![0],
                 perms: vec!["microphone".into(), "camera".into()],
             },
+        ),
+        (
+            "AppLock",
+            json!({"package": "com.zhiliaoapp.musically", "locked": true}),
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true) },
         ),
     ];
     for (op, extra, _) in &cmds {

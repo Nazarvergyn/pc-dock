@@ -538,7 +538,7 @@ const FILE_OPS: &[&str] = &[
     "UserMediaDelete",
 ];
 const ADMIN_OPS: &[&str] =
-    &["InstallApk", "CompanionInstall", "UninstallApp", "ClearAppData", "SetPackageVerifier", "SetBlocklist", "AppPermGrant", "Pin", "Unpin"];
+    &["InstallApk", "CompanionInstall", "UninstallApp", "ClearAppData", "SetPackageVerifier", "SetBlocklist", "AppPermGrant", "AppLock", "Pin", "Unpin"];
 
 /// Роли токенов: `full` включает административные команды; `nofiles` исключает их и файловые операции.
 pub fn role_allows(role: &str, op: &str) -> bool {
@@ -1558,6 +1558,10 @@ impl Handler<ClientState> for Handle {
                 let op = DeviceOp::AppPermGrant { package, users, perms };
                 device_call(phone, check_space_op(&op).map(|_| op))
             }
+            ClientMsg::AppLock { phone, package, locked } => {
+                let op = DeviceOp::AppLock { package, locked };
+                device_call(phone, check_space_op(&op).map(|_| op))
+            }
             ClientMsg::Button { phone, name } => {
                 let op = if super::device::button_keycode(&name).is_some() {
                     Ok(DeviceOp::Button { name })
@@ -2440,6 +2444,7 @@ fn map_input(msg: ClientMsg) -> Result<(PhoneId, InputCmd), String> {
         | ClientMsg::SwitchUser { .. }
         | ClientMsg::LaunchAppUser { .. }
         | ClientMsg::AppPermGrant { .. }
+        | ClientMsg::AppLock { .. }
         | ClientMsg::SetAirplaneMode { .. }
         | ClientMsg::LaunchApp { .. }
         | ClientMsg::ListApps { .. }

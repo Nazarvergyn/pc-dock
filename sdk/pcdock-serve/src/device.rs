@@ -169,6 +169,12 @@ pub enum DeviceOp {
         users: Vec<u32>,
         perms: Vec<String>,
     },
+    /// ВРЕМЕННО (pynelo): заблокировать (`pm suspend`) или разблокировать приложение соцсети у пользователя 0; `None` —
+    /// только состояние.
+    AppLock {
+        package: String,
+        locked: Option<bool>,
+    },
 }
 
 /// Пакет приложения-компаньона на телефоне.
@@ -239,6 +245,7 @@ impl DeviceOp {
             Self::SwitchUser { .. } => "SwitchUser",
             Self::LaunchAppUser { .. } => "LaunchAppUser",
             Self::AppPermGrant { .. } => "AppPermGrant",
+            Self::AppLock { .. } => "AppLock",
         }
     }
 }
@@ -459,6 +466,49 @@ pub fn grant_reply(out: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Приложения, которые разрешено блокировать: соцсети и клоны Instagram из App Cloner (`com.instagram.andro<буквы>`).
+/// Список закрытый: системное приложение, оболочку или VPN эта команда не тронет.
+pub fn lockable(package: &str) -> bool {
+    const APPS: &[&str] = &[
+        "com.zhiliaoapp.musically",
+        "com.ss.android.ugc.trill",
+        "com.instagram.android",
+        "com.instagram.barcelona",
+        "com.facebook.katana",
+        "com.facebook.lite",
+        "com.twitter.android",
+        "com.google.android.youtube",
+    ];
+    // App Cloner меняет последние буквы пакета: com.instagram.androie, com.zhiliaoapp.musicalla
+    const CLONES: &[(&str, usize)] = &[("com.instagram.andro", 2), ("com.zhiliaoapp.musical", 2), ("com.ss.android.ugc.tri", 2)];
+    APPS.contains(&package)
+        || CLONES.iter().any(|(head, n)| {
+            package.strip_prefix(head).is_some_and(|t| t.len() == *n && t.bytes().all(|b| b.is_ascii_lowercase()))
+        })
+}
+
+/// Состояние пользователя 0 из `dumpsys package <пакет>`: `Some(true)` — приостановлен, `None` — не установлен.
+/// Строки с `suspended=` нет — `Err`: угадывать нельзя.
+pub fn suspended_of(dump: &str, package: &str) -> Result<Option<bool>, String> {
+    let head = format!("Package [{package}]");
+    let Some(at) = dump.find(&head) else {
+        return if dump.contains("Unable to find package") || dump.contains("Packages:") || dump.trim().is_empty() {
+            Ok(None)
+        } else {
+            Err(format!("dumpsys package: {}", main_line(dump)))
+        };
+    };
+    let rest = &dump[at + head.len()..];
+    let own = &rest[..rest.find("Package [").unwrap_or(rest.len())];
+    let user = own.lines().map(str::trim).find(|l| l.starts_with("User 0:")).ok_or("dumpsys package: нет строки «User 0»")?;
+    let word = |k: &str| user.split_whitespace().find_map(|w| w.strip_prefix(k)).and_then(|v| v.parse::<bool>().ok());
+    match (word("installed="), word("suspended=")) {
+        (Some(false), _) => Ok(None),
+        (_, Some(s)) => Ok(Some(s)),
+        _ => Err("dumpsys package: нет «suspended=»".into()),
+    }
+}
+
 /// Проверка аргументов команд пространств до телефона. Пользователь Android: 0…10 000 (обычные — 0, 10, 11…;
 /// клоны прошивок — 95, 150, 999); галерея другого пользователя — не 0.
 pub fn check_space_op(op: &DeviceOp) -> Result<(), String> {
@@ -497,6 +547,10 @@ pub fn check_space_op(op: &DeviceOp) -> Result<(), String> {
             perms.iter().try_for_each(|p| {
                 android_permission(p).map(|_| ()).ok_or_else(|| format!("perms — microphone | camera, не {p:?}"))
             })
+        }
+        DeviceOp::AppLock { package, .. } => {
+            check_package(package)?;
+            if lockable(package) { Ok(()) } else { Err(format!("{package}: блокируются только приложения соцсетей")) }
         }
         _ => Ok(()),
     }
@@ -1341,6 +1395,30 @@ impl AdbDevice {
         Ok(json!({ "granted": granted, "skipped": skipped, "failed": failed }))
     }
 
+    /// Заблокировать или разблокировать приложение и прочитать состояние с телефона: ответу `pm` не верим.
+    /// Блокировка — после принудительной остановки: приостановка сама фоновую работу не прекращает.
+    fn app_lock(&self, serial: &str, package: &str, locked: Option<bool>) -> Result<Value, String> {
+        let state = || suspended_of(&self.sh(serial, &format!("dumpsys package {package} 2>&1"))?, package);
+        let Some(now) = state()? else {
+            return Ok(json!({ "package": package, "installed": false, "locked": false }));
+        };
+        let mut said = String::new();
+        if let Some(want) = locked {
+            if want {
+                self.sh(serial, &format!("am force-stop --user 0 {package}"))?;
+            }
+            if want != now {
+                let verb = if want { "suspend" } else { "unsuspend" };
+                said = self.sh(serial, &format!("pm {verb} --user 0 {package} 2>&1"))?;
+            }
+        }
+        let now = state()?.ok_or_else(|| format!("{package}: приложение пропало"))?;
+        match locked {
+            Some(want) if want != now => Err(format!("{package}: блокировка не изменилась: {}", main_line(&said))),
+            _ => Ok(json!({ "package": package, "installed": true, "locked": now })),
+        }
+    }
+
     fn switch_user(&self, serial: &str, user: u32) -> Result<Value, String> {
         let out = self.sh(serial, &format!("am switch-user {user}"))?;
         if failed_text(&out) {
@@ -1921,7 +1999,8 @@ impl DeviceBackend for AdbDevice {
             | DeviceOp::UserMediaDelete { .. }
             | DeviceOp::SwitchUser { .. }
             | DeviceOp::LaunchAppUser { .. }
-            | DeviceOp::AppPermGrant { .. } => {
+            | DeviceOp::AppPermGrant { .. }
+            | DeviceOp::AppLock { .. } => {
                 check_space_op(op).map_err(|e| format!("bad_request: {e}"))?;
                 match op {
                     DeviceOp::MediaToUser { src, user } => self.media_to_user(serial, src, *user),
@@ -1930,6 +2009,7 @@ impl DeviceBackend for AdbDevice {
                     }
                     DeviceOp::SwitchUser { user } => self.switch_user(serial, *user),
                     DeviceOp::AppPermGrant { package, users, perms } => self.app_perm_grant(serial, package, users, perms),
+                    DeviceOp::AppLock { package, locked } => self.app_lock(serial, package, *locked),
                     DeviceOp::LaunchAppUser { package, user } => self.launch_app_user(serial, package, *user),
                     _ => self.phone_space(serial),
                 }
@@ -2185,6 +2265,8 @@ mod tests {
             DeviceOp::SwitchUser { user: 0 },
             DeviceOp::LaunchAppUser { package: "com.instagram.android".into(), user: 999 },
             DeviceOp::AppPermGrant { package: "com.instagram.androie".into(), users: vec![0, 999], perms: vec!["microphone".into(), "camera".into()] },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically".into(), locked: Some(true) },
+            DeviceOp::AppLock { package: "com.instagram.androie".into(), locked: None },
         ];
         for op in ok {
             assert!(check_space_op(&op).is_ok(), "{op:?}");
@@ -2206,10 +2288,39 @@ mod tests {
             DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![], perms: vec!["camera".into()] },
             DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![0], perms: vec![] },
             DeviceOp::AppPermGrant { package: "com.x.y".into(), users: vec![0], perms: vec!["location".into()] },
+            DeviceOp::AppLock { package: "com.android.systemui".into(), locked: Some(true) },
+            DeviceOp::AppLock { package: "ch.protonvpn.android".into(), locked: Some(true) },
+            DeviceOp::AppLock { package: "com.zhiliaoapp.musically; reboot".into(), locked: Some(true) },
         ];
         for op in bad {
             assert!(check_space_op(&op).is_err(), "{op:?}");
         }
+    }
+
+    #[test]
+    fn only_social_apps_can_be_locked() {
+        for ok in ["com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.instagram.android", "com.instagram.androie", "com.zhiliaoapp.musicalla"] {
+            assert!(lockable(ok), "{ok}");
+        }
+        for never in ["android", "com.android.settings", "com.android.shell", "com.google.android.gms", "com.samsung.android.dialer", "com.pcdock.companion", "ch.protonvpn.android", "com.instagram.android.evil", "com.instagram.andro1d", "com.instagram.andro", ""] {
+            assert!(!lockable(never), "{never}");
+        }
+    }
+
+    #[test]
+    fn suspended_state_is_read_not_guessed() {
+        let p = "com.zhiliaoapp.musically";
+        let d = |user: &str| format!("Packages:\n  Package [{p}] (a1b2):\n    userId=10321\n    {user}\n    User 10: installed=true suspended=false\n");
+        let line = "User 0: ceDataInode=1 installed=true hidden=false suspended=true distractionFlags=0 stopped=true";
+        assert_eq!(suspended_of(&d(line), p), Ok(Some(true)));
+        assert_eq!(suspended_of(&d(&line.replace("suspended=true", "suspended=false")), p), Ok(Some(false)));
+        assert_eq!(suspended_of(&d(&line.replace("installed=true", "installed=false")), p), Ok(None));
+        assert_eq!(suspended_of("Dexopt state:\n  Unable to find package: com.zhiliaoapp.musically", p), Ok(None));
+        assert!(suspended_of(&d("User 0: installed=true stopped=true"), p).is_err(), "нет признака — не «не заблокирован»");
+        assert!(suspended_of("Can't find service: package", p).is_err());
+        // Данные чужого пакета своими не считаются
+        assert_eq!(suspended_of(&d(line), "com.zhiliaoapp.musical"), Ok(None));
+        assert!(companion_body(&DeviceOp::AppLock { package: p.into(), locked: Some(true) }).is_none(), "только по ADB");
     }
 
     #[test]
