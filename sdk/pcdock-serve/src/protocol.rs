@@ -299,7 +299,7 @@ pub enum ClientMsg {
         package: String,
         user: u32,
     },
-    /// ВРЕМЕННО (pynelo): выдать приложению разрешения (`microphone`, `camera`) у пользователей телефона, только по ADB.
+    /// ВРЕМЕННО (pynelo): выдать приложению разрешения (`microphone`, `camera`, `storage`) у пользователей телефона, только по ADB.
     /// `data`: `granted`, `skipped` (не запрашивает), `failed` — строки `пользователь:разрешение[: причина]`.
     AppPermGrant {
         phone: u32,

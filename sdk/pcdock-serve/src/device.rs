@@ -452,6 +452,8 @@ pub fn android_permission(name: &str) -> Option<&'static str> {
     match name {
         "microphone" => Some("android.permission.RECORD_AUDIO"),
         "camera" => Some("android.permission.CAMERA"),
+        // Старый доступ к файлам: клоны Instagram собраны под Android 8 (targetSdk 27) и READ_MEDIA_* не пользуются
+        "storage" => Some("android.permission.READ_EXTERNAL_STORAGE"),
         _ => None,
     }
 }
@@ -547,7 +549,7 @@ pub fn check_space_op(op: &DeviceOp) -> Result<(), String> {
             }
             users.iter().try_for_each(|u| any(*u))?;
             perms.iter().try_for_each(|p| {
-                android_permission(p).map(|_| ()).ok_or_else(|| format!("perms — microphone | camera, не {p:?}"))
+                android_permission(p).map(|_| ()).ok_or_else(|| format!("perms — microphone | camera | storage, не {p:?}"))
             })
         }
         DeviceOp::AppLock { package, message, .. } => {
@@ -2342,6 +2344,7 @@ mod tests {
     #[test]
     fn permission_grant_replies() {
         assert_eq!(android_permission("microphone"), Some("android.permission.RECORD_AUDIO"));
+        assert_eq!(android_permission("storage"), Some("android.permission.READ_EXTERNAL_STORAGE"));
         for never in ["location", "android.permission.ACCESS_FINE_LOCATION", "contacts", ""] {
             assert_eq!(android_permission(never), None, "{never}");
         }
