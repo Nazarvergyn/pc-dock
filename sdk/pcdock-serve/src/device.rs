@@ -420,6 +420,9 @@ const SPACE_CLEAN_TIMEOUT: Duration = Duration::from_secs(180);
 const SPACE_MEDIA_WAIT: Duration = Duration::from_secs(10);
 /// Сколько ждать переключения телефона на другого пользователя (экран блокировки, загрузка пространства).
 const SPACE_SWITCH_WAIT: Duration = Duration::from_secs(30);
+/// Сколько ждать очередь PackageManager перед тем, как отдать разблокированное приложение.
+const LOCK_SETTLE: Duration = Duration::from_secs(120);
+const SETTLE_CMD: &str = "pm trim-caches 1 2>&1";
 const SPACE_POLL: Duration = Duration::from_millis(500);
 
 fn safe_path_chars(p: &str) -> bool {
@@ -489,6 +492,15 @@ pub fn lockable(package: &str) -> bool {
         || CLONES.iter().any(|(head, n)| {
             package.strip_prefix(head).is_some_and(|t| t.len() == *n && t.bytes().all(|b| b.is_ascii_lowercase()))
         })
+}
+
+/// Итог `settle_packages`: вышло время — телефон занят, приложение отдавать рано. Что ответила команда, не важно: очередь пройдена.
+fn settled(out: Result<&str, &str>, took: Duration) -> Result<(), String> {
+    match out {
+        Err(_) if took + Duration::from_secs(1) >= LOCK_SETTLE => Err("timeout: телефон занят установкой или обновлением приложений".into()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// Состояние пользователя 0 из `dumpsys package <пакет>`: `Some(true)` — приостановлен, `None` — не установлен.
@@ -1425,12 +1437,25 @@ impl AdbDevice {
             } else if want != now {
                 said = self.sh(serial, &format!("pm unsuspend --user 0 {package} 2>&1"))?;
             }
+            if !want {
+                self.settle_packages(serial)?;
+            }
         }
         let now = state()?.ok_or_else(|| format!("{package}: приложение пропало"))?;
         match locked {
             Some(want) if want != now => Err(format!("{package}: блокировка не изменилась: {}", main_line(&said))),
             _ => Ok(json!({ "package": package, "installed": true, "locked": now })),
         }
+    }
+
+    /// Дождаться, пока Android выполнит уже принятые блокировки. `pm suspend` отвечает сразу, а окна приложения закрывает
+    /// позже, из очереди PackageManager: пока телефон ставит обновление, она стоит (Redmi 10A, 30.12.2026 — 73 с), и
+    /// старая блокировка закрывает уже разблокированное приложение посреди работы. `pm trim-caches` идёт через ту же
+    /// очередь и ждёт своей очереди; просим 1 байт — он свободен, ничего не удаляется. Не дождались — ошибка.
+    fn settle_packages(&self, serial: &str) -> Result<(), String> {
+        let start = Instant::now();
+        let out = self.adb.exec_text_with_timeout(serial, SETTLE_CMD, LOCK_SETTLE);
+        settled(out.as_deref().map_err(String::as_str), start.elapsed())
     }
 
     fn switch_user(&self, serial: &str, user: u32) -> Result<Value, String> {
@@ -2339,6 +2364,10 @@ mod tests {
         // Данные чужого пакета своими не считаются
         assert_eq!(suspended_of(&d(line), "com.zhiliaoapp.musical"), Ok(None));
         assert!(companion_body(&DeviceOp::AppLock { package: p.into(), locked: Some(true), message: None }).is_none(), "только по ADB");
+        // Очередь PackageManager стоит — приложение не отдаём; ответила чем угодно — очередь пройдена
+        assert!(settled(Err("вышло время команды ADB"), LOCK_SETTLE).unwrap_err().starts_with("timeout: "));
+        assert_eq!(settled(Err("нет связи"), Duration::from_secs(1)), Err("нет связи".to_string()));
+        assert_eq!(settled(Ok("Error"), Duration::from_secs(73)), Ok(()));
     }
 
     #[test]
